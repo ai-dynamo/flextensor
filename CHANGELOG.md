@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add serializable `SharedGpuPoolSpec` configurations that restore process-local
+  GPU pool sharing after a JSON round trip.
+
 - Add `claim_memory(..., prepare_weights=False)` to defer weight loading to inference traps.
 
 - Add `SharedGpuBlocks` with deferred allocation, exclusive claims, streaming

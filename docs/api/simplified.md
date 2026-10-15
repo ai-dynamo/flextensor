@@ -77,6 +77,10 @@ These wrap the [`OffloadManager`](offload-manager.md) singleton for common use c
     options:
       show_root_full_path: false
 
+::: flextensor.shared_gpu_pool_spec.SharedGpuPoolSpec
+    options:
+      show_root_full_path: false
+
 ## Offload timing and strategy replan
 
 Measure H2D / compute / wait during inference (`OffloadConfig.offload_timing`)

@@ -347,6 +347,7 @@ class TestGraphAwareReplanRebuild:
         manager._manual_update_state = True  # noqa: SLF001
         manager.config = SimpleNamespace(
             gpu_blocks=None,
+            resolve_gpu_blocks=lambda: None,
             transfer_mode="allocation_block_transfer",
             profile_mode="view",
             external_compile=False,

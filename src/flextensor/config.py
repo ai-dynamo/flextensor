@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field, WithJsonSchema, field_validator, model_va
 
 from flextensor.host_pinning import PinnedMemoryMode
 from flextensor.shared_gpu_blocks import SharedGpuBlocks
+from flextensor.shared_gpu_pool_spec import SharedGpuPoolSpec
 from flextensor.strategy import AdaptiveStrategy, Strategy, UniqueBlockResidentStrategy
 from flextensor.strategy.all_layers import AllLayersStrategy
 from flextensor.utils import CLASS_PATTERN_PREFIX, NAME_PATTERN_PREFIX
@@ -266,6 +267,14 @@ class OffloadConfig(BaseModel):
     strategy uses bulk fill.
     keep_resident_weights controls private first-trap and small weights.
     Also configurable through FT_RESIDENCY.
+    """
+
+    gpu_pool: SharedGpuPoolSpec | None = None
+    """Serializable process-local pool specification, resolved when a manager is initialized.
+
+    Mutually exclusive with gpu_blocks. Matching names and specifications share
+    one runtime pool; loading a configuration never allocates GPU memory.
+    The specification's device must match cuda:{gpu_device}.
     """
 
     gpu_blocks: Annotated[SharedGpuBlocks | None, WithJsonSchema({"type": "object"})] = Field(
@@ -560,7 +569,18 @@ class OffloadConfig(BaseModel):
                 f"(allocation_block_transfer or raw_block_transfer); got "
                 f"transfer_mode={self.transfer_mode!r}."
             )
-        if self.gpu_blocks is not None and self.transfer_mode != "allocation_block_transfer":
+        if self.gpu_blocks is not None and self.gpu_pool is not None:
+            raise ValueError("Specify either gpu_pool or gpu_blocks, not both")
+        if self.gpu_pool is not None and self.shm_enabled:
+            raise ValueError("gpu_pool cannot be used with SHM")
+        if self.gpu_pool is not None and self.gpu_pool.device != f"cuda:{self.gpu_device}":
+            raise ValueError(
+                f"gpu_pool.device must match gpu_device={self.gpu_device} (cuda:{self.gpu_device}); "
+                f"got {self.gpu_pool.device!r}"
+            )
+        if (
+            self.gpu_blocks is not None or self.gpu_pool is not None
+        ) and self.transfer_mode != "allocation_block_transfer":
             raise ValueError(
                 "gpu_blocks requires transfer_mode='allocation_block_transfer'; "
                 f"got transfer_mode={self.transfer_mode!r}."
@@ -576,6 +596,10 @@ class OffloadConfig(BaseModel):
                 f"got {type(self.load_strategy).__name__}."
             )
         return self
+
+    def resolve_gpu_blocks(self) -> SharedGpuBlocks | None:
+        """Resolve the runtime pool without changing the serializable config."""
+        return self.gpu_pool.get_or_create() if self.gpu_pool is not None else self.gpu_blocks
 
     def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
         """Copy configuration values while retaining the process-local GPU pool."""
@@ -598,6 +622,8 @@ class OffloadConfig(BaseModel):
         revalidated = type(self).model_validate(dump)
         object.__setattr__(revalidated, "__pydantic_fields_set__", set(copied.model_fields_set))
         object.__setattr__(revalidated, "gpu_blocks", gpu_blocks)
+        if gpu_blocks is not None and revalidated.gpu_pool is not None:
+            raise ValueError("Specify either gpu_pool or gpu_blocks, not both")
         if gpu_blocks is not None and revalidated.transfer_mode != "allocation_block_transfer":
             raise ValueError(
                 "gpu_blocks requires transfer_mode='allocation_block_transfer'; "

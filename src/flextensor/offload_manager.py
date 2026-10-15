@@ -323,6 +323,7 @@ _TENSOR_MANAGER_ONESHOT_FIELDS: tuple[str, ...] = (
     "keep_resident_weights",
     "residency",
     "gpu_blocks",
+    "gpu_pool",
     "max_gpu_mem_fraction",
     "min_blocks",
     "num_blocks",
@@ -838,7 +839,7 @@ class OffloadManager:
         tensor_manager.load_profile(resolved_dir, target_model)
 
     def _register_shared_parameters(self, model: nn.Module) -> None:
-        pool = self.config.gpu_blocks
+        pool = self.config.resolve_gpu_blocks()
         if self._shared_parameter_pool is not None and self._shared_parameter_pool is not pool:
             raise RuntimeError("Release the manager before changing its shared GPU pool")
         if pool is not None:
@@ -1077,7 +1078,7 @@ class OffloadManager:
                 profile_mode=self.config.profile_mode,
                 _offload_timing=self.config.offload_timing,
                 _piecewise_prefetch=self.config.piecewise_prefetch,
-                gpu_blocks=self.config.gpu_blocks,
+                gpu_blocks=self.config.resolve_gpu_blocks(),
             )
             self._tensor_manager.set_skip_discovery(self.config.skip_discovery)
 

@@ -61,6 +61,7 @@ from flextensor.offload_timing import (
     format_offload_timing_table,
 )
 from flextensor.shared_gpu_blocks import SharedGpuBlocks
+from flextensor.shared_gpu_pool_spec import SharedGpuPoolSpec
 from flextensor.shared_offload import SharedOffloadSession
 from flextensor.shm.coordinator import ShmCoordinatorError, ShmCreatorDiedError, ShmCreatorFailedError
 from flextensor.strategy import (

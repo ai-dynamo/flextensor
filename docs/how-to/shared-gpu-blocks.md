@@ -56,6 +56,38 @@ before changing the active loader, so the existing models remain usable. Prepare
 a new pool to change layouts; compiled view profiling can measure compiled timings
 before the initial allocation without a replan.
 
+## Save a shared-pool configuration
+
+Use a serializable `gpu_pool` specification when configurations must survive a
+JSON round trip:
+
+```python
+config = flextensor.OffloadConfig(
+    gpu_pool=flextensor.SharedGpuPoolSpec(
+        name="video-models", device="cuda:0", max_bytes=4 * 1024**3,
+        defer_allocation=True,
+    ),
+)
+restored = flextensor.OffloadConfig.model_validate_json(config.model_dump_json())
+pool = restored.resolve_gpu_blocks()
+```
+
+Managers initialized from matching specifications resolve the same pool in the
+current process. Configuration loading, copying, and pool resolution allocate
+no GPU storage. With deferred allocation, prepare every model and then call
+`pool.allocate()` as above. Keep a reference to the pool if resolving it before
+creating managers: the registry holds weak references and releases unused pools.
+Conflicting specifications for a live name raise an error.
+
+`gpu_pool.device` must match `cuda:{gpu_device}`. For example, selecting
+`gpu_device=1` requires `SharedGpuPoolSpec(..., device="cuda:1")`; the spec
+defaults to `cuda:0`. Mismatches are rejected during config validation,
+including JSON loading and `model_copy()` updates, before resolving a pool.
+
+`gpu_pool` and the existing runtime-only `gpu_blocks` field are mutually
+exclusive. Explicit `gpu_blocks` objects remain excluded from serialized configs.
+Pool names here are process-local; they do not connect to CUDA IPC brokers.
+
 ## Hold shared storage across a request
 
 Use an explicit claim around the complete generation loop:
