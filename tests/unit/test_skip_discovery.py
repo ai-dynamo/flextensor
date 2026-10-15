@@ -28,6 +28,7 @@ from torch import nn
 from flextensor.collectors import IterativeLayerStatistics, IterativeLayerStatisticsCollector
 from flextensor.config import OffloadConfig, load_config_from_env
 from flextensor.offload_manager import OffloadManager, OffloadPhase
+from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.tensor_manager import TensorManager
 
 
@@ -1002,6 +1003,28 @@ class TestOneShotWarningValueSemantics:
 
         with pytest.warns(UserWarning, match="load_strategy"):
             om.set_config(OffloadConfig(load_strategy=GreedyStrategy()))
+
+    def test_replacing_an_allocated_pool_warns_instead_of_comparing_tensors(self) -> None:
+        original, replacement = (SharedGpuBlocks(device="cpu", max_bytes=8) for _ in range(2))
+        original.allocate()
+        replacement.allocate()
+        om = self._make_manager(OffloadConfig(gpu_blocks=original))
+
+        with pytest.warns(UserWarning, match="gpu_blocks"):
+            om.set_config(om.config.model_copy(update={"gpu_blocks": replacement}))
+
+        assert om.config.gpu_blocks is replacement
+
+    def test_deep_copied_config_keeps_the_same_pool_without_warning(self) -> None:
+        pool = SharedGpuBlocks(device="cpu", max_bytes=8)
+        pool.allocate()
+        om = self._make_manager(OffloadConfig(gpu_blocks=pool))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            om.set_config(om.config.model_copy(update={"profiling_iters": 5}, deep=True))
+
+        assert om.config.gpu_blocks is pool
 
 
 class TestItersBeforeInferenceFloorsDiscoveryToo:

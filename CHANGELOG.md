@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `claim_memory(..., prepare_weights=False)` to defer weight loading to inference traps.
+
+- Add `SharedGpuBlocks` with deferred allocation, exclusive claims, streaming
+  and bulk full-model residency, profile reuse and CUDA graph replay.
+
+### Fixed
+
+- Preserve outer shared-memory claims across partial model forwards and repeated decoder steps.
+
+- Reject shared parameter objects across managers before moving weights.
+- Clear transfer tickets after aborted shared fills so inference can retry.
+
 
 ## [0.5.0] — 2026-10-12
 

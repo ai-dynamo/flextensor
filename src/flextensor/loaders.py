@@ -3,10 +3,12 @@
 import logging
 import os
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from functools import partial
-from typing import cast
+from typing import Any, cast
 
 import torch
 
@@ -27,11 +29,12 @@ from flextensor.host_pinning import HostPinner
 from flextensor.instrumentation import instrumentable
 from flextensor.offload_timing import OffloadTimingCollector
 from flextensor.piecewise_prefetch_policy import PiecewisePrefetchPolicy
+from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.shm.flexible_shm import FlexibleSharedMemory
 from flextensor.strategy_operations import find_transfers_for_preload
 
 from .collectors import IterativeLayerStatistics, LayerStatistics, TensorStatistics
-from .utils import clear_and_delete_tensor, delete_tensor, is_dense_layout
+from .utils import _DEFAULT_PACKED_TENSOR_ALIGNMENT_BYTES, clear_and_delete_tensor, delete_tensor, is_dense_layout
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1118,16 +1121,23 @@ class AllocationBlockController:
         shm_owner: FlexibleSharedMemory | None = None,
         host_pinner: HostPinner,
         release_tensor_memory: bool = True,
+        shared_gpu_blocks: SharedGpuBlocks | None = None,
     ) -> None:
         self.block_map_cpu = {}  # label to cpu block
         self.label_to_cpu_tensor_id_map = {}
         self.device_cpu = "cpu"
         self.device_gpu = device_gpu
         self.device_gpu_str = self._format_device_str(device_gpu)
-        self.block_map_gpu = {}  # block_id to gpu block
+        self.shared_gpu_blocks = shared_gpu_blocks
+        self.shared_ready = shared_gpu_blocks is None or not shared_gpu_blocks.defer_allocation
+        self._shared_layout_key = uuid.uuid4().hex
+        self._shared_model_binding: Callable[[], None] | None = None
+        if shared_gpu_blocks is not None and use_shm:
+            raise ValueError("gpu_blocks cannot be used with SHM")
+        self.block_map_gpu: dict[int, torch.Tensor] = {}  # block_id to gpu block
         self.label_to_gpu_block = {}
-        self.label_to_tensor_views_map = {}
-        self.gpu_block_view_map = {}
+        self.label_to_tensor_views_map: dict[str, list[torch.Tensor]] = {}
+        self.gpu_block_view_map: dict[str, torch.Tensor] = {}
         self.tensor_id_to_view_map: dict[int, torch.Tensor] = {}
         self.use_shm = use_shm
         attach_existing = use_shm and load_from_shm
@@ -1146,6 +1156,8 @@ class AllocationBlockController:
         self._construction_rollback = ConstructionRollback()
 
         try:
+            if shared_gpu_blocks is not None:
+                shared_gpu_blocks._attach_client(self._shared_layout_key)  # noqa: SLF001
             if release_tensor_memory and not attach_existing:
                 self._validate_source_storage(allocation_ordered, strategy_map, tensors_map)
             for index, (_block_id, layers) in enumerate(allocation_ordered.items()):
@@ -1177,21 +1189,26 @@ class AllocationBlockController:
                     self.block_map_cpu[label] = block
                     self.label_to_cpu_tensor_id_map[label] = tensor_ids_list
 
-                gpu_block = allocation_manager.create_max_block(device=self.device_gpu_str)
-                self._owned_blocks.append(gpu_block)
-                for label in layers:
-                    self.label_to_gpu_block[label] = gpu_block
+                if shared_gpu_blocks is None:
+                    gpu_block = allocation_manager.create_max_block(device=self.device_gpu_str)
+                    self._owned_blocks.append(gpu_block)
+                    for label in layers:
+                        self.label_to_gpu_block[label] = gpu_block
 
-            for label, cpu_block in self.block_map_cpu.items():
-                gpu_block = self.label_to_gpu_block[label]
-                gpu_tensor_views, gpu_block_view = cpu_block.project_views(gpu_block)
-                self.label_to_tensor_views_map[label] = gpu_tensor_views
-                block_id = label_to_block_id[label]
-                self.block_map_gpu[block_id] = gpu_block_view  # TODO: REMOVE!
-                self.gpu_block_view_map[label] = gpu_block_view
-
-            self.prepare_tensor_id_to_view_mapping()
+            if shared_gpu_blocks is not None and shared_gpu_blocks.defer_allocation:
+                _, needed_bytes = self._shared_slot_layout(allocation_ordered)
+                shared_gpu_blocks._register_layout(  # noqa: SLF001 - internal pool/controller preparation
+                    self._shared_layout_key,
+                    needed_bytes,
+                    partial(self._materialize_shared_slots, allocation_ordered, label_to_block_id),
+                )
+            else:
+                if shared_gpu_blocks is not None:
+                    self._bind_shared_gpu_slots(allocation_ordered, shared_gpu_blocks)
+                self._project_gpu_views(label_to_block_id)
         except BaseException as primary_error:
+            if shared_gpu_blocks is not None:
+                shared_gpu_blocks._unregister_layout(self._shared_layout_key)  # noqa: SLF001
             protected_blocks = self._construction_rollback.restore(attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS)
             protected_block_ids = {id(block) for block in protected_blocks}
             releasable_blocks = [block for block in self._owned_blocks if id(block) not in protected_block_ids]
@@ -1204,6 +1221,8 @@ class AllocationBlockController:
             self.shm_block_name_map.clear()
             if self._owned_blocks:
                 self._attach_cleanup_controller(primary_error)
+            elif shared_gpu_blocks is not None:
+                shared_gpu_blocks._detach_client(self._shared_layout_key)  # noqa: SLF001
             raise
 
     def _get_shm_prefix(self, index: int, layers: list[str]) -> str | None:
@@ -1294,6 +1313,68 @@ class AllocationBlockController:
         self.gpu_block_view_map.clear()
         self.tensor_id_to_view_map.clear()
 
+    def _project_gpu_views(self, label_to_block_id: dict[str, int]) -> None:
+        for label, cpu_block in self.block_map_cpu.items():
+            gpu_block = self.label_to_gpu_block[label]
+            gpu_tensor_views, gpu_block_view = cpu_block.project_views(gpu_block)
+            self.label_to_tensor_views_map[label] = gpu_tensor_views
+            self.block_map_gpu[label_to_block_id[label]] = gpu_block_view
+            self.gpu_block_view_map[label] = gpu_block_view
+        self.prepare_tensor_id_to_view_mapping()
+
+    def defer_model_binding(self, bind: Callable[[], None]) -> None:
+        self._shared_model_binding = bind
+
+    def _materialize_shared_slots(
+        self, allocation_ordered: dict[int, list[str]], label_to_block_id: dict[str, int]
+    ) -> None:
+        if self.shared_gpu_blocks is None:
+            raise RuntimeError("Deferred binding requires a shared pool")
+        self._bind_shared_gpu_slots(allocation_ordered, self.shared_gpu_blocks)
+        self._project_gpu_views(label_to_block_id)
+        if self._shared_model_binding is not None:
+            self._shared_model_binding()
+            self._shared_model_binding = None
+        self.shared_ready = True
+
+    def _shared_slot_layout(
+        self, allocation_ordered: dict[int, list[str]]
+    ) -> tuple[list[tuple[list[str], int, int]], int]:
+        """Size each physical slot for its largest packed layer."""
+        alignment = _DEFAULT_PACKED_TENSOR_ALIGNMENT_BYTES
+        layouts: list[tuple[list[str], int, int]] = []
+        offset = 0
+        for layers in allocation_ordered.values():
+            sizes: dict[str, int] = {}
+            for label in layers:
+                cpu_block = self.block_map_cpu.get(label)
+                if cpu_block is not None and cpu_block.block is not None:
+                    sizes[label] = int(cpu_block.block.numel())
+            if not sizes:
+                continue
+            labels = list(sizes)
+            nbytes = max(sizes.values())
+            layouts.append((labels, offset, nbytes))
+            offset += (nbytes + alignment - 1) // alignment * alignment if alignment > 1 else nbytes
+        return layouts, offset
+
+    def _bind_shared_gpu_slots(
+        self, allocation_ordered: dict[int, list[str]], shared_gpu_blocks: SharedGpuBlocks
+    ) -> None:
+        layouts, needed_bytes = self._shared_slot_layout(allocation_ordered)
+        storage = shared_gpu_blocks.ensure_storage(needed_bytes)
+        for labels, slot_offset, nbytes in layouts:
+            gpu_block = AllocationBlock.wrap_storage(
+                storage,
+                slot_offset,
+                nbytes,
+                host_pinner=self.host_pinner,
+                device=self.device_gpu_str,
+            )
+            self._owned_blocks.append(gpu_block)
+            for label in labels:
+                self.label_to_gpu_block[label] = gpu_block
+
     def _add_tensors(
         self,
         label: str,
@@ -1358,6 +1439,13 @@ class AllocationBlockController:
                 self.tensor_id_to_view_map[tensor_id] = view
 
     def get_tensor_id_to_view_mapping(self) -> dict[int, torch.Tensor]:
+        """Expose CPU metadata views until deferred GPU binding completes."""
+        if not self.shared_ready and not self.tensor_id_to_view_map:
+            return {
+                tensor_id: view
+                for label, block in self.block_map_cpu.items()
+                for tensor_id, view in zip(self.label_to_cpu_tensor_id_map[label], block.views, strict=True)
+            }
         return self.tensor_id_to_view_map
 
     def schedule_transfer(self, label: str, non_blocking: bool = True) -> None:
@@ -1379,6 +1467,9 @@ class AllocationBlockController:
             raise
 
     def shutdown(self) -> None:
+        if self.shared_gpu_blocks is not None:
+            self.shared_gpu_blocks._unregister_layout(self._shared_layout_key)  # noqa: SLF001
+        self._shared_model_binding = None
         protected_blocks = self._construction_rollback.restore(attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS)
         protected_block_ids = {id(block) for block in protected_blocks}
         failed_releases = self._release_blocks(
@@ -1391,6 +1482,8 @@ class AllocationBlockController:
             raise RuntimeError(
                 f"AllocationBlockController cleanup remains incomplete for {len(self._owned_blocks)} block(s)"
             )
+        if self.shared_gpu_blocks is not None:
+            self.shared_gpu_blocks._detach_client(self._shared_layout_key)  # noqa: SLF001
 
     def release_gpu_blocks(self) -> None:
         """Drop references to GPU blocks once no live tensor aliases them."""
@@ -1408,15 +1501,27 @@ class AllocationBlockController:
         Returns:
             Total GPU memory in bytes allocated for transfer blocks.
         """
+        seen_ptrs: set[int] = set()
         total_bytes = 0
         for gpu_block_view in self.block_map_gpu.values():
             # Use untyped_storage().nbytes() to get the full underlying allocation size,
-            # not just the view size (views share storage with the full GPU block)
+            # not just the view size (views share storage with the full GPU block).
+            # Unique slots packed into one uint8 must not be counted N times.
+            ptr = gpu_block_view.untyped_storage().data_ptr()
+            if ptr in seen_ptrs:
+                continue
+            seen_ptrs.add(ptr)
             total_bytes += gpu_block_view.untyped_storage().nbytes()
         return total_bytes
 
 
 class PreallocatedLoader(Loader):
+    device_gpu: torch.device
+    label_to_block_id: dict[str, int]
+    transfer_to_compute_map: dict[str, str]
+    transfer_stream: torch.cuda.Stream
+    _transfer_runtime: CudaTransferRuntime
+
     def __init__(
         self,
         allocation_controller: AllocationBlockController | RawBlockController,
@@ -1448,10 +1553,52 @@ class PreallocatedLoader(Loader):
         raise NotImplementedError
 
     def shutdown(self) -> None:
-        """
-        Release resources and clean up allocations.
-        """
+        gpu_blocks = getattr(self, "gpu_blocks", None)
+        if gpu_blocks is not None:
+            gpu_blocks.detach_owner(self)
         self.allocation_controller.shutdown()
+
+    def claim_memory(self, *, prepare_weights: bool = True) -> Any:
+        """Hold shared storage, optionally filling full-model weights before entry."""
+        return self._memory_claim(prepare_weights=prepare_weights)
+
+    def forward_memory(self) -> Any:
+        """Hold storage across the whole forward, preserving pipelined loading."""
+        return self._memory_claim(prepare_weights=False)
+
+    @contextmanager
+    def _memory_claim(self, *, prepare_weights: bool) -> Any:
+        pool = getattr(self, "gpu_blocks", None)
+        if pool is None:
+            raise RuntimeError("claim_memory() requires a shared GPU pool")
+        valid = pool.begin_forward(self)
+        if self._memory_claim_depth == 0:
+            self._memory_claim_pending = True
+        self._memory_claim_depth += 1
+        try:
+            previous = pool.take_previous_owner()
+            if previous is not None:
+                previous.join_after_forward()
+            if prepare_weights and self._unique_resident and not valid:
+                self._fill_all_unique_slots()
+                pool.mark_filled(self)
+            yield
+        except BaseException:
+            # Close pending transfers before dropping an aborted exclusive lease.
+            self._transfer_runtime.join()
+            if isinstance(
+                self, (PreallocatedBatchTransferTensorLoader, PreallocatedBatchTransferTensorLoaderReordered)
+            ):
+                self.scheduled_transfers.clear()
+            pool.abort_forward(self, release_all=self._memory_claim_depth == 1)
+            self._memory_claim_pending = True
+            raise
+        else:
+            pool.end_forward(self)
+        finally:
+            self._memory_claim_depth -= 1
+            if self._memory_claim_depth == 0:
+                self._memory_claim_pending = False
 
     def release_memory(self) -> None:
         """
@@ -1469,6 +1616,98 @@ class PreallocatedLoader(Loader):
         """
         return self.allocation_controller.get_gpu_memory_bytes()
 
+    def _init_unique_residency(
+        self,
+        *,
+        unique_resident: bool,
+        gpu_blocks: SharedGpuBlocks | None,
+    ) -> None:
+        """Attach exclusive-residency state used by the batch loaders."""
+        self.gpu_blocks = gpu_blocks
+        self._unique_resident = bool(unique_resident)
+        self._private_slots_valid = False
+        self._skip_h2d_this_forward = False
+        self._memory_claim_depth = 0
+        self._memory_claim_pending = False
+
+    def _fill_all_unique_slots(self) -> None:
+        """Copy every unique slot and join before returning."""
+        ordered = sorted(self.label_to_block_id.items(), key=lambda item: item[1])
+        if not ordered:
+            return
+        device = self.device_gpu
+        is_cuda = isinstance(device, torch.device) and device.type == "cuda"
+        if not is_cuda:
+            for label, _block_id in ordered:
+                self.allocation_controller.schedule_transfer(label, non_blocking=False)
+            return
+        tc = self.offload_timing_collector
+        self._transfer_runtime.begin()
+        for label, block_id in ordered:
+            compute_label = self.transfer_to_compute_map.get(label, label)
+            tc.record_transfer_start(label, self.transfer_stream)
+            self._transfer_runtime.submit(
+                block_id,
+                partial(self.allocation_controller.schedule_transfer, label),
+                trace_label=f"schedule={label} consume={compute_label}",
+            )
+            tc.record_transfer_end(label, self.transfer_stream)
+        self._transfer_runtime.join()
+
+    def _prepare_unique_residency(self) -> bool:
+        """Fill private bulk slots now; defer shared fills to the first forward.
+
+        Return True to skip the ordinary constructor preload."""
+        if self.gpu_blocks is not None:
+            return True
+        if not getattr(self, "_unique_resident", False):
+            return False
+        self._fill_all_unique_slots()
+        self._private_slots_valid = True
+        return True
+
+    def _claim_forward_residency(self) -> None:
+        """Claim shared slots and refill invalid full-model packs.
+
+        Bulk fill joins before compute, then later forwards reuse valid slots."""
+        gpu_blocks = getattr(self, "gpu_blocks", None)
+        unique_resident = getattr(self, "_unique_resident", False)
+        slots_valid = gpu_blocks.begin_forward(self) if gpu_blocks is not None else self._private_slots_valid
+        if gpu_blocks is not None:
+            # The context owns the lease; trap boundaries must not consume it.
+            if self._memory_claim_depth:
+                gpu_blocks.end_forward(self)
+            previous = gpu_blocks.take_previous_owner()
+            if previous is not None:
+                previous.join_after_forward()
+
+        self._memory_claim_pending = False
+        if not unique_resident:
+            if gpu_blocks is not None:
+                self.preload()
+            self._skip_h2d_this_forward = False
+            return
+        if slots_valid:
+            self._skip_h2d_this_forward = True
+            return
+        self._fill_all_unique_slots()
+        if gpu_blocks is not None:
+            gpu_blocks.mark_filled(self)
+        self._skip_h2d_this_forward = True
+
+    def _complete_forward_residency(self) -> None:
+        """Mark unique slots valid after a completed last-layer join."""
+        gpu_blocks = getattr(self, "gpu_blocks", None)
+        if gpu_blocks is not None:
+            if self._memory_claim_depth:
+                if self._unique_resident:
+                    gpu_blocks.mark_filled(self)
+            else:
+                gpu_blocks.end_forward(self, filled=self._unique_resident)
+            return
+        if getattr(self, "_unique_resident", False):
+            self._private_slots_valid = True
+
 
 @instrumentable
 class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
@@ -1481,6 +1720,8 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
         allocation_controller: AllocationBlockController | RawBlockController,
         offload_timing_collector: "OffloadTimingCollector | None" = None,
         piecewise_prefetch_policy: "PiecewisePrefetchPolicy | None" = None,
+        unique_resident: bool = False,
+        gpu_blocks: SharedGpuBlocks | None = None,
     ) -> None:
         super().__init__(
             allocation_controller,
@@ -1506,6 +1747,7 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
             self.last_layer_label = layer_stats[-1].label
 
         self.preload_transfers = find_transfers_for_preload(self.transfer_to_compute_map, layer_stats)
+        self._init_unique_residency(unique_resident=unique_resident, gpu_blocks=gpu_blocks)
         self.prepare()
 
     @_compiler_disable
@@ -1528,6 +1770,8 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
         self._transfer_runtime.join()
 
     def prepare(self) -> None:
+        if self._prepare_unique_residency():
+            return
         self.preload()
 
     @_compiler_disable
@@ -1535,7 +1779,7 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
         tc = self.offload_timing_collector
         pp = self.piecewise_prefetch_policy
 
-        if label == self.first_layer_label:
+        if label == self.first_layer_label or self._memory_claim_pending:
             recovering = self._transfer_runtime.is_active
             if recovering:
                 pending_count = len(self.scheduled_transfers)
@@ -1549,6 +1793,11 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
 
             tc.on_pass_start()
             pp.reset()
+            self._claim_forward_residency()
+
+        if getattr(self, "_skip_h2d_this_forward", False):
+            tc.record_compute_start(label)
+            return
 
         if not self._transfer_runtime.is_active:
             self._transfer_runtime.begin()
@@ -1614,6 +1863,7 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
 
             # After join: drop completion maps (incl. scheduled_transfers).
             self.scheduled_transfers.clear()
+            self._complete_forward_residency()
 
             if policy_error is not None:
                 raise policy_error
@@ -1669,6 +1919,8 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         allocation_controller: AllocationBlockController | RawBlockController,
         offload_timing_collector: "OffloadTimingCollector | None" = None,
         piecewise_prefetch_policy: "PiecewisePrefetchPolicy | None" = None,
+        unique_resident: bool = False,
+        gpu_blocks: SharedGpuBlocks | None = None,
     ) -> None:
         super().__init__(
             allocation_controller,
@@ -1696,6 +1948,10 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
             self.last_layer_label = layer_stats[-1].label
 
         self.preload_transfers = find_transfers_for_preload(self.transfer_to_compute_map, layer_stats)
+        self._init_unique_residency(
+            unique_resident=unique_resident,
+            gpu_blocks=gpu_blocks,
+        )
         self.prepare()
 
     @_compiler_disable
@@ -1719,6 +1975,8 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         self._transfer_runtime.join()
 
     def prepare(self) -> None:
+        if self._prepare_unique_residency():
+            return
         self.preload()
 
     @_compiler_disable
@@ -1726,7 +1984,7 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         tc = self.offload_timing_collector
         pp = self.piecewise_prefetch_policy
 
-        if label == self.first_layer_label:
+        if label == self.first_layer_label or self._memory_claim_pending:
             recovering = self._transfer_runtime.is_active
             if recovering:
                 pending_count = len(self.scheduled_transfers)
@@ -1740,6 +1998,11 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
 
             tc.on_pass_start()
             pp.reset()
+            self._claim_forward_residency()
+
+        if getattr(self, "_skip_h2d_this_forward", False):
+            tc.record_compute_start(label)
+            return
 
         if not self._transfer_runtime.is_active:
             self._transfer_runtime.begin()
@@ -1818,6 +2081,7 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
 
             # After join: drop completion maps (incl. scheduled_transfers).
             self.scheduled_transfers.clear()
+            self._complete_forward_residency()
 
             if policy_error is not None:
                 raise policy_error

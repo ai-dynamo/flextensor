@@ -14,7 +14,9 @@ from flextensor.collectors import TensorStatistics
 from flextensor.construction_rollback import ConstructionRollback
 from flextensor.host_pinning import NoOpHostPinner
 from flextensor.loaders import AllocationBlockController
+from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.state_handler import LoaderInputData
+from flextensor.strategy import UniqueBlockResidentStrategy
 from flextensor.tensor_manager import TensorManager
 from flextensor.utils import get_tensor_data, set_tensor_data
 
@@ -669,11 +671,15 @@ class _WrapperConstructionError(RuntimeError):
 
 
 @pytest.mark.parametrize("rearrange_transfers", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
 def test_wrapper_construction_failure_aborts_controller_and_same_tensors_retry(
     rearrange_transfers: bool,
+    shared: bool,
 ) -> None:
     manager = TensorManager.__new__(TensorManager)
     manager.rearrange_transfers = rearrange_transfers
+    manager.tensor_manager_load_strategy = UniqueBlockResidentStrategy() if shared else None
+    manager.gpu_blocks = SharedGpuBlocks(device="cpu") if shared else None
     manager.shm_namespace = None
     manager.use_shm = False
     manager.load_from_shm = False
@@ -703,7 +709,7 @@ def test_wrapper_construction_failure_aborts_controller_and_same_tensors_retry(
     primary_error = _WrapperConstructionError("wrapper construction failed")
     loader_target = (
         "flextensor.tensor_manager.PreallocatedBatchTransferTensorLoaderReordered"
-        if rearrange_transfers
+        if rearrange_transfers and not shared
         else "flextensor.tensor_manager.PreallocatedBatchTransferTensorLoader"
     )
 
@@ -713,7 +719,9 @@ def test_wrapper_construction_failure_aborts_controller_and_same_tensors_retry(
         return controller
 
     def fail_wrapper(*args, allocation_controller, **kwargs):
-        del args, kwargs
+        del args
+        assert kwargs["unique_resident"] is shared
+        assert kwargs["gpu_blocks"] is manager.gpu_blocks
         blocks_at_handoff.extend(allocation_controller._owned_blocks)
         assert weight.numel() == 0
         raise primary_error

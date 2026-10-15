@@ -62,6 +62,7 @@ from flextensor.offload_timing import (
 )
 from flextensor.piecewise_prefetch_policy import PiecewisePrefetchPolicy
 from flextensor.profile_block_controller import ProfileBlockController
+from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.shm.flexible_shm import FlexibleSharedMemory  # noqa: TC001 - beartype checks attribute assignments
 from flextensor.state_adoption import PinningMode, target_from_profile
 from flextensor.state_handler import (
@@ -76,7 +77,9 @@ from flextensor.strategy import (
     KnapsackStrategy,
     NthLayerStrategy,
     Strategy,
+    UniqueBlockResidentStrategy,
 )
+from flextensor.strategy.protocol import StrategyComputeError
 from flextensor.strategy.utils import compute_label_to_size_map, log_block_table, strategy_has_transfer_gaps
 from flextensor.strategy_operations import (
     create_allocation_ordered,
@@ -426,6 +429,7 @@ class TensorManager:
         _piecewise_prefetch: PiecewisePrefetchMode = "warn",
         _offload_timing_log_every: int = OFFLOAD_TIMING_LOG_EVERY,
         _offload_timing_measure_max_passes: int = OFFLOAD_TIMING_MEASURE_MAX_PASSES,
+        gpu_blocks: SharedGpuBlocks | None = None,
     ) -> None:
         """
         Initialize TensorManager with configurable tensor loading strategy.
@@ -509,6 +513,10 @@ class TensorManager:
             _offload_timing_measure_max_passes: Internal — max finalized passes in
                 the durable measure store (ring buffer).
                 (default: :data:`~flextensor.offload_timing.OFFLOAD_TIMING_MEASURE_MAX_PASSES`)
+            gpu_blocks: Optional exclusive GPU buffer shared by two named
+                managers. Attached only when the inference loader is built
+                (profile keeps a private rotating block). Supports streaming
+                and full-model residency. (default: None)
         """
         if remove_layers_operations is None:
             remove_layers_operations = []
@@ -559,6 +567,11 @@ class TensorManager:
         if self.enable_diagnostics:
             ensure_diagnostics_visible()
         self._max_gpu_mem_fraction = max_gpu_mem_fraction
+        self.gpu_blocks = gpu_blocks
+        if gpu_blocks is not None and loader_type != "allocation_block_transfer":
+            raise ValueError(
+                f"gpu_blocks requires loader_type='allocation_block_transfer'; got loader_type={loader_type!r}."
+            )
 
         self.traps_duration_ms = 0.0
         self.model_ids: set[int] = set()
@@ -1409,7 +1422,8 @@ class TensorManager:
         # Apply transfer rearrangement only during fresh computation (prepare_state=True)
         # When loading from state, rearrangements were already applied
         tensor_loader_class: Any = PreallocatedBatchTransferTensorLoader
-        if self.rearrange_transfers:
+        unique_resident = self._is_unique_resident()
+        if self.rearrange_transfers and not unique_resident:
             tensor_loader_class = PreallocatedBatchTransferTensorLoaderReordered
             if prepare_state:
                 transfer_to_compute_map, label_to_block_id, remapped_layers = rearrange_transfers(
@@ -1441,6 +1455,8 @@ class TensorManager:
             allocation_controller=block_controller,
             offload_timing_collector=self._make_offload_timing_collector(),
             piecewise_prefetch_policy=self._make_piecewise_prefetch_policy(),
+            unique_resident=unique_resident,
+            gpu_blocks=None,
         )
 
         if prepare_state:
@@ -1506,6 +1522,9 @@ class TensorManager:
             logger.warning("SHM enabled but shm_namespace is None — using PID-based block names (not shareable)")
         return None
 
+    def _is_unique_resident(self) -> bool:
+        return isinstance(self.tensor_manager_load_strategy, UniqueBlockResidentStrategy)
+
     def _setup_allocation_block_loader(
         self, data: LoaderInputData, *, prepare_state: bool = True, release_tensor_memory: bool = True
     ) -> None:
@@ -1528,7 +1547,8 @@ class TensorManager:
         # Apply transfer rearrangement only during fresh computation (prepare_state=True)
         # When loading from state, rearrangements were already applied
         tensor_loader_class: Any = PreallocatedBatchTransferTensorLoader
-        if self.rearrange_transfers:
+        unique_resident = self._is_unique_resident()
+        if self.rearrange_transfers and not unique_resident:
             tensor_loader_class = PreallocatedBatchTransferTensorLoaderReordered
             if prepare_state:
                 transfer_to_compute_map, label_to_block_id, remapped_layers = rearrange_transfers(
@@ -1555,6 +1575,7 @@ class TensorManager:
             shm_owner=self.shm_owner,
             host_pinner=self.host_pinner,
             release_tensor_memory=release_tensor_memory,
+            shared_gpu_blocks=self.gpu_blocks,
         )
 
         tensor_layer_loader = None
@@ -1567,6 +1588,8 @@ class TensorManager:
                 allocation_controller=block_controller,
                 offload_timing_collector=self._make_offload_timing_collector(),
                 piecewise_prefetch_policy=self._make_piecewise_prefetch_policy(),
+                unique_resident=unique_resident,
+                gpu_blocks=self.gpu_blocks,
             )
             self.tensor_layer_loader = tensor_layer_loader
 
@@ -1625,7 +1648,10 @@ class TensorManager:
         Returns:
             Dictionary mapping tensor size (bytes) to transfer time (ms).
         """
-        if isinstance(self.tensor_manager_load_strategy, (KnapsackStrategy, GreedyStrategy, NthLayerStrategy)):
+        if isinstance(
+            self.tensor_manager_load_strategy,
+            (KnapsackStrategy, GreedyStrategy, NthLayerStrategy, UniqueBlockResidentStrategy),
+        ):
             return extract_memory_transfers_from_layer_stats(self.stats)
         return benchmark_memory_transfers(self.stats, self.device_gpu)
 
@@ -1739,7 +1765,10 @@ class TensorManager:
                 until a compiled-duration replan rebuilds the loader.
         """
         memory_stats = self.memory_transfer_stats
-        max_gpu_mem_bytes = resolve_gpu_budget(self._max_gpu_mem_fraction, self.device_gpu, logger=logger)
+        shared_bytes = self.gpu_blocks.allocated_bytes if self.gpu_blocks is not None else 0
+        max_gpu_mem_bytes = resolve_gpu_budget(
+            self._max_gpu_mem_fraction, self.device_gpu, logger=logger, reusable_bytes=shared_bytes
+        )
         budget_reservation = reserve_strategy_invisible_gpu_budget(
             max_gpu_mem_bytes,
             model=self.model,
@@ -1765,14 +1794,18 @@ class TensorManager:
         strategy_gpu_budget = budget_reservation.effective_budget
         result = self.tensor_manager_load_strategy.compute(self.stats, memory_stats, strategy_gpu_budget)
         load_strategy = remove_layers_compound(result.strategy_map, self.stats, self.remove_layers_operations)
+        if shared_bytes and self._max_gpu_mem_fraction is not None and result.block_data is not None:
+            self._validate_shared_plan_budget(
+                load_strategy, result.block_data, shared_bytes, budget_reservation.reserved_bytes
+            )
         self.traps_duration_ms = _compute_duration(self.stats)
         self.load_strategy = load_strategy
         self.block_data = result.block_data
 
         # Auto-enable rearrange_transfers when there are permanent gap layers
-        # (layers with zero tensors).  The reordered loader can shift transfers
-        # into those gap slots for better amortisation.
-        if not self.rearrange_transfers:
+        # (layers with zero tensors).  Unique-slot residency is identity fill
+        # and must not be remapped onto a rotating pipeline.
+        if not self.rearrange_transfers and not self._is_unique_resident():
             has_permanent_gaps = any(len(layer.tensors) == 0 and i > 0 for i, layer in enumerate(self.stats))
             if has_permanent_gaps and strategy_has_transfer_gaps(load_strategy, self.stats):
                 self.rearrange_transfers = True
@@ -1798,6 +1831,36 @@ class TensorManager:
             )
 
         self._create_loader(loader_data, prepare_state=True, release_tensor_memory=release_tensor_memory)
+
+    def _validate_shared_plan_budget(
+        self,
+        load_strategy: dict[str, list[TensorStatistics]],
+        blocks: BlockStrategyData,
+        shared_bytes: int,
+        invisible_bytes: int,
+    ) -> None:
+        """Credit only the shared bytes used by this plan, not unused capacity."""
+        sizes = blocks.block_sizes
+        block_bytes = sum(sizes.values() if isinstance(sizes, dict) else sizes)
+        budget = resolve_gpu_budget(
+            self._max_gpu_mem_fraction,
+            self.device_gpu,
+            logger=logger,
+            reusable_bytes=min(shared_bytes, block_bytes),
+        )
+        offloaded = {tensor.tensor_id for tensors in load_strategy.values() for tensor in tensors}
+        resident_sizes = {
+            tensor.tensor_id: tensor.size_bytes
+            for layer in self.stats
+            for tensor in layer.tensors
+            if tensor.tensor_id not in offloaded
+        }
+        required = block_bytes + sum(resident_sizes.values()) + invisible_bytes
+        if budget is not None and required > budget:
+            raise StrategyComputeError(
+                "Shared offload exceeds the GPU weight budget: "
+                "unused pool capacity cannot fund private resident weights"
+            )
 
     def _rewrite_durations_with_compiled(self, durations_by_label: dict[str, float]) -> tuple[list, int]:
         """Return a new ``stats`` list with compiled durations, plus the rewrite count.
@@ -1859,6 +1922,10 @@ class TensorManager:
         Returns:
             True if replanned; False if nothing to do.
         """
+        if getattr(self, "gpu_blocks", None) is not None:
+            raise RuntimeError(
+                "Strategy replan is not supported with shared GPU blocks; prepare a new pool to change the layout"
+            )
         if not durations_by_label:
             logger.warning("FlexTensor re-plan: no compiled durations supplied; keeping eager-profile strategy.")
             return False
@@ -1976,6 +2043,14 @@ class TensorManager:
             shm_block_name_map=shm_block_name_map,
         )
 
+    def _validate_state_residency(self, state: TensorManagerState) -> None:
+        """Reject incompatible saved plans before moving or rebinding weights."""
+        strategy = getattr(self, "tensor_manager_load_strategy", None)
+        unique = isinstance(strategy, UniqueBlockResidentStrategy)
+        slots = list(state.label_to_block_id.values())
+        if unique and len(set(slots)) != len(slots):
+            raise ValueError("Saved profile reuses GPU slots; full-model residency requires unique slots. Re-profile.")
+
     def restore_state(
         self,
         model: torch.nn.Module | dict[str, object] | ModelDict,
@@ -1984,6 +2059,7 @@ class TensorManager:
         load_from_shm: bool = False,
     ) -> None:
         """Delegate to TensorManagerStateHandler for state restoration."""
+        self._validate_state_residency(state)
         state_handler = TensorManagerStateHandler(self)
         state_handler.restore_state(
             cast("torch.nn.Module | dict[str, object]", model), state, load_from_shm=load_from_shm
@@ -2063,6 +2139,7 @@ class TensorManager:
                 incompatible with this manager or model, or its metadata is invalid.
             RuntimeError: If the planned transition exceeds available capacity.
         """
+        self._validate_state_residency(state)
         if state.loader_type != self.loader_type:
             raise ValueError(
                 f"Saved state uses loader_type='{state.loader_type}' but TensorManager is configured "
@@ -2122,6 +2199,7 @@ class TensorManager:
             model: Model whose state-adoption plan was executed.
             state: Saved profile used to create that plan.
         """
+        self._validate_state_residency(state)
         TensorManagerStateHandler(self).restore_state(model, state, preprocess_model_state=False)
 
     def _save_state_to_file(self, file_path: Path | str) -> None:
@@ -2332,6 +2410,9 @@ class TensorManager:
         for label, views in views_by_label.items():
             for tensor_id, source_view in zip(controller.label_to_cpu_tensor_id_map[label], views, strict=True):
                 tensor = self.tensors_map[tensor_id]
+                if isinstance(controller, AllocationBlockController) and not controller.shared_ready:
+                    set_tensor_data(tensor, source_view)
+                    continue
                 current_data = get_tensor_data(tensor)
                 current_storage = current_data.untyped_storage()._cdata  # noqa: SLF001
                 loader_storage = (
@@ -2599,8 +2680,15 @@ class TensorManager:
         new_model = model
         if self.loader_type in {"allocation_block_transfer", "raw_block_transfer"}:
             block_controller = self.tensor_layer_loader.allocation_controller
-            tensor_id_to_view_map = block_controller.get_tensor_id_to_view_mapping()
-            self._prepare_view_model_from_id_to_view_map(new_model, tensor_id_to_view_map)
+            if isinstance(block_controller, AllocationBlockController) and not block_controller.shared_ready:
+                block_controller.defer_model_binding(
+                    lambda: self._prepare_view_model_from_id_to_view_map(
+                        new_model, block_controller.get_tensor_id_to_view_mapping()
+                    )
+                )
+            else:
+                tensor_id_to_view_map = block_controller.get_tensor_id_to_view_mapping()
+                self._prepare_view_model_from_id_to_view_map(new_model, tensor_id_to_view_map)
 
         return new_model
 

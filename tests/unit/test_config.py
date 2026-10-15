@@ -10,6 +10,7 @@ This test suite validates:
 4. Edge cases (case sensitivity, invalid values, etc.)
 """
 
+import copy
 import logging
 import os
 import warnings
@@ -31,7 +32,14 @@ from flextensor.config import (
     load_config_from_env,
     load_config_from_file,
 )
-from flextensor.strategy import AdaptiveStrategy, GreedyStrategy, KnapsackStrategy, NthLayerStrategy
+from flextensor.shared_gpu_blocks import SharedGpuBlocks
+from flextensor.strategy import (
+    AdaptiveStrategy,
+    GreedyStrategy,
+    KnapsackStrategy,
+    NthLayerStrategy,
+    UniqueBlockResidentStrategy,
+)
 from flextensor.utils import config_field_was_set
 
 
@@ -79,6 +87,18 @@ def test_resolve_load_strategy_builds_fresh_configured_defaults() -> None:
     assert first.min_blocks == 3
 
 
+def test_resolve_load_strategy_full_model_uses_unique_resident() -> None:
+    config = OffloadConfig(residency="full_model")
+    strategy = config_module.resolve_load_strategy(config)
+    assert isinstance(strategy, UniqueBlockResidentStrategy)
+
+
+def test_resolve_load_strategy_full_model_keeps_explicit_unique_strategy() -> None:
+    strategy = UniqueBlockResidentStrategy(threshold_mb=0.0)
+    config = OffloadConfig(residency="full_model", load_strategy=strategy)
+    assert config_module.resolve_load_strategy(config) is strategy
+
+
 @pytest.fixture(autouse=True)
 def isolate_config_environment():
     original_env = os.environ.copy()
@@ -108,6 +128,8 @@ class TestOffloadConfig:
         assert config.profile_storage_dir is None
         assert config.profile_read_only is False
         assert config.load_strategy is None
+        assert config.residency == "streaming"
+        assert config.gpu_blocks is None
         assert config.min_blocks == 4
         assert config.max_gpu_mem_fraction is None
         assert config.external_compile is False
@@ -296,6 +318,78 @@ class TestOffloadConfig:
             config = OffloadConfig(external_compile=True, transfer_mode=transfer_mode)
             assert config.external_compile is True
             assert config.transfer_mode == transfer_mode
+
+    def test_full_model_residency_rejects_strategy_transfer_mode(self):
+        with pytest.raises(ValidationError, match="residency='full_model' requires a block transfer_mode"):
+            OffloadConfig(residency="full_model", transfer_mode="strategy")
+
+    def test_full_model_residency_rejects_non_unique_strategy(self):
+        with pytest.raises(ValidationError, match="UniqueBlockResidentStrategy"):
+            OffloadConfig(residency="full_model", load_strategy=NthLayerStrategy(nth_layer=2))
+
+    def test_gpu_blocks_accept_streaming(self):
+        pool = SharedGpuBlocks(device="cpu")
+        config = OffloadConfig(gpu_blocks=pool)
+        assert config.residency == "streaming"
+        assert config.gpu_blocks is pool
+
+    def test_gpu_blocks_require_allocation_block_transfer(self):
+        with pytest.raises(ValidationError, match="gpu_blocks requires transfer_mode='allocation_block_transfer'"):
+            OffloadConfig(
+                residency="full_model",
+                transfer_mode="raw_block_transfer",
+                gpu_blocks=SharedGpuBlocks(device="cpu"),
+            )
+
+    def test_gpu_blocks_accepted_with_full_model(self):
+        gpu_blocks = SharedGpuBlocks(device="cpu")
+        config = OffloadConfig(residency="full_model", gpu_blocks=gpu_blocks)
+        assert config.gpu_blocks is gpu_blocks
+        copied = config.model_copy(update={"profiling_iters": 3})
+        assert copied.gpu_blocks is gpu_blocks
+        assert copied.residency == "full_model"
+
+    def test_model_copy_preserves_gpu_blocks_with_streaming(self):
+        config = OffloadConfig(residency="full_model", gpu_blocks=SharedGpuBlocks(device="cpu"))
+        copied = config.model_copy(update={"residency": "streaming"})
+        assert copied.residency == "streaming"
+        assert copied.gpu_blocks is config.gpu_blocks
+
+    @pytest.mark.parametrize("update", [None, {}, {"profiling_iters": 3}])
+    def test_deep_model_copy_preserves_pool_and_copies_configuration(self, update):
+        pool = SharedGpuBlocks(device="cpu", max_bytes=8)
+        pool.allocate()
+        config = OffloadConfig(
+            gpu_blocks=pool, include_patterns=["layers.*"], load_strategy=UniqueBlockResidentStrategy()
+        )
+
+        copied = config.model_copy(update=update, deep=True)
+
+        assert copied.gpu_blocks is pool
+        assert copied.gpu_blocks.storage is pool.storage
+        assert copied.model_fields_set == config.model_fields_set | set(update or {})
+        assert copied.load_strategy is not config.load_strategy
+        copied.load_strategy.threshold_mb = 0.5
+        copied.include_patterns.append("head")
+        assert config.load_strategy.threshold_mb == 0.1
+        assert config.include_patterns == ["layers.*"]
+        if update:
+            assert copied.profiling_iters == update["profiling_iters"]
+
+    def test_deepcopy_preserves_pool(self):
+        config = OffloadConfig(gpu_blocks=SharedGpuBlocks(device="cpu"))
+        assert copy.deepcopy(config).gpu_blocks is config.gpu_blocks
+
+    @pytest.mark.parametrize("replace_pool", [False, True])
+    def test_deep_model_copy_can_replace_or_remove_pool(self, replace_pool):
+        pool = SharedGpuBlocks(device="cpu")
+        replacement = SharedGpuBlocks(device="cpu") if replace_pool else None
+        config = OffloadConfig(gpu_blocks=pool)
+
+        copied = config.model_copy(update={"gpu_blocks": replacement}, deep=True)
+
+        assert copied.gpu_blocks is replacement
+        assert config.gpu_blocks is pool
 
     def test_profile_mode_invalid_rejected(self):
         """Unknown profile_mode values are rejected by the Literal validator."""
@@ -687,6 +781,16 @@ class TestLoadConfigFromEnv:
         os.environ["FT_PROFILE_MODE"] = "view"
         config = load_config_from_env()
         assert config.profile_mode == "view"
+
+    def test_load_residency_from_env(self):
+        os.environ["FT_RESIDENCY"] = "full_model"
+        config = load_config_from_env()
+        assert config.residency == "full_model"
+
+    def test_load_residency_from_env_rejects_invalid(self):
+        os.environ["FT_RESIDENCY"] = "bogus"
+        with pytest.raises(ValidationError, match="residency"):
+            load_config_from_env()
 
     def test_load_profile_mode_from_env_rejects_invalid(self):
         """Invalid FT_PROFILE_MODE values must surface as a ValidationError.
@@ -1365,11 +1469,13 @@ class TestGetFieldTypes:
         """Test that string fields are correctly identified."""
         field_types = _get_field_types()
         assert field_types["transfer_mode"] is str
+        assert field_types["residency"] is str
 
     def test_complex_fields(self):
         """Test that complex fields (like strategies) are marked as object."""
         field_types = _get_field_types()
         assert field_types["load_strategy"] is object
+        assert field_types["gpu_blocks"] is object
 
     def test_list_fields(self):
         """Test that list fields are correctly identified."""

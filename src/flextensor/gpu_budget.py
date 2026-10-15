@@ -69,6 +69,7 @@ def resolve_gpu_budget(
     *,
     min_gpu_budget_bytes: int = MIN_GPU_BUDGET_BYTES,
     logger: logging.Logger | None = None,
+    reusable_bytes: int = 0,
 ) -> int | None:
     """Resolve runtime GPU memory budget from fraction and current device state.
 
@@ -79,13 +80,18 @@ def resolve_gpu_budget(
     The ``reserved - allocated`` term accounts for PyTorch allocator cache that
     CUDA reports as used but is actually reusable (reserved >= allocated is a
     PyTorch allocator invariant).
+
+    ``reusable_bytes`` credits live shared storage that this plan can reuse.
+    Callers must bound it by the plan's shared blocks, never private residents.
     """
+    if reusable_bytes < 0:
+        raise ValueError("reusable_bytes must be non-negative")
     if max_gpu_mem_fraction is None:
         return None
 
     memory = CUDAMemorySnapshot.capture(device_gpu)
     budget = int(memory.total_bytes * max_gpu_mem_fraction)
-    available = memory.available_bytes
+    available = memory.available_bytes + reusable_bytes
 
     if available < min_gpu_budget_bytes:
         raise RuntimeError(
@@ -99,11 +105,12 @@ def resolve_gpu_budget(
         budget_logger = logger or LOGGER
         budget_logger.warning(
             "Capping GPU memory budget from %.2f GiB to %.2f GiB "
-            "(available: %.2f GiB free_cuda + %.2f GiB allocator cache)",
+            "(available: %.2f GiB free_cuda + %.2f GiB allocator cache + %.2f GiB reusable shared storage)",
             budget / _GIB,
             available / _GIB,
             memory.free_bytes / _GIB,
             memory.reusable_cache_bytes / _GIB,
+            reusable_bytes / _GIB,
         )
         budget = available
 

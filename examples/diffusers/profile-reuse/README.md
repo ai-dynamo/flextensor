@@ -45,6 +45,19 @@ python run_infer.py \
     --output eagle.mp4
 ```
 
+## Shared GPU buffers
+
+Load both saved profiles into a deferred pool, allocate once, and reuse its
+storage as Wan switches between the two transformers:
+
+```bash
+python run_infer.py --profile-dir ./wan_profile --shared-buffers --output shared.mp4
+```
+
+The saved streaming schedules are preserved; private resident weights and
+non-transformer components retain their existing placement. Pass `--seed` for
+repeatable output.
+
 ## Prerequisites
 
 - A CUDA-capable GPU.

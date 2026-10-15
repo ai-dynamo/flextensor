@@ -175,6 +175,22 @@ def test_replan_raises_after_loader_release_when_build_fails() -> None:
     assert [stat.duration for stat in tm.stats] == [stat.duration for stat in original_stats]
 
 
+def test_shared_replan_rejected_before_weights_or_loader_change() -> None:
+    from flextensor.shared_gpu_blocks import SharedGpuBlocks
+
+    tm, build, old_loader = _make_manager({"layer": 1.0})
+    tm.gpu_blocks = SharedGpuBlocks(device="cpu")
+    original = torch.ones(4)
+    param = torch.nn.Parameter(torch.zeros(4))
+    tm.tensors_map = {id(param): param}
+    tm._replan_source_data = {id(param): original}
+    with pytest.raises(RuntimeError, match="not supported with shared GPU blocks"):
+        tm.replan_from_compiled_durations({"layer": 0.5}, object())
+    assert torch.equal(param, torch.zeros(4))
+    old_loader.shutdown.assert_not_called()
+    build.assert_not_called()
+
+
 def _make_load_mode_manager(*, armed: bool) -> tuple[TensorManager, MagicMock]:
     """Minimal TM for ``prepare_infer_load_mode`` release/snapshot contracts."""
     tm = TensorManager.__new__(TensorManager)

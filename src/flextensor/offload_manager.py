@@ -41,6 +41,7 @@ from flextensor.offload_timing import (
     OffloadTimingReport,
     format_offload_timing_table,
 )
+from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.shm.flexible_shm import FlexibleSharedMemory  # noqa: TC001 - runtime beartype annotation
 from flextensor.state_handler import TensorManagerState  # noqa: TC001 - runtime beartype annotation
 from flextensor.tensor_discovery import (
@@ -319,6 +320,8 @@ _TENSOR_MANAGER_ONESHOT_FIELDS: tuple[str, ...] = (
     "gpu_device",
     "include_patterns",
     "load_strategy",
+    "residency",
+    "gpu_blocks",
     "max_gpu_mem_fraction",
     "min_blocks",
     "num_blocks",
@@ -351,6 +354,8 @@ def _one_shot_value_differs(old: Any, new: Any) -> bool:
     """
     if old is new:
         return False
+    if isinstance(old, SharedGpuBlocks) or isinstance(new, SharedGpuBlocks):
+        return True
     if type(old) is type(new) and hasattr(old, "__dict__") and not isinstance(old, (str, bytes)):
         return bool(vars(old) != vars(new))
     return bool(old != new)
@@ -395,12 +400,21 @@ class OffloadModelProxy(ObjectWrapper):
         return model  # type: ignore[no-any-return]
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        """Invoke the underlying model; phase transitions fire via a forward hook."""
-        return self._get_model()(*args, **kwargs)
+        """Keep shared storage leased until the entire forward has finished."""
+        from flextensor.loaders import PreallocatedLoader
+
+        manager = object.__getattribute__(self, "offload_manager")
+        model = self._get_model()
+        if manager.phase is OffloadPhase.INFERENCE:
+            loader = getattr(manager.get_tensor_manager(), "tensor_layer_loader", None)
+            if isinstance(loader, PreallocatedLoader) and getattr(loader, "gpu_blocks", None) is not None:
+                with loader.forward_memory():
+                    return model(*args, **kwargs)
+        return model(*args, **kwargs)
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
-        """Invoke the underlying model; phase transitions fire via a forward hook."""
-        return self._get_model()(*args, **kwargs)
+        """Use the same lease boundary as calling the proxy."""
+        return OffloadModelProxy.__call__(self, *args, **kwargs)
 
     # Special methods that need explicit delegation (not handled by __getattr__)
     # These are required for proper proxy behavior:
@@ -447,6 +461,7 @@ class OffloadManager:
 
     def __init__(self, name: str) -> None:
         self.name = name
+        self._shared_parameter_pool: SharedGpuBlocks | None = None
         self._compiled = CompiledOffload(self)
         self.config = OffloadConfig()
         self._tensor_manager: TensorManagerProtocol | None = None
@@ -715,6 +730,8 @@ class OffloadManager:
         if self._compiled.tail_state is CompiledOffloadTailState.FAILED:
             return "an earlier replan failed, so inference is already unsafe; restart the process"
         tm = self._tensor_manager
+        if tm is not None and getattr(tm, "gpu_blocks", None) is not None:
+            return "strategy replan is not supported with shared GPU blocks; prepare a new pool to change the layout"
         if tm is None or not tm.replan_source_weights_available:
             return (
                 "FlexTensor no longer retains the source weights a rebuild needs "
@@ -816,7 +833,21 @@ class OffloadManager:
             raise RuntimeError("No model provided and no model has been offloaded yet.")
         if tensor_manager is None:
             raise RuntimeError("Tensor manager initialization failed")
+        self._register_shared_parameters(target_model)
         tensor_manager.load_profile(resolved_dir, target_model)
+
+    def _register_shared_parameters(self, model: nn.Module) -> None:
+        pool = self.config.gpu_blocks
+        if self._shared_parameter_pool is not None and self._shared_parameter_pool is not pool:
+            raise RuntimeError("Release the manager before changing its shared GPU pool")
+        if pool is not None:
+            pool._register_model_parameters(self, model)  # noqa: SLF001
+            self._shared_parameter_pool = pool
+
+    def _unregister_shared_parameters(self) -> None:
+        if self._shared_parameter_pool is not None:
+            self._shared_parameter_pool._unregister_model_parameters(self)  # noqa: SLF001
+            self._shared_parameter_pool = None
 
     def _require_shm_allocation_mode(self) -> None:
         """Require the only loader mode that supports shared restored blocks."""
@@ -862,6 +893,22 @@ class OffloadManager:
     def join_after_forward(self) -> None:
         if self._tensor_manager is not None:
             self._tensor_manager.join_after_forward()
+
+    def claim_memory(self, *, prepare_weights: bool = True) -> Any:
+        """Hold shared storage for this model on the current thread and stream.
+
+        By default, fill missing full-model weights before entry, including
+        for CUDA graph replay. Set prepare_weights=False to let forward
+        traps load weights according to the configured strategy.
+        """
+        from flextensor.loaders import PreallocatedLoader
+
+        if self._current_phase is not OffloadPhase.INFERENCE or self._tensor_manager is None:
+            raise RuntimeError("claim_memory() requires a model prepared for inference")
+        loader = getattr(self._tensor_manager, "tensor_layer_loader", None)
+        if not isinstance(loader, PreallocatedLoader):
+            raise RuntimeError("claim_memory() requires a shared block loader")
+        return loader.claim_memory(prepare_weights=prepare_weights)
 
     def get_gpu_memory_usage(self) -> GPUMemoryUsage:
         """Get GPU memory usage by FlexTensor in inference mode.
@@ -1029,6 +1076,7 @@ class OffloadManager:
                 profile_mode=self.config.profile_mode,
                 _offload_timing=self.config.offload_timing,
                 _piecewise_prefetch=self.config.piecewise_prefetch,
+                gpu_blocks=self.config.gpu_blocks,
             )
             self._tensor_manager.set_skip_discovery(self.config.skip_discovery)
 
@@ -1959,6 +2007,7 @@ class OffloadManager:
         if self._tensor_manager is None:
             raise RuntimeError("Tensor manager initialization failed")
 
+        self._register_shared_parameters(model)
         try:
             self._compiled.arm_non_destructive_first_loader()
             plan = self._tensor_manager.plan_state_adoption(model, state)
@@ -2058,6 +2107,7 @@ class OffloadManager:
         self._current_phase = OffloadPhase.NOT_INITIALIZED
         self._iteration_count = 0
         if cleanup_complete:
+            self._unregister_shared_parameters()
             self._model_proxy = None
             self._model = None
         else:
@@ -2069,6 +2119,7 @@ class OffloadManager:
         model: nn.Module,
         config: OffloadConfig | None = None,
         compile_fn: Callable[[nn.Module], nn.Module] | None = None,
+        gpu_blocks: SharedGpuBlocks | None = None,
     ) -> nn.Module:
         """Offload modules in the model based on config patterns.
 
@@ -2170,6 +2221,10 @@ class OffloadManager:
                 "offloaded unit (e.g. each block). See docs/how-to/torch-compile.md."
             )
 
+        if gpu_blocks is not None:
+            base = config if config is not None else self.config
+            config = base.model_copy(update={"gpu_blocks": gpu_blocks})
+
         # Resolve compiled-offload flags *before* init/patching so
         # ``_patch_module_forward`` pre-builds compile-transparent forwards when active.
         # Drop any in-flight CUDA-graph measure arm from a prior session on this manager.
@@ -2178,6 +2233,7 @@ class OffloadManager:
         self._compiled.resolve_activation(effective_config, compile_fn)
 
         self.init(config)
+        self._register_shared_parameters(model)
 
         # Arm a non-destructive first inference loader only when a post-compile
         # replan is intended (``replan_active``); view-profile compile_fn must not
@@ -2677,6 +2733,7 @@ class OffloadManager:
             self._cleanup_blocked = True
             raise
         self._patched_modules.clear()
+        self._unregister_shared_parameters()
 
         if self._tensor_manager is not None:
             self._tensor_manager = None
@@ -2860,6 +2917,7 @@ def offload(
     config: OffloadConfig | None = None,
     name: str = DEFAULT_MANAGER_NAME,
     compile_fn: Callable[[nn.Module], nn.Module] | None = None,
+    gpu_blocks: SharedGpuBlocks | None = None,
 ) -> nn.Module:
     """Offload modules using the specified offload manager.
 
@@ -2876,12 +2934,15 @@ def offload(
             :meth:`OffloadManager.request_strategy_replan` only for getter-profile
             or external-compile paths. ``None`` (default) is exactly today's eager
             offload. See :meth:`OffloadManager.offload` for the full contract.
+        gpu_blocks: Optional exclusive GPU buffer shared by named managers.
+            Supports streaming and full-model residency. Ignored during profile;
+            attached when the inference loader is built.
 
     Returns:
         The patched model.
     """
     om = get_offload_manager(name)
-    return om.offload(model, config, compile_fn=compile_fn)
+    return om.offload(model, config, compile_fn=compile_fn, gpu_blocks=gpu_blocks)
 
 
 def set_config(config: OffloadConfig, name: str = DEFAULT_MANAGER_NAME) -> None:
@@ -2996,6 +3057,27 @@ def offload_block(block_name: str, name: str = DEFAULT_MANAGER_NAME) -> Any:
     """
     om = get_offload_manager(name)
     return om.offload_block(block_name)
+
+
+def claim_memory(model: Any = DEFAULT_MANAGER_NAME, *, prepare_weights: bool = True) -> Any:
+    """Claim shared GPU memory for an offload proxy, manager, or manager name.
+
+    Full-model weights are prepared before entry by default. With
+    ``prepare_weights=False``, forward traps perform loading using the
+    configured strategy; hold the context across the entire generation.
+    Compute-only CUDA graph replay requires the default preparation.
+    Streaming graphs must contain their transfers. Acquire and release
+    on the same thread and CUDA stream.
+    """
+    if isinstance(model, str):
+        manager = get_offload_manager(model)
+    elif isinstance(model, OffloadModelProxy):
+        manager = object.__getattribute__(model, "offload_manager")
+    elif isinstance(model, OffloadManager):
+        manager = model
+    else:
+        raise TypeError("Pass an offload() proxy, OffloadManager, or manager name to claim_memory()")
+    return manager.claim_memory(prepare_weights=prepare_weights)
 
 
 def release(name: str = DEFAULT_MANAGER_NAME, *, preserve_model: bool = True) -> None:

@@ -370,3 +370,28 @@ class TestRegistryLifetimeAcrossBlockShutdown:
         pinner.release_all()
         assert len(registry) == 0
         assert len(cudart.unregister_calls) == 3
+
+
+class TestWrapStorageProjectViews:
+    def test_project_views_adds_gpu_slice_offset(self):
+        """Views into a sliced uint8 must not land at the start of full storage."""
+        cpu = AllocationBlock(device="cpu", host_pinner=HostPinner())
+        tensor = torch.arange(8, dtype=torch.float32)
+        cpu.add(tensor)
+        cpu.allocate()
+
+        storage = torch.zeros(256, dtype=torch.uint8)
+        storage[64 : 64 + cpu.block.numel()] = 7
+        gpu = AllocationBlock.wrap_storage(storage, 64, int(cpu.block.numel()), host_pinner=HostPinner())
+        views, block_view = cpu.project_views(gpu)
+
+        expected_offset = 64
+        assert block_view.untyped_storage().data_ptr() == storage.untyped_storage().data_ptr()
+        assert block_view.storage_offset() * block_view.element_size() == expected_offset
+        assert views[0].untyped_storage().data_ptr() == storage.untyped_storage().data_ptr()
+        assert views[0].storage_offset() * views[0].element_size() == expected_offset
+
+    def test_wrap_storage_rejects_oversize_slice(self):
+        storage = torch.empty(16, dtype=torch.uint8)
+        with pytest.raises(ValueError, match="exceeds storage size"):
+            AllocationBlock.wrap_storage(storage, 8, 16, host_pinner=HostPinner())

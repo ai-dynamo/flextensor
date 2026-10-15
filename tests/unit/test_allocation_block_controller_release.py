@@ -11,20 +11,25 @@ a corrected, destructive loader can be rebuilt from them. These tests pin both
 behaviours.
 """
 
+import weakref
+
+import pytest
 import torch
 
 from flextensor.collectors import TensorStatistics
 from flextensor.host_pinning import make_host_pinner
 from flextensor.loaders import AllocationBlockController
+from flextensor.shared_gpu_blocks import SharedGpuBlocks
 
 
 def _tensor_stats(tensor_id: int, size_bytes: int) -> TensorStatistics:
     return TensorStatistics(tensor_id=tensor_id, name=f"t{tensor_id}", size_bytes=size_bytes, load_time_ms=0.0)
 
 
-def _build_controller(*, release_tensor_memory: bool) -> tuple[AllocationBlockController, dict[int, torch.Tensor]]:
+def _build_controller(
+    *, release_tensor_memory: bool, pool: SharedGpuBlocks | None = None, nbytes: int = 64
+) -> tuple[AllocationBlockController, dict[int, torch.Tensor]]:
     label = "model.layers.0"
-    nbytes = 64
     src = torch.arange(nbytes, dtype=torch.uint8)
     tensors_map = {1: src}
     controller = AllocationBlockController(
@@ -35,6 +40,7 @@ def _build_controller(*, release_tensor_memory: bool) -> tuple[AllocationBlockCo
         label_to_block_id={label: 0},
         host_pinner=make_host_pinner(False, "torch"),
         release_tensor_memory=release_tensor_memory,
+        shared_gpu_blocks=pool,
     )
     return controller, tensors_map
 
@@ -91,3 +97,82 @@ def test_release_gpu_blocks_drops_all_gpu_references() -> None:
     assert controller.gpu_block_view_map == {}
     assert controller.label_to_tensor_views_map == {}
     assert controller.tensor_id_to_view_map == {}
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_last_controller_releases_pool_and_allows_larger_reuse(deferred) -> None:
+    pool = SharedGpuBlocks(device="cpu", defer_allocation=deferred)
+    a, _ = _build_controller(release_tensor_memory=False, pool=pool)
+    b, _ = _build_controller(release_tensor_memory=False, pool=pool)
+    if deferred:
+        pool.allocate()
+    size = pool.allocated_bytes
+    storage = pool.storage
+    storage_ref = weakref.ref(storage)
+    a.shutdown()
+    a.shutdown()
+    assert pool.storage is storage
+    b.schedule_transfer("model.layers.0", non_blocking=False)
+    assert torch.equal(b.tensor_id_to_view_map[1], torch.arange(64, dtype=torch.uint8))
+    b.shutdown()
+    assert pool.storage is None
+    assert pool.allocated_bytes == 0
+    del storage
+    assert storage_ref() is None
+    c, _ = _build_controller(release_tensor_memory=False, pool=pool, nbytes=size * 2)
+    if deferred:
+        pool.allocate()
+    assert pool.allocated_bytes >= size * 2
+    c.shutdown()
+    assert pool.storage is None
+
+
+def test_failed_controller_does_not_detach_other_clients() -> None:
+    pool = SharedGpuBlocks(device="cpu", max_bytes=256)
+    a, _ = _build_controller(release_tensor_memory=False, pool=pool)
+    with pytest.raises(ValueError, match="cannot grow"):
+        _build_controller(release_tensor_memory=False, pool=pool, nbytes=1024)
+    assert pool.allocated_bytes == 256
+    a.shutdown()
+    assert pool.storage is None
+    assert pool.max_bytes == 256
+    with pytest.raises(ValueError, match="max_bytes"):
+        _build_controller(release_tensor_memory=False, pool=pool, nbytes=1024)
+    assert pool.storage is None
+
+
+def test_failed_deferred_binding_can_be_released_and_reused(monkeypatch) -> None:
+    pool = SharedGpuBlocks(device="cpu", defer_allocation=True)
+    a, _ = _build_controller(release_tensor_memory=False, pool=pool)
+
+    def fail(*args):
+        raise ValueError("projection failed")
+
+    monkeypatch.setattr(a, "_project_gpu_views", fail)
+    with pytest.raises(ValueError, match="projection failed"):
+        pool.allocate()
+    a.shutdown()
+    assert pool.storage is None
+    b, _ = _build_controller(release_tensor_memory=False, pool=pool)
+    pool.allocate()
+    b.schedule_transfer("model.layers.0", non_blocking=False)
+    assert torch.equal(b.tensor_id_to_view_map[1], torch.arange(64, dtype=torch.uint8))
+    b.shutdown()
+
+
+def test_pool_stays_alive_until_failed_cleanup_is_retried(monkeypatch) -> None:
+    pool = SharedGpuBlocks(device="cpu")
+    controller, _ = _build_controller(release_tensor_memory=False, pool=pool)
+    block = controller._owned_blocks[-1]
+    release = block.release
+
+    def fail():
+        raise RuntimeError("release failed")
+
+    monkeypatch.setattr(block, "release", fail)
+    with pytest.raises(RuntimeError, match="cleanup remains incomplete"):
+        controller.shutdown()
+    assert pool.storage is not None
+    monkeypatch.setattr(block, "release", release)
+    controller.shutdown()
+    assert pool.storage is None

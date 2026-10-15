@@ -51,6 +51,10 @@ These wrap the [`OffloadManager`](offload-manager.md) singleton for common use c
     options:
       show_root_full_path: false
 
+::: flextensor.offload_manager.claim_memory
+    options:
+      show_root_full_path: false
+
 ::: flextensor.offload_manager.release
     options:
       show_root_full_path: false

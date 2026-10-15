@@ -61,6 +61,9 @@ from .transfer_window import (
     TransferWindowCalculator,
 )
 
+# Unique-slot full-model residency
+from .unique_resident import UniqueBlockResidentStrategy
+
 # Utility functions
 from .utils import strategy_has_transfer_gaps
 
@@ -91,6 +94,7 @@ __all__ = [  # noqa: RUF022
     # Simple strategies
     "GreedyStrategy",
     "NthLayerStrategy",
+    "UniqueBlockResidentStrategy",
     # Global strategies
     "GlobalOffloadStrategy",
     "GlobalTensorSelectionStrategy",

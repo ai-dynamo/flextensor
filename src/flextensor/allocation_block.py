@@ -20,6 +20,15 @@ logger = logging.getLogger(__name__)
 _PINNED_SHM_GIB_PER_SECOND = 1.0
 
 
+def _align_up(nbytes: int, alignment: int) -> int:
+    """Round ``nbytes`` up to a multiple of ``alignment``."""
+    if nbytes < 0:
+        raise ValueError(f"nbytes must be >= 0, got {nbytes}")
+    if alignment <= 1:
+        return nbytes
+    return (nbytes + alignment - 1) // alignment * alignment
+
+
 class AllocationBlock:
     """
     A context manager for managing tensor allocations within a block.
@@ -81,13 +90,14 @@ class AllocationBlock:
     def project_views(self, gpu_block: Self) -> tuple[list[torch.Tensor], torch.Tensor]:
         block = self._require_block()
         gpu_tensor = gpu_block._require_block()  # noqa: SLF001
+        gpu_slice_offset = gpu_tensor.storage_offset() * gpu_tensor.element_size()
         return (
             [
                 self._view_from_block(
                     gpu_tensor,
                     view.dtype,
                     view.shape,
-                    int(view.storage_offset() * view.element_size()),
+                    int(gpu_slice_offset + view.storage_offset() * view.element_size()),
                     view.stride(),
                 )
                 for view in self.views
@@ -96,7 +106,7 @@ class AllocationBlock:
                 gpu_tensor,
                 gpu_tensor.dtype,
                 block.shape,
-                int(block.storage_offset() * block.element_size()),
+                int(gpu_slice_offset + block.storage_offset() * block.element_size()),
                 block.stride(),
             ),
         )
@@ -205,6 +215,39 @@ class AllocationBlock:
         # if stride=None -> use contiguous stride
         t.set_(ust, storage_offset_elems, shape, stride)  # type: ignore[arg-type]
         return t
+
+    @classmethod
+    def wrap_storage(
+        cls,
+        storage: torch.Tensor,
+        offset: int,
+        nbytes: int,
+        *,
+        host_pinner: HostPinner,
+        device: str | torch.device | None = None,
+        manager: Any = None,
+    ) -> Self:
+        """Wrap a slice of an existing ``uint8`` tensor as an allocation block.
+
+        Does not allocate. ``storage`` remains the owning allocation; this
+        block only holds a view. Used by exclusive GPU residency to pack
+        unique slots into one shared buffer.
+        """
+        if storage.dtype != torch.uint8:
+            raise ValueError(f"wrap_storage requires a uint8 tensor, got dtype={storage.dtype}")
+        if storage.dim() != 1:
+            raise ValueError(f"wrap_storage requires a 1-D uint8 tensor, got shape={tuple(storage.shape)}")
+        if offset < 0 or nbytes < 0:
+            raise ValueError(f"offset and nbytes must be >= 0, got offset={offset}, nbytes={nbytes}")
+        if offset + nbytes > storage.numel():
+            raise ValueError(f"wrap_storage slice [{offset}, {offset + nbytes}) exceeds storage size {storage.numel()}")
+        block = cls(
+            manager,
+            device=str(device if device is not None else storage.device),
+            host_pinner=host_pinner,
+        )
+        block.block = storage.narrow(0, offset, nbytes)
+        return block
 
 
 class AllocationManager:

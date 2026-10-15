@@ -22,7 +22,8 @@ import yaml
 from pydantic import BaseModel, Field, WithJsonSchema, field_validator, model_validator
 
 from flextensor.host_pinning import PinnedMemoryMode
-from flextensor.strategy import AdaptiveStrategy, Strategy
+from flextensor.shared_gpu_blocks import SharedGpuBlocks
+from flextensor.strategy import AdaptiveStrategy, Strategy, UniqueBlockResidentStrategy
 from flextensor.utils import CLASS_PATTERN_PREFIX, NAME_PATTERN_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,7 @@ _REGISTERED_ENV_VARS: set[str] = set()
 ProfileMode = Literal["torch_function", "getter", "view"]
 OffloadTimingMode = Literal["off", "eager", "cuda_graph"]
 PiecewisePrefetchMode = Literal["off", "warn", "error"]
+ResidencyMode = Literal["streaming", "full_model"]
 BLOCK_TRANSFER_MODES = frozenset({"allocation_block_transfer", "raw_block_transfer"})
 OFFLOAD_TRANSFER_MODES = frozenset({"strategy", *BLOCK_TRANSFER_MODES})
 
@@ -242,6 +244,25 @@ class OffloadConfig(BaseModel):
 
     load_strategy: Annotated[Strategy, WithJsonSchema({"type": "object"})] | None = Field(default=None)
     """Override automatic strategy selection."""
+
+    residency: ResidencyMode = Field(default="streaming")
+    """Use rotating slots (streaming) or unique slots (full_model).
+
+    Full-model slots are filled once per ownership change. The default
+    strategy uses bulk fill.
+    First-trap and small weights remain privately resident.
+    Also configurable through FT_RESIDENCY.
+    """
+
+    gpu_blocks: Annotated[SharedGpuBlocks | None, WithJsonSchema({"type": "object"})] = Field(
+        default=None, exclude=True
+    )
+    """Optional exclusive GPU buffer shared by two named managers.
+
+    Ignored during profile. Attached when the inference loader is built.
+    Supports streaming and full-model residency. Not serialized. Configuration
+    copies retain the same pool, including when deep=True.
+    """
 
     enable_instrumentation: bool = Field(default=False)
     """Whether to capture component init args for debugging."""
@@ -510,7 +531,36 @@ class OffloadConfig(BaseModel):
                 f"by PreallocatedLoader enter/exit hooks, which "
                 f"transfer_mode='strategy' does not install."
             )
+        if self.residency == "full_model" and self.transfer_mode not in block_loaders:
+            raise ValueError(
+                f"residency='full_model' requires a block transfer_mode "
+                f"(allocation_block_transfer or raw_block_transfer); got "
+                f"transfer_mode={self.transfer_mode!r}."
+            )
+        if self.gpu_blocks is not None and self.transfer_mode != "allocation_block_transfer":
+            raise ValueError(
+                "gpu_blocks requires transfer_mode='allocation_block_transfer'; "
+                f"got transfer_mode={self.transfer_mode!r}."
+            )
+        if (
+            self.residency == "full_model"
+            and self.load_strategy is not None
+            and not isinstance(self.load_strategy, UniqueBlockResidentStrategy)
+        ):
+            raise ValueError(
+                "residency='full_model' requires UniqueBlockResidentStrategy or a subclass "
+                "(or load_strategy=None); "
+                f"got {type(self.load_strategy).__name__}."
+            )
         return self
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        """Copy configuration values while retaining the process-local GPU pool."""
+        if memo is None:
+            memo = {}
+        if self.gpu_blocks is not None:
+            memo[id(self.gpu_blocks)] = self.gpu_blocks
+        return super().__deepcopy__(memo)
 
     def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
         """Return a validated copy while preserving explicit-field tracking."""
@@ -519,15 +569,26 @@ class OffloadConfig(BaseModel):
 
         validated_update = self._reject_removed_fields(dict(update))  # type: ignore[operator]
         copied = super().model_copy(update=validated_update, deep=deep)
-        revalidated = type(self).model_validate(copied.model_dump())
+        gpu_blocks = validated_update.get("gpu_blocks", self.gpu_blocks)
+        dump = copied.model_dump()
+        dump.pop("gpu_blocks", None)
+        revalidated = type(self).model_validate(dump)
         object.__setattr__(revalidated, "__pydantic_fields_set__", set(copied.model_fields_set))
+        object.__setattr__(revalidated, "gpu_blocks", gpu_blocks)
+        if gpu_blocks is not None and revalidated.transfer_mode != "allocation_block_transfer":
+            raise ValueError(
+                "gpu_blocks requires transfer_mode='allocation_block_transfer'; "
+                f"got transfer_mode={revalidated.transfer_mode!r}."
+            )
         return revalidated
 
 
 def resolve_load_strategy(config: OffloadConfig) -> Strategy:
-    """Return the explicit strategy or a fresh adaptive default."""
+    """Return the explicit strategy, unique-resident strategy, or a fresh adaptive default."""
     if config.load_strategy is not None:
         return config.load_strategy
+    if config.residency == "full_model":
+        return UniqueBlockResidentStrategy()
     return AdaptiveStrategy(
         scale=config.transfer_budget_scale,
         loader_type=config.transfer_mode,

@@ -494,6 +494,7 @@ def _export_manager() -> tuple[TensorManager, AllocationBlockController, TensorM
     ]
 
     controller = AllocationBlockController.__new__(AllocationBlockController)
+    controller.shared_ready = True
     controller.shm_block_name_map = {"left": "live_block_0", "right": "live_block_1"}
     controller.tensor_id_to_view_map = {
         id(offloaded): torch.empty_strided((2,), (1,)),
@@ -636,6 +637,7 @@ def test_meta_replacement_refreshes_old_id_value_for_block_teardown_restore() ->
     assert model.weight.untyped_storage().data_ptr() == projected_view.untyped_storage().data_ptr()
 
     controller = AllocationBlockController.__new__(AllocationBlockController)
+    controller.shared_ready = True
     controller.block_map_cpu = {
         "layer": SimpleNamespace(views=[cpu_source_view], shm_block=object()),
     }
@@ -652,6 +654,8 @@ def test_meta_replacement_refreshes_old_id_value_for_block_teardown_restore() ->
 @pytest.mark.parametrize("load_from_shm", [False, True])
 def test_tensor_manager_forwards_explicit_restore_role_to_controller(load_from_shm: bool) -> None:
     manager = TensorManager.__new__(TensorManager)
+    manager.tensor_manager_load_strategy = None
+    manager.gpu_blocks = None
     manager.rearrange_transfers = False
     manager.shm_owner = MagicMock(spec=FlexibleSharedMemory)
     manager.shm_namespace = "ft_stable"
@@ -686,6 +690,8 @@ def test_prepared_profile_persists_block_names_only_for_shm(
     expected_map: dict[str, str] | None,
 ) -> None:
     manager = TensorManager.__new__(TensorManager)
+    manager.tensor_manager_load_strategy = None
+    manager.gpu_blocks = None
     manager.rearrange_transfers = False
     manager.shm_owner = None
     manager.shm_namespace = "ft_stable" if use_shm else None
@@ -714,6 +720,8 @@ def test_prepared_profile_persists_block_names_only_for_shm(
 
 def test_successful_follower_build_consumes_role_before_a_later_fresh_build() -> None:
     manager = TensorManager.__new__(TensorManager)
+    manager.tensor_manager_load_strategy = None
+    manager.gpu_blocks = None
     manager.rearrange_transfers = False
     manager.shm_owner = None
     manager.shm_namespace = "ft_stable"
@@ -740,6 +748,8 @@ def test_successful_follower_build_consumes_role_before_a_later_fresh_build() ->
 
 def test_failed_follower_build_retains_role_for_retry() -> None:
     manager = TensorManager.__new__(TensorManager)
+    manager.tensor_manager_load_strategy = None
+    manager.gpu_blocks = None
     manager.rearrange_transfers = False
     manager.shm_owner = None
     manager.shm_namespace = "ft_stable"
@@ -778,6 +788,8 @@ def test_wrapper_construction_failure_aborts_controller_and_same_tensors_retry(
     rearrange_transfers: bool,
 ) -> None:
     manager = TensorManager.__new__(TensorManager)
+    manager.tensor_manager_load_strategy = None
+    manager.gpu_blocks = None
     manager.rearrange_transfers = rearrange_transfers
     manager.shm_owner = None
     manager.shm_namespace = None

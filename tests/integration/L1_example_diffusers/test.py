@@ -7,13 +7,16 @@
 The test follows the PyTriton example-test shape: execute the user-facing
 example scripts as commands and validate their outputs. Unlike a unit smoke
 test, this uses the real ``diffusers.WanPipeline`` and downloads/loads the Wan
-model through Hugging Face when it is not already cached.
+model through Hugging Face when it is not already cached. Profile-reuse
+inference runs through ``infer_with_diagnostics.py``, which calls the example's
+``main()`` and records parity diagnostics outside the example.
 """
 
 from __future__ import annotations
 
 import argparse
 import codecs
+import json
 import os
 import signal
 import subprocess  # noqa: S404 - subprocess is the point of this example test
@@ -23,13 +26,14 @@ from pathlib import Path
 from typing import BinaryIO, TextIO
 
 import pytest
+import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEST_DIR = Path(__file__).resolve().parent
 TEST_RESULTS_DIR = TEST_DIR / "test_results"
 QUICKSTART_SCRIPT = REPO_ROOT / "examples" / "diffusers" / "quickstart" / "wan_t2v.py"
 PROFILE_SCRIPT = REPO_ROOT / "examples" / "diffusers" / "profile-reuse" / "run_profile.py"
-INFER_SCRIPT = REPO_ROOT / "examples" / "diffusers" / "profile-reuse" / "run_infer.py"
+INFER_DRIVER = TEST_DIR / "infer_with_diagnostics.py"
 
 TEST_PROMPT = "A small blue cube rotating on a plain background"
 MIN_AVAILABLE_RAM_GIB_ENV = "FT_DIFFUSERS_MIN_AVAILABLE_RAM_GIB"
@@ -234,9 +238,9 @@ def test_profile_and_infer_commands(work_root: Path, timeout_s: float) -> None:
     if "Profiles saved to" not in profile_output:
         raise AssertionError(f"Profile command did not report saved profiles:\n{profile_output}")
 
-    infer_command = [
+    infer_args = [
         sys.executable,
-        str(INFER_SCRIPT),
+        str(INFER_DRIVER),
         "--prompt",
         TEST_PROMPT,
         "--negative-prompt",
@@ -245,27 +249,82 @@ def test_profile_and_infer_commands(work_root: Path, timeout_s: float) -> None:
         "1",
         "--profile-dir",
         str(profile_dir),
+        "--seed",
+        "1234",
+        "--num-inference-steps",
+        "8",
+    ]
+    baseline_latents = cwd / "private-latents.pt"
+    baseline_latents.unlink(missing_ok=True)
+    infer_command = [
+        *infer_args,
         "--output",
         str(output),
+        "--latents-output",
+        str(baseline_latents),
     ]
     infer_output = _run_example_command("infer", infer_command, cwd, timeout_s)
 
     _assert_output_file(output)
+    _assert_output_file(baseline_latents)
     if "Video saved to" not in infer_output:
         raise AssertionError(f"Infer command did not report output path:\n{infer_output}")
+
+    shared_output = cwd / "shared.mp4"
+    shared_latents = cwd / "shared-latents.pt"
+    shared_report = cwd / "shared-report.json"
+    for artifact in (shared_output, shared_latents, shared_report):
+        artifact.unlink(missing_ok=True)
+    shared_command = [
+        *infer_args,
+        "--shared-buffers",
+        "--repeat",
+        "2",
+        "--output",
+        str(shared_output),
+        "--latents-output",
+        str(shared_latents),
+        "--report",
+        str(shared_report),
+    ]
+    _run_example_command("shared-infer", shared_command, cwd, timeout_s)
+    _assert_output_file(shared_output)
+    _assert_shared_parity(baseline_latents, shared_latents, shared_report)
+
+
+def _assert_shared_parity(baseline_path: Path, shared_path: Path, report_path: Path) -> None:
+    baseline = torch.load(baseline_path, map_location="cpu", weights_only=True)
+    shared = torch.load(shared_path, map_location="cpu", weights_only=True)
+    assert len(baseline) == 1 and len(shared) == 2
+    for value in shared:
+        torch.testing.assert_close(value, baseline[0], rtol=1e-3, atol=1e-3)
+    report = json.loads(report_path.read_text())
+    assert report["shared_storage_bytes"] > 0
+    pointer = report["shared_storage_pointer"]
+    assert pointer > 0
+    for name in ("transformer", "transformer2"):
+        assert report["model_storage_pointers"][name] == [pointer]
+    assert len(report["runs"]) == 2
+    for run in report["runs"]:
+        assert run["owner_sequence"] == ["transformer", "transformer2"]
+        assert all(run["forward_calls"][name] >= 2 for name in ("transformer", "transformer2"))
+    print("Shared-buffer parity and repeated transformer switching passed", flush=True)  # noqa: T201
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run real diffusers example integration tests")
     parser.add_argument("--timeout-s", default=7200.0, type=float, help="Timeout per example command")
     parser.add_argument("--work-dir", default=None, help="Directory for logs and generated artifacts")
+    parser.add_argument("--case", choices=["all", "quickstart", "profile-reuse"], default="all")
     args = parser.parse_args()
 
     work_root = _resolve_work_root(args.work_dir)
     work_root.mkdir(parents=True, exist_ok=True)
     print(f"Work directory: {work_root}", flush=True)  # noqa: T201
-    test_quickstart_command(work_root, args.timeout_s)
-    test_profile_and_infer_commands(work_root, args.timeout_s)
+    if args.case in ("all", "quickstart"):
+        test_quickstart_command(work_root, args.timeout_s)
+    if args.case in ("all", "profile-reuse"):
+        test_profile_and_infer_commands(work_root, args.timeout_s)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ from flextensor.lazy_model_init import load_model_from_profile
 from flextensor.offload_manager import (
     DEFAULT_MANAGER_NAME,
     OffloadManager,
+    claim_memory,
     clear_profiling_durations,
     collect_offload_timing,
     get_gpu_memory_usage,
@@ -59,6 +60,7 @@ from flextensor.offload_timing import (
     OffloadTimingSnapshot,
     format_offload_timing_table,
 )
+from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.shared_offload import SharedOffloadSession
 from flextensor.shm.coordinator import ShmCoordinatorError, ShmCreatorDiedError, ShmCreatorFailedError
 from flextensor.strategy import (
@@ -75,6 +77,7 @@ from flextensor.strategy import (
     KnapsackStrategy,
     NthLayerStrategy,
     Strategy,
+    UniqueBlockResidentStrategy,
 )
 from flextensor.tensor_manager import TensorManager
 from flextensor.types import GPUMemoryUsage
@@ -91,6 +94,7 @@ __all__ = [  # noqa: RUF022
     "ShmCreatorDiedError",
     "ShmCreatorFailedError",
     "StrategyReplanStatus",
+    "claim_memory",
     "clear_profiling_durations",
     "collect_offload_timing",
     "format_offload_timing_table",
@@ -132,6 +136,8 @@ __all__ = [  # noqa: RUF022
     "KnapsackStrategy",
     "load_model_from_profile",
     "NthLayerStrategy",
+    "UniqueBlockResidentStrategy",
+    "SharedGpuBlocks",
     "PreloadToDevice",
     "Strategy",
     "TensorBenchmarkMode",

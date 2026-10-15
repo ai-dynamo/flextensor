@@ -42,21 +42,10 @@ DEFAULT_NEGATIVE_PROMPT = (
 )
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Wan2.2 inference with a saved FlexTensor profile")
-    parser.add_argument("--prompt", default=DEFAULT_PROMPT, help="Text prompt for video generation")
-    parser.add_argument("--negative-prompt", default=DEFAULT_NEGATIVE_PROMPT, help="Negative prompt")
-    parser.add_argument("--num-frames", type=int, default=65, help="Number of frames to generate (default: 65)")
-    parser.add_argument("--output", default="wan-t2v.mp4", help="Output video file (default: wan-t2v.mp4)")
-    parser.add_argument(
-        "--profile-dir",
-        default="./wan_profile",
-        help="Base directory containing the saved profiles (default: ./wan_profile)",
-    )
-    args = parser.parse_args()
-
-    transformer_profile_dir = f"{args.profile_dir}/transformer"
-    transformer2_profile_dir = f"{args.profile_dir}/transformer2"
+def load_pipeline(profile_dir, *, shared_buffers=False):
+    """Load Wan2.2 and offload both transformers from their saved profiles."""
+    transformer_profile_dir = f"{profile_dir}/transformer"
+    transformer2_profile_dir = f"{profile_dir}/transformer2"
 
     pipe = WanPipeline.from_pretrained(MODEL_ID, torch_dtype=torch.bfloat16)
 
@@ -64,9 +53,12 @@ def main():
         if isinstance(component, torch.nn.Module) and name not in ("transformer", "transformer_2"):
             component.to("cuda")
 
+    # A deferred pool sizes one GPU buffer for the larger transformer once both profiles are loaded.
+    pool = flextensor.SharedGpuBlocks(device="cuda:0", defer_allocation=True) if shared_buffers else None
     offload_config = OffloadConfig(
         min_blocks=2,
         include_patterns=MODULE_PATTERNS,
+        gpu_blocks=pool,
     )
 
     pipe.transformer = flextensor.offload_from_profile(
@@ -82,16 +74,49 @@ def main():
         name="transformer2",
     )
 
-    frames = pipe(
+    if pool is not None:
+        pool.allocate()
+        print(f"Shared GPU weight storage: {pool.allocated_bytes} bytes")
+    return pipe, pool
+
+
+def generate(pipe, args, **pipe_kwargs):
+    """Generate one video and return its frames."""
+    generator = torch.Generator(device="cuda").manual_seed(args.seed) if args.seed is not None else None
+    return pipe(
         prompt=args.prompt,
         negative_prompt=args.negative_prompt,
         num_frames=args.num_frames,
+        num_inference_steps=args.num_inference_steps,
+        generator=generator,
+        **pipe_kwargs,
     ).frames[0]
-    export_to_video(frames, args.output, fps=16)
-    print(f"Video saved to {args.output}")
 
-    flextensor.release("transformer")
-    flextensor.release("transformer2")
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Wan2.2 inference with a saved FlexTensor profile")
+    parser.add_argument("--prompt", default=DEFAULT_PROMPT, help="Text prompt for video generation")
+    parser.add_argument("--negative-prompt", default=DEFAULT_NEGATIVE_PROMPT, help="Negative prompt")
+    parser.add_argument("--num-frames", type=int, default=65, help="Number of frames to generate (default: 65)")
+    parser.add_argument("--num-inference-steps", type=int, default=50, help="Denoising steps (default: 50)")
+    parser.add_argument("--seed", type=int, default=None, help="Seed for repeatable generation")
+    parser.add_argument("--output", default="wan-t2v.mp4", help="Output video file (default: wan-t2v.mp4)")
+    parser.add_argument("--shared-buffers", action="store_true", help="Share GPU weight buffers between transformers")
+    parser.add_argument(
+        "--profile-dir",
+        default="./wan_profile",
+        help="Base directory containing the saved profiles (default: ./wan_profile)",
+    )
+    args = parser.parse_args(argv)
+
+    pipe, _ = load_pipeline(args.profile_dir, shared_buffers=args.shared_buffers)
+    try:
+        frames = generate(pipe, args)
+        export_to_video(frames, args.output, fps=16)
+        print(f"Video saved to {args.output}")
+    finally:
+        flextensor.release("transformer")
+        flextensor.release("transformer2")
 
 
 if __name__ == "__main__":

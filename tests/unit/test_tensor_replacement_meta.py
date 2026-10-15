@@ -209,6 +209,7 @@ def test_meta_replacement_refreshes_old_id_value_for_block_teardown_restore() ->
     assert model.weight.untyped_storage().data_ptr() == projected_view.untyped_storage().data_ptr()
 
     controller = AllocationBlockController.__new__(AllocationBlockController)
+    controller.shared_ready = True
     controller.block_map_cpu = {
         "layer": SimpleNamespace(views=[cpu_source_view], shm_block=object()),
     }

@@ -93,6 +93,7 @@ class TestGraphAwareReplanRebuild:
         om._compiled.active = True  # noqa: SLF001
         om._compiled.replan_active = True  # noqa: SLF001
         om._tensor_manager = MagicMock()
+        om._tensor_manager.gpu_blocks = None
         om._tensor_manager.stats = [_layer_stat("model.layers.0")]
         om._model = MagicMock()
         return om
@@ -345,6 +346,7 @@ class TestGraphAwareReplanRebuild:
 
         manager._manual_update_state = True  # noqa: SLF001
         manager.config = SimpleNamespace(
+            gpu_blocks=None,
             transfer_mode="allocation_block_transfer",
             profile_mode="view",
             external_compile=False,
