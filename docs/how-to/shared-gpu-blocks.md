@@ -75,6 +75,34 @@ The claim remains exclusive across partial forwards and repeated decoder steps.
 Keep the entire operation on the acquiring thread and CUDA stream. Competing
 claims currently raise an error; queue concurrent requests in the application.
 
+
+## Disable private resident weights
+
+To include the first trap and small weights in the offloaded pack, we recommend
+`OffloadConfig(residency="full_model", keep_resident_weights=False)`. With a
+shared pool, these weights share its storage and remain available for repeated
+inference until another model takes ownership. The default for
+`keep_resident_weights` remains `True`.
+
+This selects a fixed all-layer plan. Streaming uses `num_blocks` round-robin
+slots and copies each layer on demand, waiting before compute; this basic path
+does not overlap those copies with compute. Full-model mode uses unique slots
+and retains bulk filling and reuse across repeated inference. Streaming with
+`keep_resident_weights=False` pays the full managed-weight copy cost on every
+forward, in addition to compute, and can be much slower than the default.
+Choose it only when minimizing GPU memory matters more than inference speed.
+Use `load_strategy=None`, or a unique-slot strategy to select the full-model
+fill policy.
+
+The option applies to eligible managed tensors. Untraced weights and tensors
+pinned for cross-module reference safety retain their existing placement.
+Profiling still uses private memory.
+
+Saved layouts are checked before moving weights. A profile retaining eligible
+weights privately cannot satisfy `keep_resident_weights=False`; re-profile it.
+A rotating-slot profile likewise cannot be loaded as full-model residency.
+Compatible layouts remain reusable without profiling.
+
 ## CUDA graphs and explicit claims
 
 Normal calls through the offload proxy hold shared memory for the entire

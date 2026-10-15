@@ -398,8 +398,9 @@ class _AllLayersStreamingStrategy(GlobalOffloadStrategy):
 @pytest.mark.parametrize("mode", ["streaming", "full_model", "mixed"])
 @pytest.mark.parametrize("deferred", [False, True], ids=["immediate", "deferred"])
 @pytest.mark.parametrize("source", ["fresh", "profile", "mixed"])
+@pytest.mark.parametrize("keep_resident", [True, False])
 def test_public_offload_three_models_repeated_switching(  # noqa: C901
-    mode: str, deferred: bool, source: str, tmp_path
+    mode: str, deferred: bool, source: str, keep_resident: bool, tmp_path
 ) -> None:  # noqa: C901
     shapes = [(8, 12, 8), (8, 24, 16, 12, 8), (8, 16, 24, 8)]
     pool = flextensor.SharedGpuBlocks(
@@ -427,7 +428,8 @@ def test_public_offload_three_models_repeated_switching(  # noqa: C901
                 )
             config = flextensor.OffloadConfig(
                 residency="full_model" if resident else "streaming",
-                load_strategy=strategy,
+                load_strategy=strategy if keep_resident or resident else None,
+                keep_resident_weights=keep_resident,
                 num_blocks=2,
                 min_blocks=2,
                 discovery_iters=1,
@@ -453,6 +455,10 @@ def test_public_offload_three_models_repeated_switching(  # noqa: C901
             proxies.append(proxy)
             loader = manager._tensor_manager.tensor_layer_loader
             assert loader.label_to_block_id, "The test must exercise offloaded weights"
+            if not keep_resident:
+                assert len(loader.allocation_controller.get_tensor_id_to_view_mapping()) == len(
+                    list(references[-1].parameters())
+                )
             transfers.append(_spy_schedule_transfer(manager))
         if deferred:
             assert pool.storage is None
@@ -491,7 +497,8 @@ def test_public_offload_three_models_repeated_switching(  # noqa: C901
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("mode", ["streaming", "full_model", "mixed"])
-def test_claim_memory_graphs_switch_models_and_streams(mode: str) -> None:  # noqa: C901
+@pytest.mark.parametrize("keep_resident", [True, False])
+def test_claim_memory_graphs_switch_models_and_streams(mode: str, keep_resident: bool) -> None:  # noqa: C901
     pool = flextensor.SharedGpuBlocks(device="cuda:0", defer_allocation=True)
     names, proxies, references, transfers, residents, slots = [], [], [], [], [], []
     streams, graphs, inputs, outputs = [], [], [], []
@@ -517,7 +524,8 @@ def test_claim_memory_graphs_switch_models_and_streams(mode: str) -> None:  # no
                 model,
                 config=flextensor.OffloadConfig(
                     residency="full_model" if resident else "streaming",
-                    load_strategy=strategy,
+                    load_strategy=strategy if keep_resident or resident else None,
+                    keep_resident_weights=keep_resident,
                     num_blocks=2,
                     min_blocks=2,
                     discovery_iters=1,
@@ -624,6 +632,71 @@ def test_caught_nested_failure_keeps_outer_claim_and_refills() -> None:
             assert controller.schedule_transfer.call_count - before == 2
         with b.claim_memory():
             _run_forward(b, ["encoder", "decoder"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mode", ["streaming", "full_model"])
+@pytest.mark.parametrize("transfer_mode", ["allocation_block_transfer", "raw_block_transfer"])
+def test_single_layer_without_private_residency(mode: str, transfer_mode: str, tmp_path) -> None:
+    name = f"single_layer_{uuid.uuid4().hex[:8]}"
+    model = nn.Sequential(nn.Linear(8, 8)).eval()
+    reference = copy.deepcopy(model).cuda()
+    x = torch.randn(3, 8, device="cuda")
+    config = flextensor.OffloadConfig(
+        keep_resident_weights=False,
+        residency="streaming" if mode == "streaming" else "full_model",
+        transfer_mode=transfer_mode,
+        discovery_iters=1,
+        profiling_iters=1,
+        include_patterns=["0"],
+    )
+    try:
+        proxy = flextensor.offload(model, config=config, name=name)
+        manager = _drive_to_inference(proxy, name, x)
+        assert manager._tensor_manager.tensor_layer_loader.label_to_block_id
+        with torch.no_grad():
+            for i in range(3):
+                torch.testing.assert_close(proxy(x + i), reference(x + i))
+        if transfer_mode == "allocation_block_transfer":
+            flextensor.save_profile(str(tmp_path), name=name)
+            flextensor.release(name)
+            proxy = flextensor.offload_from_profile(
+                copy.deepcopy(reference).cpu(),
+                str(tmp_path),
+                config=config.model_copy(update={"keep_resident_weights": True}),
+                name=name,
+            )
+            with torch.no_grad():
+                torch.testing.assert_close(proxy(x), reference(x))
+    finally:
+        flextensor.release(name)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_loading_profile_rejects_private_residency_before_moving_weights(tmp_path) -> None:
+    name = f"resident_profile_{uuid.uuid4().hex[:8]}"
+    model = _TwoLayerMLP().eval()
+    config = _full_model_config()
+    x = torch.randn(2, 32, device="cuda")
+    try:
+        proxy = flextensor.offload(model, config=config, name=name)
+        _drive_to_inference(proxy, name, x)
+        flextensor.save_profile(str(tmp_path), name=name)
+        flextensor.release(name)
+        model.cpu()
+        before = [tensor.detach().clone() for tensor in model.parameters()]
+        with pytest.raises(ValueError, match="keep_resident_weights=False"):
+            flextensor.offload_from_profile(
+                model,
+                str(tmp_path),
+                config=config.model_copy(update={"keep_resident_weights": False}),
+                name=name,
+            )
+        for tensor, expected in zip(model.parameters(), before, strict=True):
+            assert tensor.device.type == "cpu"
+            torch.testing.assert_close(tensor, expected)
+    finally:
+        flextensor.release(name)
 
 
 def test_explicit_claim_releases_after_exception() -> None:

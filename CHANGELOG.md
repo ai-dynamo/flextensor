@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Add `SharedGpuBlocks` with deferred allocation, exclusive claims, streaming
   and bulk full-model residency, profile reuse and CUDA graph replay.
+- Add `keep_resident_weights=False` to include eligible first-trap and small
+  weights in the managed block plan.
 
 ### Fixed
 

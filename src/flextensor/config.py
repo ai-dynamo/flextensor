@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, WithJsonSchema, field_validator, model_va
 from flextensor.host_pinning import PinnedMemoryMode
 from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.strategy import AdaptiveStrategy, Strategy, UniqueBlockResidentStrategy
+from flextensor.strategy.all_layers import AllLayersStrategy
 from flextensor.utils import CLASS_PATTERN_PREFIX, NAME_PATTERN_PREFIX
 
 logger = logging.getLogger(__name__)
@@ -245,12 +246,25 @@ class OffloadConfig(BaseModel):
     load_strategy: Annotated[Strategy, WithJsonSchema({"type": "object"})] | None = Field(default=None)
     """Override automatic strategy selection."""
 
+    keep_resident_weights: bool = Field(default=True)
+    """Allow strategies to keep first-layer and small weights privately on GPU.
+
+    False selects a fixed all-layer plan: streaming copies each layer before
+    compute; full_model fills unique slots once per ownership change. Applies
+    to eligible managed tensors; safety-pinned and untraced tensors are excluded.
+    Prefer residency="full_model" with False to reuse loaded weights. Streaming
+    adds all managed-weight copy time to every forward without overlap; use it
+    only when minimizing GPU memory matters more than inference speed.
+    Requires a block loader. Set load_strategy=None, or a unique-slot strategy
+    for full-model filling.
+    """
+
     residency: ResidencyMode = Field(default="streaming")
     """Use rotating slots (streaming) or unique slots (full_model).
 
     Full-model slots are filled once per ownership change. The default
     strategy uses bulk fill.
-    First-trap and small weights remain privately resident.
+    keep_resident_weights controls private first-trap and small weights.
     Also configurable through FT_RESIDENCY.
     """
 
@@ -502,6 +516,15 @@ class OffloadConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _validate_resident_weights(self) -> Self:
+        if not self.keep_resident_weights:
+            if self.transfer_mode not in BLOCK_TRANSFER_MODES:
+                raise ValueError("keep_resident_weights=False requires a block transfer_mode")
+            if self.load_strategy is not None and not isinstance(self.load_strategy, UniqueBlockResidentStrategy):
+                raise ValueError("keep_resident_weights=False requires load_strategy=None or a unique-slot strategy")
+        return self
+
+    @model_validator(mode="after")
     def _validate_profile_mode(self) -> Self:
         """Validate the publicly-observable ``profile_mode`` / ``transfer_mode``
         combinations at config construction so errors fail fast before the
@@ -585,6 +608,12 @@ class OffloadConfig(BaseModel):
 
 def resolve_load_strategy(config: OffloadConfig) -> Strategy:
     """Return the explicit strategy, unique-resident strategy, or a fresh adaptive default."""
+    if not config.keep_resident_weights:
+        return AllLayersStrategy(
+            n_blocks=config.num_blocks,
+            unique_resident=config.residency == "full_model"
+            or isinstance(config.load_strategy, UniqueBlockResidentStrategy),
+        )
     if config.load_strategy is not None:
         return config.load_strategy
     if config.residency == "full_model":

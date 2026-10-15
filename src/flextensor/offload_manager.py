@@ -320,6 +320,7 @@ _TENSOR_MANAGER_ONESHOT_FIELDS: tuple[str, ...] = (
     "gpu_device",
     "include_patterns",
     "load_strategy",
+    "keep_resident_weights",
     "residency",
     "gpu_blocks",
     "max_gpu_mem_fraction",

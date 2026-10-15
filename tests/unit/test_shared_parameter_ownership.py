@@ -39,7 +39,7 @@ def test_shared_parameter_rejected_before_candidate_mutation(prepared, source, s
     config = ft.OffloadConfig(
         include_patterns=["*"],
         residency="full_model",
-        load_strategy=ft.UniqueBlockResidentStrategy(threshold_mb=0.0),
+        keep_resident_weights=False,
         discovery_iters=1,
         profiling_iters=1,
     )
@@ -102,7 +102,7 @@ def test_failed_copy_releases_lease_and_retry_refills(monkeypatch):
     config = ft.OffloadConfig(
         include_patterns=["*"],
         residency="full_model",
-        load_strategy=ft.UniqueBlockResidentStrategy(threshold_mb=0.0),
+        keep_resident_weights=False,
         discovery_iters=1,
         profiling_iters=1,
     )

@@ -205,7 +205,7 @@ def test_setup_allocation_block_loader_routes_host_pinner_through_to_blocks(
     passes. Pin the contract end-to-end by asserting the registry is
     populated and ``cudaHostRegister`` was actually called.
     """
-    monkeypatch.setattr(tm_module, "PreallocatedBatchTransferTensorLoader", MagicMock())
+    monkeypatch.setattr(tm_module, "PreallocatedBatchTransferTensorLoaderReordered", MagicMock())
 
     tm = _make_manager(pinned_memory=True, pinned_memory_mode="host_register")
     assert tm.loader_type == "allocation_block_transfer"
@@ -258,7 +258,7 @@ def test_setup_raw_block_loader_routes_host_pinner_through_to_blocks(_fake_cudar
     because the loader's behavior on a CPU-only test rig is indistinguishable.
     Pin the contract end-to-end here too.
     """
-    monkeypatch.setattr(tm_module, "PreallocatedBatchTransferTensorLoader", MagicMock())
+    monkeypatch.setattr(tm_module, "PreallocatedBatchTransferTensorLoaderReordered", MagicMock())
 
     tm = _make_manager(
         pinned_memory=True,

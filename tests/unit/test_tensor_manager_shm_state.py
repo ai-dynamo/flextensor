@@ -812,7 +812,7 @@ def test_wrapper_construction_failure_aborts_controller_and_same_tensors_retry(
     data = LoaderInputData(
         allocation_ordered={0: ["layer"]},
         label_to_block_id={"layer": 0},
-        transfer_to_compute_map={"layer": "layer"},
+        transfer_to_compute_map={"layer": "next"},
     )
 
     controllers: list[AllocationBlockController] = []

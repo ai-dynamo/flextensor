@@ -79,6 +79,7 @@ from flextensor.strategy import (
     Strategy,
     UniqueBlockResidentStrategy,
 )
+from flextensor.strategy.all_layers import AllLayersStrategy
 from flextensor.strategy.protocol import StrategyComputeError
 from flextensor.strategy.utils import compute_label_to_size_map, log_block_table, strategy_has_transfer_gaps
 from flextensor.strategy_operations import (
@@ -1423,7 +1424,9 @@ class TensorManager:
         # When loading from state, rearrangements were already applied
         tensor_loader_class: Any = PreallocatedBatchTransferTensorLoader
         unique_resident = self._is_unique_resident()
-        if self.rearrange_transfers and not unique_resident:
+        if not unique_resident and any(label == compute for label, compute in transfer_to_compute_map.items()):
+            tensor_loader_class = PreallocatedBatchTransferTensorLoaderReordered
+        elif self.rearrange_transfers and not unique_resident:
             tensor_loader_class = PreallocatedBatchTransferTensorLoaderReordered
             if prepare_state:
                 transfer_to_compute_map, label_to_block_id, remapped_layers = rearrange_transfers(
@@ -1523,6 +1526,8 @@ class TensorManager:
         return None
 
     def _is_unique_resident(self) -> bool:
+        if isinstance(self.tensor_manager_load_strategy, AllLayersStrategy):
+            return self.tensor_manager_load_strategy.unique_resident
         return isinstance(self.tensor_manager_load_strategy, UniqueBlockResidentStrategy)
 
     def _setup_allocation_block_loader(
@@ -1548,7 +1553,9 @@ class TensorManager:
         # When loading from state, rearrangements were already applied
         tensor_loader_class: Any = PreallocatedBatchTransferTensorLoader
         unique_resident = self._is_unique_resident()
-        if self.rearrange_transfers and not unique_resident:
+        if not unique_resident and any(label == compute for label, compute in transfer_to_compute_map.items()):
+            tensor_loader_class = PreallocatedBatchTransferTensorLoaderReordered
+        elif self.rearrange_transfers and not unique_resident:
             tensor_loader_class = PreallocatedBatchTransferTensorLoaderReordered
             if prepare_state:
                 transfer_to_compute_map, label_to_block_id, remapped_layers = rearrange_transfers(
@@ -1650,7 +1657,7 @@ class TensorManager:
         """
         if isinstance(
             self.tensor_manager_load_strategy,
-            (KnapsackStrategy, GreedyStrategy, NthLayerStrategy, UniqueBlockResidentStrategy),
+            (KnapsackStrategy, GreedyStrategy, NthLayerStrategy, UniqueBlockResidentStrategy, AllLayersStrategy),
         ):
             return extract_memory_transfers_from_layer_stats(self.stats)
         return benchmark_memory_transfers(self.stats, self.device_gpu)
@@ -2046,7 +2053,18 @@ class TensorManager:
     def _validate_state_residency(self, state: TensorManagerState) -> None:
         """Reject incompatible saved plans before moving or rebinding weights."""
         strategy = getattr(self, "tensor_manager_load_strategy", None)
-        unique = isinstance(strategy, UniqueBlockResidentStrategy)
+        if isinstance(strategy, AllLayersStrategy):
+            eligible = {tensor.name for layer in state.stats for tensor in layer.tensors if tensor.size_bytes > 0}
+            offloaded = {tensor.name for tensors in state.load_strategy.values() for tensor in tensors}
+            missing = eligible - offloaded
+            if missing:
+                raise ValueError(
+                    "Saved profile keeps managed weights resident but keep_resident_weights=False; "
+                    f"re-profile with the new policy. Resident tensors: {sorted(missing)}"
+                )
+        unique = isinstance(strategy, UniqueBlockResidentStrategy) or (
+            isinstance(strategy, AllLayersStrategy) and strategy.unique_resident
+        )
         slots = list(state.label_to_block_id.values())
         if unique and len(set(slots)) != len(slots):
             raise ValueError("Saved profile reuses GPU slots; full-model residency requires unique slots. Re-profile.")

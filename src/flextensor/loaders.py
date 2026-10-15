@@ -2011,13 +2011,7 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
             pp.on_wait(label)
 
         # Wait for the transfer that provides this layer's data before compute reads it.
-        tickets = self.scheduled_transfers.pop(label, None)
-        if tickets:
-            tc.record_wait_start(label)
-            for ticket in tickets:
-                self._transfer_runtime.wait_ready(ticket)
-            pp.on_wait(label)
-            tc.record_wait_end(label)
+        self._wait_for_layer(label)
 
         if label not in self.label_to_block_id:
             tc.record_compute_start(label)
@@ -2025,7 +2019,21 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
 
         self._schedule_block_transfer(label)
 
+        # Identity plans copy on demand, including the first trap.
+        if self.transfer_to_compute_map[label] == label:
+            self._wait_for_layer(label)
+
         tc.record_compute_start(label)
+
+    def _wait_for_layer(self, label: str) -> None:
+        tickets = self.scheduled_transfers.pop(label, None)
+        if not tickets:
+            return
+        self.offload_timing_collector.record_wait_start(label)
+        for ticket in tickets:
+            self._transfer_runtime.wait_ready(ticket)
+        self.piecewise_prefetch_policy.on_wait(label)
+        self.offload_timing_collector.record_wait_end(label)
 
     def _schedule_block_transfer(self, label: str) -> None:
         """Issue the rolling-block H2D transfer for ``label`` on the transfer stream."""
