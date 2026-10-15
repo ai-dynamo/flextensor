@@ -330,7 +330,14 @@ def run_vllm_server_test(  # noqa: C901 - Keep server and optional sampler lifet
             host_memory = host_memory_sampler_factory(process.pid)
         ready = wait_for_server(port=port, timeout=server_ready_timeout, process=process)
 
-        assert ready, f"Server failed to start within timeout ({offload_status})"
+        if not ready:
+            exit_code = process.poll()
+            reason = (
+                f"exited with code {exit_code}"
+                if exit_code is not None
+                else f"did not become ready within {server_ready_timeout}s"
+            )
+            raise AssertionError(f"Server failed to start ({offload_status}): {reason}. Check the server logs above.")
 
         start_time = time.time()
         chat_request_kwargs: dict[str, Any] = {
@@ -720,11 +727,11 @@ def stop_vllm_server(process: subprocess.Popen[bytes], timeout: int = 30) -> Non
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-        else:
-            # The API server can exit before EngineCore. The dedicated process
-            # group makes it safe to remove any descendants left after shutdown.
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+            return
+
+    # The API server can exit before EngineCore, including during startup failure.
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
 
 
 def make_chat_request(

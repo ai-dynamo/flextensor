@@ -624,6 +624,23 @@ def test_wait_for_server_returns_false_when_process_exits(monkeypatch) -> None:
     assert not _vllm_server.wait_for_server(timeout=1, process=SimpleNamespace(poll=lambda: 7))
 
 
+@pytest.mark.parametrize("exit_code", [1, None])
+def test_startup_failure_distinguishes_process_exit_from_timeout(monkeypatch, tmp_path, exit_code) -> None:
+    case = _smoke_case()
+    _patch_successful_vllm_server(monkeypatch, case)
+    monkeypatch.setattr(
+        _vllm_server,
+        "start_vllm_server",
+        lambda _case: (SimpleNamespace(poll=lambda: exit_code), []),
+    )
+    monkeypatch.setattr(_vllm_server, "wait_for_server", lambda **_kwargs: False)
+    monkeypatch.setattr(_vllm_server.time, "sleep", lambda _seconds: None)
+    reason = "exited with code 1" if exit_code is not None else "did not become ready within 600s"
+
+    with pytest.raises(AssertionError, match=reason):
+        run_vllm_server_test(case, tmp_path)
+
+
 def test_start_vllm_server_builds_command_and_environment(monkeypatch) -> None:
     observed: dict[str, object] = {}
 
@@ -694,6 +711,26 @@ def test_stop_vllm_server_terminates_running_process_group(monkeypatch) -> None:
         ("wait", 5),
         ("killpg", 42, _vllm_server.signal.SIGKILL),
     ]
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_stop_vllm_server_kills_workers_after_parent_exits(monkeypatch, exit_code) -> None:
+    events: list[object] = []
+    process = SimpleNamespace(pid=42, poll=lambda: exit_code)
+    monkeypatch.setattr(_vllm_server.os, "killpg", lambda pid, sig: events.append((pid, sig)))
+
+    _vllm_server.stop_vllm_server(process)
+
+    assert events == [(42, _vllm_server.signal.SIGKILL)]
+
+
+def test_stop_vllm_server_ignores_missing_group_after_parent_exits(monkeypatch) -> None:
+    def killpg(_pid, _sig):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(_vllm_server.os, "killpg", killpg)
+
+    _vllm_server.stop_vllm_server(SimpleNamespace(pid=42, poll=lambda: 1))
 
 
 def test_stop_vllm_server_kills_process_group_when_graceful_shutdown_times_out(monkeypatch) -> None:
