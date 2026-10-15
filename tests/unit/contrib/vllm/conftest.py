@@ -88,6 +88,8 @@ def worker_module(monkeypatch):  # noqa: C901
 
     def init_logger(name):
         initialized_logger_names.append(name)
+        if name == "vllm.flextensor":
+            return logging.getLogger(name)
         return logger
 
     class BaseOffloader:

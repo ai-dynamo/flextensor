@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restore core `flextensor.*` INFO logs in vLLM worker v2 when SHM is disabled.
 - Preserve outer shared-memory claims across partial model forwards and repeated decoder steps.
 
 - Reject shared parameter objects across managers before moving weights.

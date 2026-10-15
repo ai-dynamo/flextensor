@@ -3,19 +3,43 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 from contextlib import contextmanager
+from io import StringIO
 from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
 
+from flextensor._logging import _BRIDGE_MARKER
 from flextensor.config import OffloadConfig
 from flextensor.contrib.vllm._patterns import VLLM_DEFAULT_EXCLUDE_PATTERNS, VLLM_DEFAULT_INCLUDE_PATTERNS
 from flextensor.shared_offload import SharedOffloadSession
 
 from ._v2_worker_test_utils import _install_bootstrap_fakes, _worker
+
+
+def test_worker_import_routes_core_info_to_vllm_without_shm(request, monkeypatch) -> None:
+    output = StringIO()
+    handler = logging.StreamHandler(output)
+    source = logging.getLogger("vllm.flextensor")
+    source.handlers = [handler]
+    source.setLevel(logging.INFO)
+
+    ft = logging.getLogger("flextensor")
+    ft.handlers = []
+    ft.setLevel(logging.NOTSET)
+    ft.propagate = True
+    monkeypatch.delattr(ft, _BRIDGE_MARKER, raising=False)
+    logging.getLogger().setLevel(logging.WARNING)
+    monkeypatch.setitem(sys.modules, "flextensor.contrib.vllm.v2.loader", None)
+
+    request.getfixturevalue("worker_module")
+    logging.getLogger("flextensor.offload_manager").info("core INFO reaches vLLM")
+
+    assert output.getvalue().splitlines() == ["core INFO reaches vLLM"]
 
 
 def test_load_model_passes_explicit_logical_device_index(worker_module, monkeypatch) -> None:

@@ -19,6 +19,7 @@ import flextensor
 import flextensor.contrib.vllm.v2.inference_profile as inference_profile
 from flextensor._version import __version__
 from flextensor.config import BLOCK_TRANSFER_MODES, OffloadConfig, load_config
+from flextensor.contrib.vllm._logging import safely_install_flextensor_logging_bridge
 from flextensor.contrib.vllm._patterns import (
     resolve_vllm_patterns,
 )
@@ -28,6 +29,8 @@ from flextensor.contrib.vllm.v2.offloader import VllmBootstrapOffloader
 from flextensor.offload_timing import OFFLOAD_TIMING_MEASURE_MAX_PASSES
 from flextensor.shared_offload import SharedOffloadSession
 from flextensor.utils import config_field_was_set
+
+safely_install_flextensor_logging_bridge()
 
 LOGGER = init_logger("vllm.flextensor.v2.worker")
 MIN_VLLM_VERSION = "0.17.0"
