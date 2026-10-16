@@ -10,6 +10,7 @@ import types
 import pytest
 import torch
 
+import flextensor.offload_state_builder as offload_state_builder
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.config import OffloadConfig
 from flextensor.model_state_capture import LiveStorageKey
@@ -559,7 +560,7 @@ def test_build_state_charges_only_new_unique_host_storage(
     )
     _set_cuda_snapshot(monkeypatch, bootstrap_module, available=100, total=200)
     monkeypatch.setattr(
-        bootstrap_module.state_builder,
+        offload_state_builder,
         "psutil",
         types.SimpleNamespace(virtual_memory=lambda: types.SimpleNamespace(available=29)),
     )

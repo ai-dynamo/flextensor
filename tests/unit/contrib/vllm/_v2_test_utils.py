@@ -9,6 +9,7 @@ import types
 import torch
 from torch import nn
 
+import flextensor.offload_state_builder as offload_state_builder
 from flextensor.offload_manager import OffloadManager
 from flextensor.strategy import BlockStrategyData, StrategyResult
 
@@ -198,7 +199,7 @@ def _meta_online_quant_unit() -> nn.Module:
 def _set_available_memory(monkeypatch, bootstrap_module, *, gpu: int, host: int) -> None:
     memory = types.SimpleNamespace(virtual_memory=lambda: types.SimpleNamespace(available=host))
     monkeypatch.setattr(bootstrap_module, "psutil", memory, raising=False)
-    monkeypatch.setattr(bootstrap_module.state_builder, "psutil", memory)
+    monkeypatch.setattr(offload_state_builder, "psutil", memory)
 
 
 def _state_root() -> nn.Module:
@@ -239,7 +240,7 @@ def _scan_loaded_model(bootstrap_module, offloader, model, device):
 
 def _set_cuda_snapshot(monkeypatch, bootstrap_module, *, available: int, total: int) -> None:
     monkeypatch.setattr(
-        bootstrap_module.state_builder.CUDAMemorySnapshot,
+        offload_state_builder.CUDAMemorySnapshot,
         "capture",
         classmethod(
             lambda cls, _device: cls(

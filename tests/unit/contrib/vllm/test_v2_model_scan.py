@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+import flextensor.model_offload_scan as model_offload_scan
 from flextensor.config import OffloadConfig
 
 from ._v2_test_utils import (
@@ -28,6 +29,12 @@ class DecoderLayer(nn.Module):
         super().__init__()
         self.attn = nn.Linear(2, 2, bias=False)
         self.mlp = nn.Linear(2, 2, bias=False)
+
+
+def test_classic_model_scan_reexports_tensor_kind() -> None:
+    from flextensor.contrib.vllm.v2.model_scan import TensorKind
+
+    assert TensorKind is model_offload_scan.TensorKind
 
 
 def _decoder_root(layer_count: int = 3) -> nn.Module:
@@ -289,7 +296,7 @@ def test_scan_applies_effective_patterns_to_tensor_selection(bootstrap_module, m
     exclude_patterns = ["model.layers.0.mlp"]
     calls = []
     monkeypatch.setattr(
-        bootstrap_module.model_scan,
+        model_offload_scan,
         "get_non_offloaded_tensor_ids",
         lambda _model, _tensors, include_patterns, exclude_patterns: (
             calls.append((
