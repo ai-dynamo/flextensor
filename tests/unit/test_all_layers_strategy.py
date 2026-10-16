@@ -6,7 +6,7 @@ import pytest
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.config import OffloadConfig, resolve_load_strategy
 from flextensor.state_handler import TensorManagerState
-from flextensor.strategy import AdaptiveStrategy, UniqueBlockResidentStrategy
+from flextensor.strategy import AdaptiveStrategy, UniqueBlockPrefetchStrategy, UniqueBlockResidentStrategy
 from flextensor.strategy.all_layers import AllLayersStrategy
 from flextensor.strategy.protocol import StrategyComputeError
 from flextensor.tensor_manager import TensorManager
@@ -23,11 +23,12 @@ def _layers():
     ]
 
 
-@pytest.mark.parametrize("mode", ["streaming", "full_model"])
+@pytest.mark.parametrize("mode", ["streaming", "full_model", "prefetch"])
 def test_all_layer_policy_covers_first_and_small_weights(mode):
     config = OffloadConfig(
         keep_resident_weights=False,
         residency="streaming" if mode == "streaming" else "full_model",
+        load_strategy=UniqueBlockPrefetchStrategy() if mode == "prefetch" else None,
         num_blocks=2,
         min_blocks=2,
     )
@@ -39,6 +40,7 @@ def test_all_layer_policy_covers_first_and_small_weights(mode):
     assert result.block_data.block_sizes == (
         {0: 256, 1: 64} if mode == "streaming" else dict(enumerate([16, 1, 256, 64, 32]))
     )
+    assert strategy.pipelined_fill == (mode == "prefetch")
     with pytest.raises(StrategyComputeError, match="GPU weight budget"):
         strategy.compute(_layers(), max_gpu_mem_bytes=100)
     one = strategy.compute(_layers()[:1])
@@ -51,6 +53,7 @@ def test_all_layer_policy_covers_first_and_small_weights(mode):
     [
         ({"transfer_mode": "strategy"}, "block transfer_mode"),
         ({"load_strategy": AdaptiveStrategy()}, "load_strategy=None"),
+        ({"load_strategy": UniqueBlockPrefetchStrategy(max_stall_ms=0.0)}, "max_stall_ms"),
     ],
 )
 def test_all_layer_policy_rejects_conflicting_options(kwargs, message):

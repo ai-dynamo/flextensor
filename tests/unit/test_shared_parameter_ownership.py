@@ -96,7 +96,8 @@ def test_shared_parameter_rejected_before_candidate_mutation(prepared, source, s
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_failed_copy_releases_lease_and_retry_refills(monkeypatch):
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_failed_copy_releases_lease_and_retry_refills(prefetch, monkeypatch):
     names = [f"copy_retry_{uuid.uuid4().hex}" for _ in range(2)]
     pool = ft.SharedGpuBlocks(device="cuda:0", defer_allocation=True)
     config = ft.OffloadConfig(
@@ -105,6 +106,7 @@ def test_failed_copy_releases_lease_and_retry_refills(monkeypatch):
         keep_resident_weights=False,
         discovery_iters=1,
         profiling_iters=1,
+        load_strategy=ft.UniqueBlockPrefetchStrategy() if prefetch else None,
     )
     models = [_model(), _model()]
     references = [copy.deepcopy(model).cuda() for model in models]

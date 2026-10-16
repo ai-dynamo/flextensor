@@ -69,6 +69,7 @@ class _SharedMLP:
             allocation_controller=self.controller,
             unique_resident=bool(resident),
             gpu_blocks=pool,
+            pipelined_fill=resident == "prefetch",
         )
         self.labels = labels
         self.resident = resident
@@ -90,8 +91,8 @@ class _SharedMLP:
 )
 @pytest.mark.parametrize(
     "residency",
-    [(False, False, False), (True, True, True), (False, True, False)],
-    ids=["streaming", "full-model", "mixed"],
+    [(False, False, False), (True, True, True), ("prefetch", "prefetch", "prefetch"), (False, True, False)],
+    ids=["streaming", "full-model", "prefetch", "mixed"],
 )
 @pytest.mark.parametrize("deferred", [False, True], ids=["immediate", "deferred"])
 @pytest.mark.parametrize("pipeline", [False, True], ids=["repeated-switching", "pipeline"])

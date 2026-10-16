@@ -38,17 +38,23 @@ class _Model(nn.Module):
 
 @pytest.fixture
 def prepared(request):
-    external = getattr(request, "param", False)
+    options = getattr(request, "param", {})
+    external = options.get("external", False)
     names = [f"shared_regression_{uuid.uuid4().hex}" for _ in range(2)]
     pool = ft.SharedGpuBlocks(device="cuda:0", defer_allocation=True)
     config = ft.OffloadConfig(
         residency="full_model",
-        load_strategy=ft.UniqueBlockResidentStrategy(threshold_mb=0.0),
+        load_strategy=(
+            ft.UniqueBlockPrefetchStrategy(threshold_mb=0.0)
+            if options.get("prefetch", False)
+            else ft.UniqueBlockResidentStrategy(threshold_mb=0.0)
+        ),
         discovery_iters=1,
         profiling_iters=1,
         include_patterns=["layer1", "layer2"],
         external_compile=external,
         profile_mode="getter" if external else "view",
+        piecewise_prefetch="error" if options.get("strict", False) else "warn",
     )
     x = torch.ones(2, 16, device="cuda")
     models = []
@@ -67,7 +73,7 @@ def prepared(request):
             ft.release(name)
 
 
-@pytest.mark.parametrize("prepared", [True], indirect=True)
+@pytest.mark.parametrize("prepared", [{"external": True}], indirect=True)
 @torch.no_grad()
 def test_replan_rejection_preserves_shared_models(prepared):
     (a, b), names, pool, x = prepared
@@ -107,3 +113,38 @@ def test_caught_capture_failure_releases_only_the_nested_claim(prepared):
         torch.testing.assert_close(a(x), x * 2)
     torch.cuda.current_stream().wait_stream(stream)
     del graph
+
+
+@pytest.mark.parametrize("prepared", [{"prefetch": True, "strict": True}], indirect=True)
+@pytest.mark.parametrize("nested", [False, True])
+@torch.no_grad()
+def test_partial_prefetch_is_joined_and_reused_by_explicit_claim(prepared, nested, monkeypatch):
+    (a, b), names, pool, x = prepared
+    loader = ft.get_offload_manager(names[0]).get_tensor_manager().tensor_layer_loader
+    controller = loader.allocation_controller
+    original = controller.schedule_transfer
+    transfers = []
+
+    def transfer(label, non_blocking=True):
+        transfers.append(label)
+        return original(label, non_blocking=non_blocking)
+
+    monkeypatch.setattr(controller, "schedule_transfer", transfer)
+
+    def consume():
+        with ft.claim_memory(a):
+            torch.testing.assert_close(a.layer2(x), x * 2)
+
+    with ft.claim_memory(a, prepare_weights=False):
+        torch.testing.assert_close(a.layer1(x), x)
+        assert loader._transfer_runtime.is_active
+        if nested:
+            consume()
+    assert not loader._transfer_runtime.is_active
+    assert pool._lease_depth == 0
+    if not nested:
+        consume()
+    assert len(transfers) == 1
+    torch.testing.assert_close(b(x), x * 5)
+    torch.testing.assert_close(a(x), x * 2)
+    assert len(transfers) == 2

@@ -16,7 +16,7 @@ from flextensor.host_pinning import NoOpHostPinner
 from flextensor.loaders import AllocationBlockController
 from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.state_handler import LoaderInputData
-from flextensor.strategy import UniqueBlockResidentStrategy
+from flextensor.strategy import UniqueBlockPrefetchStrategy, UniqueBlockResidentStrategy
 from flextensor.tensor_manager import TensorManager
 from flextensor.utils import get_tensor_data, set_tensor_data
 
@@ -678,7 +678,8 @@ def test_wrapper_construction_failure_aborts_controller_and_same_tensors_retry(
 ) -> None:
     manager = TensorManager.__new__(TensorManager)
     manager.rearrange_transfers = rearrange_transfers
-    manager.tensor_manager_load_strategy = UniqueBlockResidentStrategy() if shared else None
+    strategy_class = UniqueBlockPrefetchStrategy if rearrange_transfers else UniqueBlockResidentStrategy
+    manager.tensor_manager_load_strategy = strategy_class() if shared else None
     manager.gpu_blocks = SharedGpuBlocks(device="cpu") if shared else None
     manager.shm_namespace = None
     manager.use_shm = False
@@ -709,7 +710,7 @@ def test_wrapper_construction_failure_aborts_controller_and_same_tensors_retry(
     primary_error = _WrapperConstructionError("wrapper construction failed")
     loader_target = (
         "flextensor.tensor_manager.PreallocatedBatchTransferTensorLoaderReordered"
-        if rearrange_transfers and not shared
+        if rearrange_transfers
         else "flextensor.tensor_manager.PreallocatedBatchTransferTensorLoader"
     )
 
@@ -722,6 +723,7 @@ def test_wrapper_construction_failure_aborts_controller_and_same_tensors_retry(
         del args
         assert kwargs["unique_resident"] is shared
         assert kwargs["gpu_blocks"] is manager.gpu_blocks
+        assert kwargs["pipelined_fill"] is (shared and rearrange_transfers)
         blocks_at_handoff.extend(allocation_controller._owned_blocks)
         assert weight.numel() == 0
         raise primary_error

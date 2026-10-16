@@ -16,6 +16,10 @@ class UniqueBlockResidentStrategy:
     The memory budget includes resident weights and packed slots; exceeding
     it raises StrategyComputeError."""
 
+    # Slots are bulk-copied and joined before the first trap computes. See
+    # UniqueBlockPrefetchStrategy for the trap-ahead variant.
+    pipelined_fill = False
+
     def __init__(self, threshold_mb: float = 0.1) -> None:
         if threshold_mb < 0:
             raise ValueError(f"threshold_mb must be >= 0, got {threshold_mb}")

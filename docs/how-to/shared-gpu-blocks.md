@@ -119,12 +119,12 @@ inference until another model takes ownership. The default for
 This selects a fixed all-layer plan. Streaming uses `num_blocks` round-robin
 slots and copies each layer on demand, waiting before compute; this basic path
 does not overlap those copies with compute. Full-model mode uses unique slots
-and retains bulk filling and reuse across repeated inference. Streaming with
+and retains bulk or prefetched filling and reuse across repeated inference. Streaming with
 `keep_resident_weights=False` pays the full managed-weight copy cost on every
 forward, in addition to compute, and can be much slower than the default.
 Choose it only when minimizing GPU memory matters more than inference speed.
 Use `load_strategy=None`, or a unique-slot strategy to select the full-model
-fill policy.
+fill policy. Latency budgets that keep weights resident are incompatible.
 
 The option applies to eligible managed tensors. Untraced weights and tensors
 pinned for cross-module reference safety retain their existing placement.
@@ -163,10 +163,29 @@ and the next claim waits for it before accessing shared storage. Other owners
 cannot enter while a claim is active. This process-local backend rejects
 overlapping claims; future backends may block.
 
-For `full_model`, claim loads a missing pack before capture/replay. The captured graph contains compute only
+For `full_model`, the default `prepare_weights=True` loads a missing pack before
+capture/replay, including when using the prefetch strategy. The captured graph contains compute only
 for managed weights. Repeated claims for the same valid model skip loading.
 
 For streaming, capture the normal forward so the graph contains its weight
 transfers. Claim provides exclusivity; replay performs the captured transfers.
 CPU packs and GPU addresses must remain alive and unchanged until the graphs
 are no longer used. Release managers only after their graphs are retired.
+
+## Prefetched full-model filling
+
+`UniqueBlockPrefetchStrategy` uses the same unique slots as bulk residency.
+It enqueues the pack at the first trap, then waits for each layer's copy before
+compute. Subsequent forwards reuse the valid pack without copying.
+
+The strategy simulates fill stalls from transfer and compute timings.
+`max_stall_ms` can leave more weights privately resident to meet a latency
+budget; it is incompatible with `keep_resident_weights=False`.
+An active budget requires positive, finite transfer estimates for each
+prefetched tensor, from `memory_stats` or its measured `load_time_ms`.
+Missing or invalid estimates raise `StrategyComputeError`; collect transfer
+measurements or leave `max_stall_ms` unset.
+
+To preserve prefetched filling inside a request-wide claim, use
+`claim_memory(model, prepare_weights=False)`. The first executed trap schedules
+the fill; subsequent decoder steps reuse the completed pack without transfers.

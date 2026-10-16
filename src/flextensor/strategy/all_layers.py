@@ -12,14 +12,15 @@ class AllLayersStrategy:
     """Offload every eligible tensor, including the first trap and small weights.
 
     Streaming uses round-robin slots and waits for each layer's copy before
-    compute. Full-model mode uses unique slots with bulk filling.
+    compute. Full-model mode uses unique slots with bulk or pipelined filling.
     """
 
-    def __init__(self, *, n_blocks: int, unique_resident: bool) -> None:
+    def __init__(self, *, n_blocks: int, unique_resident: bool, pipelined_fill: bool = False) -> None:
         if n_blocks < 1:
             raise ValueError("n_blocks must be positive")
         self.n_blocks = n_blocks
         self.unique_resident = unique_resident
+        self.pipelined_fill = pipelined_fill
 
     def compute(
         self,

@@ -1424,7 +1424,10 @@ class TensorManager:
         # When loading from state, rearrangements were already applied
         tensor_loader_class: Any = PreallocatedBatchTransferTensorLoader
         unique_resident = self._is_unique_resident()
-        if not unique_resident and any(label == compute for label, compute in transfer_to_compute_map.items()):
+        pipelined_fill = self._is_pipelined_fill()
+        if pipelined_fill or (
+            not unique_resident and any(label == compute for label, compute in transfer_to_compute_map.items())
+        ):
             tensor_loader_class = PreallocatedBatchTransferTensorLoaderReordered
         elif self.rearrange_transfers and not unique_resident:
             tensor_loader_class = PreallocatedBatchTransferTensorLoaderReordered
@@ -1460,6 +1463,7 @@ class TensorManager:
             piecewise_prefetch_policy=self._make_piecewise_prefetch_policy(),
             unique_resident=unique_resident,
             gpu_blocks=None,
+            pipelined_fill=pipelined_fill,
         )
 
         if prepare_state:
@@ -1530,6 +1534,12 @@ class TensorManager:
             return self.tensor_manager_load_strategy.unique_resident
         return isinstance(self.tensor_manager_load_strategy, UniqueBlockResidentStrategy)
 
+    def _is_pipelined_fill(self) -> bool:
+        """Whether fill copies need per-trap waits before compute.
+
+        Keep the strategy mapping; rotating-block rearrangement does not apply."""
+        return self._is_unique_resident() and bool(getattr(self.tensor_manager_load_strategy, "pipelined_fill", False))
+
     def _setup_allocation_block_loader(
         self, data: LoaderInputData, *, prepare_state: bool = True, release_tensor_memory: bool = True
     ) -> None:
@@ -1553,7 +1563,10 @@ class TensorManager:
         # When loading from state, rearrangements were already applied
         tensor_loader_class: Any = PreallocatedBatchTransferTensorLoader
         unique_resident = self._is_unique_resident()
-        if not unique_resident and any(label == compute for label, compute in transfer_to_compute_map.items()):
+        pipelined_fill = self._is_pipelined_fill()
+        if pipelined_fill or (
+            not unique_resident and any(label == compute for label, compute in transfer_to_compute_map.items())
+        ):
             tensor_loader_class = PreallocatedBatchTransferTensorLoaderReordered
         elif self.rearrange_transfers and not unique_resident:
             tensor_loader_class = PreallocatedBatchTransferTensorLoaderReordered
@@ -1597,6 +1610,7 @@ class TensorManager:
                 piecewise_prefetch_policy=self._make_piecewise_prefetch_policy(),
                 unique_resident=unique_resident,
                 gpu_blocks=self.gpu_blocks,
+                pipelined_fill=pipelined_fill,
             )
             self.tensor_layer_loader = tensor_layer_loader
 

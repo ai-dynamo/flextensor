@@ -62,6 +62,7 @@ from .transfer_window import (
 )
 
 # Unique-slot full-model residency
+from .unique_prefetch import FillSimulation, UniqueBlockPrefetchStrategy
 from .unique_resident import UniqueBlockResidentStrategy
 
 # Utility functions
@@ -95,6 +96,8 @@ __all__ = [  # noqa: RUF022
     "GreedyStrategy",
     "NthLayerStrategy",
     "UniqueBlockResidentStrategy",
+    "UniqueBlockPrefetchStrategy",
+    "FillSimulation",
     # Global strategies
     "GlobalOffloadStrategy",
     "GlobalTensorSelectionStrategy",

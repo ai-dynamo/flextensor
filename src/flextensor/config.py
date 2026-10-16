@@ -257,14 +257,14 @@ class OffloadConfig(BaseModel):
     adds all managed-weight copy time to every forward without overlap; use it
     only when minimizing GPU memory matters more than inference speed.
     Requires a block loader. Set load_strategy=None, or a unique-slot strategy
-    for full-model filling.
+    to select bulk versus prefetched full-model filling.
     """
 
     residency: ResidencyMode = Field(default="streaming")
     """Use rotating slots (streaming) or unique slots (full_model).
 
     Full-model slots are filled once per ownership change. The default
-    strategy uses bulk fill.
+    strategy uses bulk fill; UniqueBlockPrefetchStrategy overlaps the fill.
     keep_resident_weights controls private first-trap and small weights.
     Also configurable through FT_RESIDENCY.
     """
@@ -531,6 +531,8 @@ class OffloadConfig(BaseModel):
                 raise ValueError("keep_resident_weights=False requires a block transfer_mode")
             if self.load_strategy is not None and not isinstance(self.load_strategy, UniqueBlockResidentStrategy):
                 raise ValueError("keep_resident_weights=False requires load_strategy=None or a unique-slot strategy")
+            if getattr(self.load_strategy, "max_stall_ms", None) is not None:
+                raise ValueError("keep_resident_weights=False cannot satisfy max_stall_ms by keeping weights resident")
         return self
 
     @model_validator(mode="after")
@@ -592,7 +594,7 @@ class OffloadConfig(BaseModel):
         ):
             raise ValueError(
                 "residency='full_model' requires UniqueBlockResidentStrategy or a subclass "
-                "(or load_strategy=None); "
+                "such as UniqueBlockPrefetchStrategy (or load_strategy=None); "
                 f"got {type(self.load_strategy).__name__}."
             )
         return self
@@ -639,6 +641,7 @@ def resolve_load_strategy(config: OffloadConfig) -> Strategy:
             n_blocks=config.num_blocks,
             unique_resident=config.residency == "full_model"
             or isinstance(config.load_strategy, UniqueBlockResidentStrategy),
+            pipelined_fill=bool(getattr(config.load_strategy, "pipelined_fill", False)),
         )
     if config.load_strategy is not None:
         return config.load_strategy

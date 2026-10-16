@@ -78,6 +78,7 @@ from flextensor.strategy import (
     KnapsackStrategy,
     NthLayerStrategy,
     Strategy,
+    UniqueBlockPrefetchStrategy,
     UniqueBlockResidentStrategy,
 )
 from flextensor.tensor_manager import TensorManager
@@ -138,6 +139,7 @@ __all__ = [  # noqa: RUF022
     "load_model_from_profile",
     "NthLayerStrategy",
     "UniqueBlockResidentStrategy",
+    "UniqueBlockPrefetchStrategy",
     "SharedGpuBlocks",
     "PreloadToDevice",
     "Strategy",

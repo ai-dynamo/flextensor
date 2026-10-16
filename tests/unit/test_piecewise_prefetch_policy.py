@@ -112,6 +112,7 @@ class TestPiecewisePrefetchPolicy:
 def _bare_loader(cls: type) -> PreallocatedBatchTransferTensorLoader:
     """Minimal loader instance for join/exit map-clear tests (no CUDA init)."""
     loader = object.__new__(cls)
+    loader._init_unique_residency(unique_resident=False, gpu_blocks=None)
     loader.piecewise_prefetch_policy = PiecewisePrefetchPolicy(enabled=True, strict=True)
     loader.scheduled_transfers = {"keep": object()}
     loader._transfer_runtime = MagicMock(spec=CudaTransferRuntime)

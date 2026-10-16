@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and bulk full-model residency, profile reuse and CUDA graph replay.
 - Add `keep_resident_weights=False` to include eligible first-trap and small
   weights in the managed block plan.
+- Add full-model prefetch with per-layer waits and an optional fill-stall budget.
 
 ### Fixed
 
@@ -30,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Reject shared parameter objects across managers before moving weights.
 - Clear transfer tickets after aborted shared fills so inference can retry.
+- Reset prefetch policy after partial or aborted claims so strict mode permits model handoff.
+- Reject missing or invalid transfer estimates when a full-model fill-stall budget is set.
+- Reject non-finite `max_stall_ms` values; use `None` for an unset fill-stall budget.
 
 
 ## [0.5.0] — 2026-10-12

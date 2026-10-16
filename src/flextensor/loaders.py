@@ -42,9 +42,9 @@ TransferStreamSynchronizationError = _TransferStreamSynchronizationError
 _CONSTRUCTION_CLEANUP_ATTEMPTS = 2
 
 
-# =============================================================================
+# ======================================================================
 # Helper Functions
-# =============================================================================
+# ======================================================================
 
 
 def _compute_to_block_ids(
@@ -1579,10 +1579,12 @@ class PreallocatedLoader(Loader):
             previous = pool.take_previous_owner()
             if previous is not None:
                 previous.join_after_forward()
-            if prepare_weights and self._unique_resident and not valid:
+            if prepare_weights and self._unique_resident and not valid and not self._finish_pending_unique_fill():
                 self._fill_all_unique_slots()
                 pool.mark_filled(self)
             yield
+            if self._memory_claim_depth == 1:
+                self._finish_pending_unique_fill()
         except BaseException:
             # Close pending transfers before dropping an aborted exclusive lease.
             self._transfer_runtime.join()
@@ -1590,6 +1592,7 @@ class PreallocatedLoader(Loader):
                 self, (PreallocatedBatchTransferTensorLoader, PreallocatedBatchTransferTensorLoaderReordered)
             ):
                 self.scheduled_transfers.clear()
+            self.piecewise_prefetch_policy.reset()
             pool.abort_forward(self, release_all=self._memory_claim_depth == 1)
             self._memory_claim_pending = True
             raise
@@ -1621,17 +1624,22 @@ class PreallocatedLoader(Loader):
         *,
         unique_resident: bool,
         gpu_blocks: SharedGpuBlocks | None,
+        pipelined_fill: bool = False,
     ) -> None:
         """Attach exclusive-residency state used by the batch loaders."""
         self.gpu_blocks = gpu_blocks
         self._unique_resident = bool(unique_resident)
+        self._pipelined_fill = bool(pipelined_fill) and self._unique_resident
         self._private_slots_valid = False
         self._skip_h2d_this_forward = False
         self._memory_claim_depth = 0
         self._memory_claim_pending = False
+        self._skip_schedule_this_forward = False
 
-    def _fill_all_unique_slots(self) -> None:
-        """Copy every unique slot and join before returning."""
+    def _fill_all_unique_slots(self, *, record_events: bool = False) -> None:
+        """Copy each unique slot, joining before return unless record_events is set.
+
+        With events, each consuming trap waits for its own copy before compute."""
         ordered = sorted(self.label_to_block_id.items(), key=lambda item: item[1])
         if not ordered:
             return
@@ -1642,34 +1650,64 @@ class PreallocatedLoader(Loader):
                 self.allocation_controller.schedule_transfer(label, non_blocking=False)
             return
         tc = self.offload_timing_collector
+        pp = self.piecewise_prefetch_policy
         self._transfer_runtime.begin()
         for label, block_id in ordered:
             compute_label = self.transfer_to_compute_map.get(label, label)
             tc.record_transfer_start(label, self.transfer_stream)
-            self._transfer_runtime.submit(
+            ticket = self._transfer_runtime.submit(
                 block_id,
                 partial(self.allocation_controller.schedule_transfer, label),
                 trace_label=f"schedule={label} consume={compute_label}",
             )
+            if record_events:
+                reordered = cast("PreallocatedBatchTransferTensorLoaderReordered", self)
+                reordered.scheduled_transfers.setdefault(compute_label, []).append(ticket)
+                pp.on_schedule(schedule_label=label, compute_label=compute_label)
             tc.record_transfer_end(label, self.transfer_stream)
-        self._transfer_runtime.join()
+        if not record_events:
+            self._transfer_runtime.join()
 
     def _prepare_unique_residency(self) -> bool:
-        """Fill private bulk slots now; defer shared fills to the first forward.
+        """Fill private bulk slots now; defer shared and pipelined fills to a forward.
 
         Return True to skip the ordinary constructor preload."""
         if self.gpu_blocks is not None:
             return True
         if not getattr(self, "_unique_resident", False):
             return False
+        if self._pipelined_fill:
+            return True
         self._fill_all_unique_slots()
         self._private_slots_valid = True
+        return True
+
+    def _finish_pending_unique_fill(self) -> bool:
+        """Complete a partial prefetched pass without copying its slots again."""
+        if not (
+            self._unique_resident
+            and self._pipelined_fill
+            and self._skip_schedule_this_forward
+            and self._transfer_runtime.is_active
+        ):
+            return False
+        self._transfer_runtime.join()
+        reordered = cast("PreallocatedBatchTransferTensorLoaderReordered", self)
+        reordered.scheduled_transfers.clear()
+        self.piecewise_prefetch_policy.reset()
+        self._skip_schedule_this_forward = False
+        self._skip_h2d_this_forward = True
+        if self.gpu_blocks is not None:
+            self.gpu_blocks.mark_filled(self)
+        else:
+            self._private_slots_valid = True
         return True
 
     def _claim_forward_residency(self) -> None:
         """Claim shared slots and refill invalid full-model packs.
 
-        Bulk fill joins before compute, then later forwards reuse valid slots."""
+        Bulk fill joins before compute. Prefetch enqueues all copies here and
+        waits per consuming trap; neither mode reschedules the same fill."""
         gpu_blocks = getattr(self, "gpu_blocks", None)
         unique_resident = getattr(self, "_unique_resident", False)
         slots_valid = gpu_blocks.begin_forward(self) if gpu_blocks is not None else self._private_slots_valid
@@ -1686,17 +1724,28 @@ class PreallocatedLoader(Loader):
             if gpu_blocks is not None:
                 self.preload()
             self._skip_h2d_this_forward = False
+            self._skip_schedule_this_forward = False
             return
         if slots_valid:
             self._skip_h2d_this_forward = True
+            self._skip_schedule_this_forward = False
+            return
+        if self._pipelined_fill:
+            self._fill_all_unique_slots(record_events=True)
+            self._skip_h2d_this_forward = False
+            self._skip_schedule_this_forward = True
             return
         self._fill_all_unique_slots()
         if gpu_blocks is not None:
             gpu_blocks.mark_filled(self)
         self._skip_h2d_this_forward = True
+        self._skip_schedule_this_forward = False
 
     def _complete_forward_residency(self) -> None:
         """Mark unique slots valid after a completed last-layer join."""
+        self._skip_schedule_this_forward = False
+        if self._unique_resident:
+            self._skip_h2d_this_forward = True
         gpu_blocks = getattr(self, "gpu_blocks", None)
         if gpu_blocks is not None:
             if self._memory_claim_depth:
@@ -1722,7 +1771,13 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
         piecewise_prefetch_policy: "PiecewisePrefetchPolicy | None" = None,
         unique_resident: bool = False,
         gpu_blocks: SharedGpuBlocks | None = None,
+        pipelined_fill: bool = False,
     ) -> None:
+        if pipelined_fill:
+            raise ValueError(
+                "pipelined_fill needs PreallocatedBatchTransferTensorLoaderReordered: "
+                "this loader waits in exit(), after compute has already read the weights."
+            )
         super().__init__(
             allocation_controller,
             offload_timing_collector=offload_timing_collector,
@@ -1921,6 +1976,7 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         piecewise_prefetch_policy: "PiecewisePrefetchPolicy | None" = None,
         unique_resident: bool = False,
         gpu_blocks: SharedGpuBlocks | None = None,
+        pipelined_fill: bool = False,
     ) -> None:
         super().__init__(
             allocation_controller,
@@ -1951,6 +2007,7 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         self._init_unique_residency(
             unique_resident=unique_resident,
             gpu_blocks=gpu_blocks,
+            pipelined_fill=pipelined_fill,
         )
         self.prepare()
 
@@ -2013,7 +2070,9 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         # Wait for the transfer that provides this layer's data before compute reads it.
         self._wait_for_layer(label)
 
-        if label not in self.label_to_block_id:
+        # Pipelined fill already issued every slot at claim, so there is
+        # nothing left to schedule per trap.
+        if label not in self.label_to_block_id or self._skip_schedule_this_forward:
             tc.record_compute_start(label)
             return
 

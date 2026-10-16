@@ -25,10 +25,12 @@ from flextensor.loaders import (
     RawBlockController,
 )
 from flextensor.offload_manager import OffloadPhase
+from flextensor.piecewise_prefetch_policy import PiecewisePrefetchPolicy
 from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.strategy import (
     GlobalOffloadStrategy,
     StrictRoundRobinAssignment,
+    UniqueBlockPrefetchStrategy,
     UniqueBlockResidentStrategy,
 )
 
@@ -47,6 +49,7 @@ def _mocked_cuda_loader(
     labels: list[str],
     unique_resident: bool,
     gpu_blocks: SharedGpuBlocks | None,
+    pipelined_fill: bool = False,
     reordered: bool = False,
 ):
     controller = MagicMock(spec=RawBlockController)
@@ -60,6 +63,12 @@ def _mocked_cuda_loader(
     )
     label_to_block_id = {label: index for index, label in enumerate(labels)}
     transfer_to_compute_map = {label: label for label in labels}
+    if pipelined_fill:
+        # Trap-ahead schedule: the last trap owns no block, the first one
+        # carries the second trap's weights.
+        loader_class = PreallocatedBatchTransferTensorLoaderReordered
+        label_to_block_id = {label: index for index, label in enumerate(labels[:-1])}
+        transfer_to_compute_map = dict(pairwise(labels))
 
     with (
         patch("torch.cuda.Stream", return_value=transfer_stream),
@@ -76,6 +85,7 @@ def _mocked_cuda_loader(
             allocation_controller=controller,
             unique_resident=unique_resident,
             gpu_blocks=gpu_blocks,
+            pipelined_fill=pipelined_fill,
         )
         yield loader, controller
 
@@ -145,6 +155,77 @@ def test_shared_blocks_owner_change_copies_again() -> None:
         assert controller_b.schedule_transfer.call_count == 0
 
 
+def test_pipelined_fill_needs_the_reordered_loader() -> None:
+    with pytest.raises(ValueError, match="pipelined_fill"):
+        PreallocatedBatchTransferTensorLoader(
+            layer_stats=_layer_stats(["L0"]),
+            device_gpu=MagicMock(),
+            label_to_block_id={},
+            transfer_to_compute_map={},
+            allocation_controller=MagicMock(spec=RawBlockController),
+            unique_resident=True,
+            pipelined_fill=True,
+        )
+
+
+def test_private_pipelined_fill_waits_per_trap_on_the_first_forward() -> None:
+    labels = ["L0", "L1", "L2"]
+    with _mocked_cuda_loader(
+        labels=labels,
+        unique_resident=True,
+        gpu_blocks=None,
+        pipelined_fill=True,
+    ) as (loader, controller):
+        # Nothing at prepare: the fill belongs to the forward it overlaps.
+        assert controller.schedule_transfer.call_count == 0
+
+        loader.enter(labels[0])
+        # Every slot issued at the first trap, one event per consuming trap,
+        # and no join — compute proceeds while later copies are in flight.
+        assert controller.schedule_transfer.call_count == 2
+        assert set(loader.scheduled_transfers) == {"L1", "L2"}
+        assert loader._transfer_runtime.is_active
+        controller.schedule_transfer.reset_mock()
+
+        loader.exit(labels[0])
+        for label in labels[1:]:
+            loader.enter(label)
+            loader.exit(label)
+        assert controller.schedule_transfer.call_count == 0
+
+        _run_forward(loader, labels)
+        assert controller.schedule_transfer.call_count == 0
+
+
+def test_shared_pipelined_fill_refills_on_owner_change() -> None:
+    labels = ["L0", "L1", "L2"]
+    gpu_blocks = SharedGpuBlocks(device="cpu", max_bytes=64)
+    gpu_blocks.ensure_storage(8)
+    with (
+        _mocked_cuda_loader(labels=labels, unique_resident=True, gpu_blocks=gpu_blocks, pipelined_fill=True) as (
+            loader_a,
+            controller_a,
+        ),
+        _mocked_cuda_loader(labels=labels, unique_resident=True, gpu_blocks=gpu_blocks, pipelined_fill=True) as (
+            loader_b,
+            controller_b,
+        ),
+    ):
+        assert controller_a.schedule_transfer.call_count == 0
+        _run_forward(loader_a, labels)
+        assert controller_a.schedule_transfer.call_count == 2
+        controller_a.schedule_transfer.reset_mock()
+
+        _run_forward(loader_a, labels)
+        assert controller_a.schedule_transfer.call_count == 0
+
+        _run_forward(loader_b, labels)
+        assert controller_b.schedule_transfer.call_count == 2
+
+        _run_forward(loader_a, labels)
+        assert controller_a.schedule_transfer.call_count == 2
+
+
 def test_shared_controller_packs_from_offset_zero_and_dedupes_memory() -> None:
     t0 = torch.arange(8, dtype=torch.float32)
     t1 = torch.arange(8, 16, dtype=torch.float32)
@@ -206,9 +287,11 @@ class _TwoLayerMLP(nn.Module):
         return self.layer2(torch.relu(self.layer1(x)))
 
 
-def _full_model_config() -> flextensor.OffloadConfig:
+def _full_model_config(*, prefetch: bool = False) -> flextensor.OffloadConfig:
     # Tiny linears are well under the default 0.1 MiB pack threshold.
-    strategy = UniqueBlockResidentStrategy(threshold_mb=0.0)
+    strategy = (
+        UniqueBlockPrefetchStrategy(threshold_mb=0.0) if prefetch else UniqueBlockResidentStrategy(threshold_mb=0.0)
+    )
     return flextensor.OffloadConfig(
         residency="full_model",
         load_strategy=strategy,
@@ -261,6 +344,72 @@ def test_private_unique_resident_offload_skips_h2d_after_prepare() -> None:
         torch.testing.assert_close(out2, expected)
     finally:
         flextensor.release(name)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_pipelined_prefetch_fills_on_first_forward_then_skips() -> None:
+    name = f"exclusive_prefetch_{uuid.uuid4().hex[:8]}"
+    model = _TwoLayerMLP().eval()
+    reference = copy.deepcopy(model).to("cuda").eval()
+    x = torch.randn(4, 32, device="cuda")
+    with torch.no_grad():
+        expected = reference(x)
+
+    try:
+        proxy = flextensor.offload(model.cpu(), config=_full_model_config(prefetch=True), name=name)
+        manager = _drive_to_inference(proxy, name, x)
+        loader = manager._tensor_manager.tensor_layer_loader
+        assert isinstance(loader, PreallocatedBatchTransferTensorLoaderReordered)
+        # layer2's weights ride along with layer1's compute.
+        assert loader.transfer_to_compute_map == {"layer1": "layer2"}
+
+        transfers = _spy_schedule_transfer(manager)
+        with torch.no_grad():
+            out1 = proxy(x)
+        assert transfers == ["layer1"]
+        transfers.clear()
+        with torch.no_grad():
+            out2 = proxy(x)
+        assert transfers == []
+        torch.testing.assert_close(out1, expected)
+        torch.testing.assert_close(out2, expected)
+    finally:
+        flextensor.release(name)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_pipelined_prefetch_refills_shared_blocks_after_swap() -> None:
+    name_a = f"prefetch_a_{uuid.uuid4().hex[:8]}"
+    name_b = f"prefetch_b_{uuid.uuid4().hex[:8]}"
+    model_a = _TwoLayerMLP().eval()
+    model_b = _TwoLayerMLP().eval()
+    reference_a = copy.deepcopy(model_a).to("cuda").eval()
+    reference_b = copy.deepcopy(model_b).to("cuda").eval()
+    x = torch.randn(4, 32, device="cuda")
+    with torch.no_grad():
+        expected_a = reference_a(x)
+        expected_b = reference_b(x)
+
+    gpu_blocks = flextensor.SharedGpuBlocks(device="cuda:0")
+    cfg = _full_model_config(prefetch=True)
+    try:
+        proxy_a = flextensor.offload(model_a.cpu(), config=cfg, name=name_a, gpu_blocks=gpu_blocks)
+        proxy_b = flextensor.offload(model_b.cpu(), config=cfg, name=name_b, gpu_blocks=gpu_blocks)
+        _drive_to_inference(proxy_a, name_a, x)
+        _drive_to_inference(proxy_b, name_b, x)
+
+        with torch.no_grad():
+            out_a1 = proxy_a(x)
+            out_a2 = proxy_a(x)
+            out_b1 = proxy_b(x)
+            out_a3 = proxy_a(x)
+        torch.testing.assert_close(out_a1, expected_a)
+        torch.testing.assert_close(out_a2, expected_a)
+        torch.testing.assert_close(out_b1, expected_b)
+        torch.testing.assert_close(out_a3, expected_a)
+    finally:
+        flextensor.release(name_a)
+        flextensor.release(name_b)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -395,7 +544,7 @@ class _AllLayersStreamingStrategy(GlobalOffloadStrategy):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("mode", ["streaming", "full_model", "mixed"])
+@pytest.mark.parametrize("mode", ["streaming", "full_model", "prefetch", "mixed"])
 @pytest.mark.parametrize("deferred", [False, True], ids=["immediate", "deferred"])
 @pytest.mark.parametrize("source", ["fresh", "profile", "mixed"])
 @pytest.mark.parametrize("keep_resident", [True, False])
@@ -418,9 +567,11 @@ def test_public_offload_three_models_repeated_switching(  # noqa: C901
                 torch.manual_seed(300 + index)
                 model = nn.Sequential(*[nn.Linear(a, b) for a, b in pairwise(shape)]).eval()
             references.append(copy.deepcopy(model).cuda())
-            resident = mode == "full_model" or (mode == "mixed" and index == 1)
+            resident = mode in ("full_model", "prefetch") or (mode == "mixed" and index == 1)
             residents.append(resident)
-            if resident:
+            if mode == "prefetch":
+                strategy = UniqueBlockPrefetchStrategy(threshold_mb=0.0)
+            elif resident:
                 strategy = UniqueBlockResidentStrategy(threshold_mb=0.0)
             else:
                 strategy = _AllLayersStreamingStrategy(
@@ -496,7 +647,7 @@ def test_public_offload_three_models_repeated_switching(  # noqa: C901
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("mode", ["streaming", "full_model", "mixed"])
+@pytest.mark.parametrize("mode", ["streaming", "full_model", "prefetch", "mixed"])
 @pytest.mark.parametrize("keep_resident", [True, False])
 def test_claim_memory_graphs_switch_models_and_streams(mode: str, keep_resident: bool) -> None:  # noqa: C901
     pool = flextensor.SharedGpuBlocks(device="cuda:0", defer_allocation=True)
@@ -510,9 +661,11 @@ def test_claim_memory_graphs_switch_models_and_streams(mode: str, keep_resident:
                 torch.manual_seed(700 + index)
                 model = nn.Sequential(*[nn.Linear(a, b) for a, b in pairwise(shape)]).eval()
             references.append(copy.deepcopy(model).cuda())
-            resident = mode == "full_model" or (mode == "mixed" and index == 1)
+            resident = mode in ("full_model", "prefetch") or (mode == "mixed" and index == 1)
             residents.append(resident)
-            if resident:
+            if mode == "prefetch":
+                strategy = UniqueBlockPrefetchStrategy(threshold_mb=0.0)
+            elif resident:
                 strategy = UniqueBlockResidentStrategy(threshold_mb=0.0)
             else:
                 strategy = _AllLayersStreamingStrategy(
@@ -635,7 +788,7 @@ def test_caught_nested_failure_keeps_outer_claim_and_refills() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("mode", ["streaming", "full_model"])
+@pytest.mark.parametrize("mode", ["streaming", "full_model", "prefetch"])
 @pytest.mark.parametrize("transfer_mode", ["allocation_block_transfer", "raw_block_transfer"])
 def test_single_layer_without_private_residency(mode: str, transfer_mode: str, tmp_path) -> None:
     name = f"single_layer_{uuid.uuid4().hex[:8]}"
@@ -645,6 +798,7 @@ def test_single_layer_without_private_residency(mode: str, transfer_mode: str, t
     config = flextensor.OffloadConfig(
         keep_resident_weights=False,
         residency="streaming" if mode == "streaming" else "full_model",
+        load_strategy=UniqueBlockPrefetchStrategy() if mode == "prefetch" else None,
         transfer_mode=transfer_mode,
         discovery_iters=1,
         profiling_iters=1,
@@ -734,7 +888,9 @@ def test_forward_exception_releases_shared_memory(before_last: bool, capture: bo
     names = [f"abort_{uuid.uuid4().hex[:8]}" for _ in range(2)]
     x = torch.randn(4, 32, device="cuda")
     try:
-        a = flextensor.offload(FailingModel().eval(), config=_full_model_config(), name=names[0], gpu_blocks=pool)
+        a = flextensor.offload(
+            FailingModel().eval(), config=_full_model_config(prefetch=True), name=names[0], gpu_blocks=pool
+        )
         model_b = _TwoLayerMLP().eval()
         reference = copy.deepcopy(model_b).cuda()
         b = flextensor.offload(model_b, config=_full_model_config(), name=names[1], gpu_blocks=pool)
@@ -762,7 +918,8 @@ def test_forward_exception_releases_shared_memory(before_last: bool, capture: bo
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("prepare_weights", [False, True])
-def test_partial_model_calls_keep_request_claim_and_reuse_weights(prepare_weights: bool) -> None:
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_partial_model_calls_keep_request_claim_and_reuse_weights(prepare_weights: bool, prefetch: bool) -> None:
     pool = SharedGpuBlocks(device="cuda:0", defer_allocation=True)
     names = [f"partial_{uuid.uuid4().hex[:8]}" for _ in range(2)]
     models, references, proxies, transfers = [], [], [], []
@@ -772,7 +929,7 @@ def test_partial_model_calls_keep_request_claim_and_reuse_weights(prepare_weight
             model = _TwoLayerMLP().eval()
             models.append(model)
             references.append(copy.deepcopy(model).cuda())
-            proxy = flextensor.offload(model, config=_full_model_config(), name=name, gpu_blocks=pool)
+            proxy = flextensor.offload(model, config=_full_model_config(prefetch=prefetch), name=name, gpu_blocks=pool)
             proxies.append(proxy)
             manager = _drive_to_inference(proxy, name, x)
             transfers.append(_spy_schedule_transfer(manager))
@@ -804,3 +961,54 @@ def test_partial_model_calls_keep_request_claim_and_reuse_weights(prepare_weight
     finally:
         for name in names:
             flextensor.release(name)
+
+
+@pytest.mark.parametrize("prepare_weights", [False, True])
+def test_request_claim_preserves_prefetch_and_decoder_reuse(prepare_weights: bool) -> None:
+    labels = ["encoder", "decoder1", "decoder2"]
+    pool = SharedGpuBlocks(device="cpu")
+    with (
+        _mocked_cuda_loader(labels=labels, unique_resident=True, gpu_blocks=pool, pipelined_fill=True) as (a, copies),
+        a.claim_memory(prepare_weights=prepare_weights),
+    ):
+        assert copies.schedule_transfer.call_count == (2 if prepare_weights else 0)
+        a.enter("encoder")
+        assert copies.schedule_transfer.call_count == 2
+        assert a._transfer_runtime.is_active is not prepare_weights
+        a.exit("encoder")
+        _run_forward(a, labels[1:])
+        for _ in range(3):
+            _run_forward(a, labels[1:])
+        assert copies.schedule_transfer.call_count == 2
+
+
+@pytest.mark.parametrize("abort", [False, True], ids=["partial", "aborted"])
+def test_partial_prefetch_claim_allows_strict_owner_handoff(abort: bool) -> None:
+    labels = ["encoder", "decoder1", "decoder2"]
+    pool = SharedGpuBlocks(device="cpu")
+    with (
+        _mocked_cuda_loader(labels=labels, unique_resident=True, gpu_blocks=pool, pipelined_fill=True) as (a, copies_a),
+        _mocked_cuda_loader(labels=labels, unique_resident=True, gpu_blocks=pool, pipelined_fill=True) as (b, copies_b),
+    ):
+        a.piecewise_prefetch_policy = PiecewisePrefetchPolicy(enabled=True, strict=True)
+        b.piecewise_prefetch_policy = PiecewisePrefetchPolicy(enabled=True, strict=True)
+
+        def partial_request() -> None:
+            with a.claim_memory(prepare_weights=False):
+                a.enter("encoder")
+                a.exit("encoder")
+                if abort:
+                    raise ValueError("request cancelled")
+
+        if abort:
+            with pytest.raises(ValueError, match="request cancelled"):
+                partial_request()
+        else:
+            partial_request()
+
+        with b.claim_memory(prepare_weights=False):
+            _run_forward(b, labels)
+        with a.claim_memory(prepare_weights=False):
+            _run_forward(a, labels)
+        assert copies_b.schedule_transfer.call_count == 2
+        assert copies_a.schedule_transfer.call_count == 4
