@@ -670,6 +670,8 @@ These options help diagnose offloading behavior:
 
 The distinction between `enable_diagnostics` and `enable_instrumentation` is scope: `enable_diagnostics` reports strategy decisions (which tensors landed in which block and why); `enable_instrumentation` captures component initialization arguments (how each component was configured).
 
+Enabled diagnostics use INFO records even when the root or `flextensor` logger is set to WARNING. FlexTensor uses reachable application handlers and adds a stderr fallback when their thresholds would drop diagnostic INFO. The fallback stops emitting records when an application handler can accept their level, including when that handler is added after diagnostics setup. Custom handler filters remain authoritative. Ordinary FlexTensor INFO records still follow the application's logger levels; vLLM integration routes them through vLLM's configured handlers.
+
 ```python
 # Enable instrumentation for debugging
 config = OffloadConfig(enable_instrumentation=True)

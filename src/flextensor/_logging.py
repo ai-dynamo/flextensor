@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """FlexTensor logging utilities.
 
-Defines the ``flextensor.diagnostics`` logger and sentinel markers that
-coordinate with optional external handler bridges (e.g. the one in
-``flextensor.contrib.vllm``), so the diagnostic tables remain visible
-regardless of the host application's root/package log level.
+Owns diagnostics visibility, fallback handlers, and external handler adoption.
+Host integrations discover their handlers without managing FlexTensor's state.
 """
 
 from __future__ import annotations
@@ -22,6 +20,63 @@ _HELPER_HANDLER_MARKER = "_flextensor_helper_installed"
 _DEGRADED_NOTIFIED_MARKER = "_flextensor_degraded_notified"
 
 
+def _has_handler_for(logger: logging.Logger, level: int) -> bool:
+    cursor: logging.Logger | None = logger
+    while cursor is not None:
+        if any(
+            not getattr(handler, _HELPER_HANDLER_MARKER, False) and handler.level <= level
+            for handler in cursor.handlers
+        ):
+            return True
+        if not cursor.propagate:
+            break
+        cursor = cursor.parent
+    return False
+
+
+class _FallbackHandler(logging.StreamHandler):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Recheck at emission: application handlers can appear after setup.
+        return not _has_handler_for(logging.getLogger(record.name), record.levelno) and bool(super().filter(record))
+
+
+def _ensure_fallback_handler(logger: logging.Logger) -> None:
+    ft = logging.getLogger("flextensor")
+    if _has_handler_for(logger, logging.INFO) or any(
+        getattr(handler, _HELPER_HANDLER_MARKER, False) for handler in ft.handlers
+    ):
+        return
+    handler = _FallbackHandler()
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    setattr(handler, _HELPER_HANDLER_MARKER, True)
+    ft.addHandler(handler)
+
+
+def _configure_logging_handlers(handlers: list[logging.Handler], level: int) -> None:
+    """Adopt external handlers, or retain a recoverable fallback when absent."""
+    ft = logging.getLogger("flextensor")
+    if getattr(ft, _BRIDGE_MARKER, False):
+        return
+    if not handlers:
+        _ensure_fallback_handler(ft)
+        if ft.level == logging.NOTSET:
+            ft.setLevel(level)
+        return
+
+    for handler in list(ft.handlers):
+        if getattr(handler, _HELPER_HANDLER_MARKER, False):
+            ft.removeHandler(handler)
+    for handler in handlers:
+        if handler not in ft.handlers:
+            ft.addHandler(handler)
+    ft.setLevel(level)
+    ft.propagate = False
+    setattr(ft, _BRIDGE_MARKER, True)
+    if getattr(get_diagnostics_logger(), _DIAGNOSTICS_MARKER, False):
+        _ensure_fallback_handler(get_diagnostics_logger())
+
+
 def get_diagnostics_logger() -> logging.Logger:
     """Return the dedicated logger for FlexTensor diagnostic tables."""
     return logging.getLogger(DIAGNOSTICS_LOGGER_NAME)
@@ -30,27 +85,16 @@ def get_diagnostics_logger() -> logging.Logger:
 def ensure_diagnostics_visible() -> None:
     """Configure ``flextensor.diagnostics`` so its INFO records are visible.
 
-    Forces the diagnostics logger's level to ``INFO`` so its records aren't
-    dropped if an ancestor has been raised above INFO. When no external
-    bridge has marked ``flextensor`` and it has no handlers, attaches a
-    sentinel-marked fallback ``StreamHandler`` to the ``flextensor`` logger
-    (not ``flextensor.diagnostics``) that a later bridge call can evict.
-    Idempotent.
+    Logger levels on ancestors do not suppress these explicitly enabled records.
+    Reachable application handlers keep their levels and filters. A fallback on
+    ``flextensor`` delivers records only when no reachable handler accepts their
+    level; custom application filters remain authoritative. Repeated calls
+    account for changed handler thresholds without duplicating the fallback.
     """
     diag = get_diagnostics_logger()
-    if getattr(diag, _DIAGNOSTICS_MARKER, False):
-        return
     diag.setLevel(logging.INFO)
     diag.propagate = True
-
-    ft = logging.getLogger("flextensor")
-    if not getattr(ft, _BRIDGE_MARKER, False) and not ft.handlers:
-        handler = logging.StreamHandler()
-        handler.setLevel(logging.INFO)
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
-        setattr(handler, _HELPER_HANDLER_MARKER, True)
-        ft.addHandler(handler)
-
+    _ensure_fallback_handler(diag)
     setattr(diag, _DIAGNOSTICS_MARKER, True)
 
 

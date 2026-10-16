@@ -21,6 +21,7 @@ from tests.integration._vllm_server import (
 from tests.integration._vllm_utils import (
     load_gpu_memory_snapshots,
     parse_block_assignment_layers,
+    parse_log_level,
     sanitize_test_name,
 )
 
@@ -165,7 +166,10 @@ class TestContribVLLM:
 
     @pytest.mark.gpu_vram_40g
     @pytest.mark.usefixtures("device_gpu")
-    def test_v2_allocation_eager_serves_and_reduces_memory(self, baseline_result, test_output_dir: Path) -> None:
+    @pytest.mark.parametrize("diagnostics", [False, True], ids=["diagnostics-off", "diagnostics-on"])
+    def test_v2_allocation_eager_serves_and_reduces_memory(
+        self, baseline_result, test_output_dir: Path, diagnostics: bool
+    ) -> None:
         baseline_memory, _, _ = baseline_result
         assert baseline_memory.weights_memory_gib is not None
         # Force weight offloading even when the runner has enough VRAM for the entire model.
@@ -176,10 +180,21 @@ class TestContribVLLM:
             VllmOffloadSmokeCase(
                 model_name=QWEN_MODEL,
                 output_dir_name="qwen2_5_7b_v2_allocation_eager",
-                cli_args=(*QWEN_EAGER_ARGS, "--gpu-memory-utilization", "0.9"),
+                cli_args=(
+                    *QWEN_EAGER_ARGS,
+                    "--gpu-memory-utilization",
+                    "0.9",
+                    "--host",
+                    "0.0.0.0",  # noqa: S104 - integration server must be reachable on the runner.
+                    "--port",
+                    "51159",
+                ),
             )
             .with_flextensor_offload()
             .with_env_vars(
+                ("FT_VLLM_USE_V2_WORKER", "1"),
+                ("FT_SHM_ENABLED", "0"),
+                ("FT_ENABLE_DIAGNOSTICS", "1" if diagnostics else "0"),
                 ("FT_TRANSFER_MODE", "allocation_block_transfer"),
                 ("FT_MAX_GPU_MEM_FRACTION", str(gpu_memory_fraction)),
             )
@@ -195,6 +210,19 @@ class TestContribVLLM:
         assert 0 < memory.weights_memory_gib < baseline_memory.weights_memory_gib
         assert any("FlexTensor vLLM integration v2 state takeover complete" in line for line in log_lines)
         assert any("state takeover installed loader_type=allocation_block_transfer" in line for line in log_lines)
+
+        # Instrumentation emits through a plain core logger, independently of diagnostics.
+        dump_lines = [line for line in log_lines if "Instrumentation data dumped to " in line]
+        assert len(dump_lines) == 1, f"Expected one core instrumentation INFO record, got: {dump_lines}"
+        assert parse_log_level(dump_lines[0]) == "INFO", dump_lines[0]
+        for title in ("Layer Duration Statistics (ms)", "Memory Transfer Statistics", "BLOCK ASSIGNMENT:"):
+            count = sum(title in line for line in log_lines)
+            assert count == int(diagnostics), f"Expected {int(diagnostics)} copies of {title!r}, got {count}"
+        if diagnostics:
+            for prefix in ("Layer duration statistics:", "Memory transfer statistics:"):
+                line = next(line for line in log_lines if prefix in line)
+                assert parse_log_level(line) == "INFO", line
+
         inventory_line = next(line for line in log_lines if "FlexTensor v2 unit inventory:" in line)
         unit_inventory = ast.literal_eval(inventory_line.split("FlexTensor v2 unit inventory:", 1)[1].strip())
         assert unit_inventory == [f"model.layers.{index}" for index in range(28)]

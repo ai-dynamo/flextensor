@@ -8,6 +8,7 @@ import importlib
 import logging
 import sys
 import types
+from io import StringIO
 from typing import TYPE_CHECKING
 
 import pytest
@@ -169,7 +170,8 @@ def test_bridge_copies_all_vllm_handlers_when_multiple(stub_vllm_logger) -> None
         assert h in ft.handlers
 
 
-def test_bridge_evicts_prior_helper_handler(stub_vllm_logger) -> None:
+def test_bridge_evicts_prior_helper_handler(stub_vllm_logger, monkeypatch) -> None:
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
     # Helper runs first (standalone path), then bridge.
     ensure_diagnostics_visible()
     ft = logging.getLogger("flextensor")
@@ -492,3 +494,58 @@ def test_bridge_degraded_recovers_when_vllm_handlers_appear(stub_vllm_logger, mo
     assert all(not getattr(h, _HELPER_HANDLER_MARKER, False) for h in ft.handlers)
     assert ft.propagate is False
     assert getattr(ft, _BRIDGE_MARKER, False) is True
+
+
+@pytest.mark.parametrize("diagnostics_first", [False, True])
+@pytest.mark.parametrize("handler_level", [logging.INFO, logging.WARNING])
+def test_diagnostics_delivery_across_bridge_setup_orders(
+    stub_vllm_logger, monkeypatch, capsys, diagnostics_first, handler_level
+) -> None:
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    stub_vllm_logger()
+    output = StringIO()
+    handler = logging.StreamHandler(output)
+    handler.setLevel(handler_level)
+    logging.getLogger("vllm.flextensor").handlers = [handler]
+    bridge = _fresh_bridge_module()
+
+    if diagnostics_first:
+        ensure_diagnostics_visible()
+    bridge.install_flextensor_logging_bridge()
+    bridge.install_flextensor_logging_bridge()
+    if not diagnostics_first:
+        ensure_diagnostics_visible()
+
+    diagnostics = logging.getLogger(DIAGNOSTICS_LOGGER_NAME)
+    diagnostics.info("bridge-diagnostic")
+
+    if handler_level == logging.INFO:
+        assert output.getvalue().splitlines() == ["bridge-diagnostic"]
+        assert capsys.readouterr().err == ""
+    else:
+        assert output.getvalue() == ""
+        assert capsys.readouterr().err.count("bridge-diagnostic") == 1
+
+
+def test_degraded_recovery_preserves_user_sink_without_duplicate_fallback(
+    stub_vllm_logger, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    stub_vllm_logger(n_handlers=0)
+    bridge = _fresh_bridge_module()
+    bridge.install_flextensor_logging_bridge()
+    ensure_diagnostics_visible()
+    capsys.readouterr()
+
+    diagnostics = logging.getLogger(DIAGNOSTICS_LOGGER_NAME)
+    diagnostics.info("before-recovery")
+    assert capsys.readouterr().err.count("before-recovery") == 1
+
+    outputs = [StringIO(), StringIO()]
+    logging.getLogger("flextensor").addHandler(logging.StreamHandler(outputs[0]))
+    logging.getLogger("vllm.flextensor").addHandler(logging.StreamHandler(outputs[1]))
+    bridge.install_flextensor_logging_bridge()
+    diagnostics.info("after-recovery")
+
+    assert [output.getvalue().splitlines() for output in outputs] == [["after-recovery"], ["after-recovery"]]
+    assert capsys.readouterr().err == ""
