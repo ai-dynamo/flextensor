@@ -8,7 +8,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, cast
 
 import torch
@@ -132,7 +131,6 @@ class FlexTensorShmModelLoader(DefaultModelLoader):
         finally:
             self.load_config.load_format = shared_format
         context.role = "creator"
-        logger.info("saved profile loaded path=%s", Path(context.profile_directory) / "profile.json")
         logger.info("FlexTensor vLLM SHM bootstrap role=creator checkpoint_load=loaded")
         return model
 

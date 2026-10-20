@@ -8,7 +8,7 @@
 
 Structure: `integration/L{0,1,2}_<name>/` — each directory contains `.dockerimages`, `requirements.txt`, `test.sh`.
 
-**GPU runner markers**: use `gpu_vram_*`, `gpu_vram_min_*`, `gpu_sm_*`, or `gpu_sm_min_*`; CI maps them to available runners.
+**GPU runner markers**: use `gpu_vram_*` / `gpu_vram_min_*` for memory, `gpu_sm_*` / `gpu_sm_min_*` for architecture, and `gpu_count_*` / `gpu_count_min_*` for device count. Combine count with memory or architecture requirements; CI maps them to available runners.
 
 **requirements.txt**: for non-obvious version floors, add a brief comment with the model/doc/job reference that justifies the pin.
 

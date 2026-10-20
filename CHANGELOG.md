@@ -24,9 +24,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   weights in the managed block plan.
 - Add full-model prefetch with per-layer waits and an optional fill-stall budget.
 
+### Changed
+
+- **Breaking:** vLLM worker v2 requires parallel metadata for profile reuse and
+  uses new paths for parallel runs. Regenerate profiles with SHM disabled and
+  profile writes enabled before reuse or SHM startup.
+
 ### Fixed
 
 - Restore core `flextensor.*` INFO logs in vLLM worker v2 when SHM is disabled.
+- Isolate vLLM v2 profiles by parallel topology and worker shard so TP/PP workers
+  cannot overwrite each other's timings. Dense DP replicas share profiles across
+  replica counts with a single writer; MoE profiles isolate DP sizes and EP shards
+  keep separate profiles. SHM preparation and loading use the same paths.
+
 - Preserve outer shared-memory claims across partial model forwards and repeated decoder steps.
 
 - Reject shared parameter objects across managers before moving weights.

@@ -25,6 +25,7 @@ from tests.integration._vllm_shm import (
     QWEN_MODEL,
     assert_namespace_removed,
     create_qwen_shm_profile,
+    find_qwen_shm_profile,
 )
 from tests.integration._vllm_utils import sanitize_test_name
 
@@ -84,7 +85,7 @@ def test_v2_dp2_shm_breakable_capture_and_repeated_generation(test_output_dir: P
     profile_dir = create_qwen_shm_profile(
         test_output_dir, tmp_path / "profile_cache", cli_args=cli_args, env_vars=env_vars
     )
-    state = TensorManagerStateHandler.load_from_file(profile_dir / "profile.json")
+    state = TensorManagerStateHandler.load_from_file(find_qwen_shm_profile(profile_dir))
     assert any(state.load_strategy.values()), "Breakable SHM acceptance requires offloaded weights"
 
     namespace = f"vllm_dp2_breakable_{uuid.uuid4().hex}"
@@ -132,7 +133,8 @@ def test_v2_dp2_shm_breakable_capture_and_repeated_generation(test_output_dir: P
     assert sum("checkpoint_load=loaded" in line for line in log_lines) == 1
     assert sum("checkpoint_load=skipped" in line for line in log_lines) == 1
     assert sum("follower post-load storage identity verified" in line for line in log_lines) == 1
-    assert sum("saved profile loaded path=" in line for line in log_lines) == 1
+    assert sum("saved profile loaded path=" in line for line in log_lines) == 2
+    assert sum("profile verdict=accepted" in line for line in log_lines) == 2
     captures = _assert_breakable_capture_on_both_ranks(log_lines)
     (test_output_dir / "breakable_captures.json").write_text(json.dumps(captures, indent=2) + "\n")
     responses = metrics["correctness"]["responses"]

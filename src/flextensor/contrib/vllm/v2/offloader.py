@@ -118,6 +118,7 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         self._runtime_manager: OffloadManager | None = None
         self._runtime_state: TensorManagerState | None = None
         self._state_built = False
+        self.profile_rejection_reason: str | None = None
         self.last_coordinate: tuple[int, int] | None = None
 
     def wrap_modules(self, modules_generator: Any) -> list[nn.Module]:
@@ -280,9 +281,8 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
             try:
                 scan_result = state_builder.merge_profile_statistics(scan_result, profile)
             except (ValueError, VllmFlexTensorV2Error) as exc:
+                self.profile_rejection_reason = str(exc)
                 LOGGER.warning("saved profile is incompatible; using conservative statistics: %s", exc)
-            else:
-                LOGGER.info("saved profile statistics accepted for bootstrap strategy recomputation")
         memory_stats = benchmark_memory_transfers(scan_result.layer_stats, resolved_device)
         self._state_built = True
         self._live_units.clear()

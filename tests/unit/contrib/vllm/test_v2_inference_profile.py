@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.config import OffloadConfig
+from flextensor.contrib.vllm.v2.profile_identity import resolve_profile_identity
 from flextensor.offload_timing import (
     OFFLOAD_TIMING_MEASURE_MAX_PASSES,
     OffloadTimingReport,
@@ -20,11 +23,16 @@ from flextensor.offload_timing import (
 from flextensor.state_handler import TensorManagerState, TensorManagerStateHandler
 
 from ._v2_worker_test_utils import _install_bootstrap_fakes, _worker
+from .test_v2_profile_identity import _identity
 
 
 @pytest.fixture
 def profile_module(worker_module):
     return worker_module.inference_profile
+
+
+def _single_identity():
+    return resolve_profile_identity(SimpleNamespace(parallel_config=SimpleNamespace(), model_config=SimpleNamespace()))
 
 
 def _scheduled(*, context: tuple[int, ...] = (), generation: tuple[int, ...] = (), replay: bool = True):
@@ -47,6 +55,7 @@ def _runtime_worker(worker_module):
     worker._flextensor_profile_sample_count = 0
     worker._flextensor_profile_sample_target = 2
     worker._flextensor_replay_patch = None
+    worker._flextensor_profile_identity = _single_identity()
     return worker
 
 
@@ -361,6 +370,7 @@ def _runtime_state(duration: float = 1.0) -> TensorManagerState:
         size_bytes=16,
         load_time_ms=0.75,
     )
+
     return TensorManagerState(
         loader_type="strategy",
         tensor_id_to_name_map={7: "layer.weight"},
@@ -379,15 +389,107 @@ def _runtime_state(duration: float = 1.0) -> TensorManagerState:
     )
 
 
-def test_successful_profile_load_logs_path(worker_module, profile_module, monkeypatch, tmp_path) -> None:
+def test_parallel_profile_refresh_round_trip_preserves_every_worker(profile_module, monkeypatch, tmp_path):
+    config = OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False)
+    report = OffloadTimingReport(per_trap=(TrapTimingStats(label="captured", compute_min=2.5),))
+    monkeypatch.setattr(profile_module.flextensor, "collect_offload_timing", lambda: report)
+    identities = [
+        _identity(monkeypatch, tensor_parallel_size=2, pipeline_parallel_size=2, ranks={"tp": tp, "pp": pp})
+        for tp in range(2)
+        for pp in range(2)
+    ]
     state = _runtime_state()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(
+            pool.map(
+                lambda identity: profile_module.save_refreshed_profile(config=config, state=state, identity=identity),
+                identities,
+            )
+        )
+    assert len(list(tmp_path.rglob("profile.json"))) == 4
+    for identity in identities:
+        loaded = profile_module.load_saved_profile(config, identity)
+        assert loaded.profile_metadata["vllm_parallel"] == identity.metadata()
+        assert loaded.stats[0].duration == pytest.approx(2.5)
+    assert state.profile_metadata == {}
+
+
+def test_dp_nonwriter_does_not_collect_or_overwrite(profile_module, monkeypatch, tmp_path):
+    identity = _identity(monkeypatch, data_parallel_size=2, data_parallel_rank=1)
+    monkeypatch.setattr(
+        profile_module.flextensor, "collect_offload_timing", lambda: pytest.fail("nonwriter must not collect")
+    )
+    profile_module.save_refreshed_profile(
+        config=OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False),
+        state=_runtime_state(),
+        identity=identity,
+    )
+    assert not list(tmp_path.rglob("profile.json"))
+
+
+def test_dense_replica_accepts_writer_profile_after_vllm_dp_reset(profile_module, monkeypatch, tmp_path):
+    writer = _identity(monkeypatch, is_moe=False, data_parallel_index=0)
+    replica = _identity(monkeypatch, is_moe=False, data_parallel_index=1)
+    state = replace(_runtime_state(), profile_metadata={"vllm_parallel": writer.metadata()})
+    TensorManagerStateHandler.save_to_file(writer.directory(tmp_path) / "profile.json", state)
+    config = OffloadConfig(profile_storage_dir=str(tmp_path), profile_read_only=True, pinned_memory=False)
+
+    loaded = profile_module.load_saved_profile(config, replica)
+
+    assert loaded is not None
+    assert loaded.profile_metadata["vllm_parallel"]["ranks"]["dp_rank"] == 0
+    assert replica.metadata()["ranks"]["dp_rank"] == 1
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_legacy_root_profile_is_rejected_and_only_single_gpu_writable_start_replaces_it(
+    profile_module, monkeypatch, tmp_path, read_only, tp_size
+):
+    identity = _identity(monkeypatch, tensor_parallel_size=tp_size)
+    state = _runtime_state()
+    TensorManagerStateHandler.save_to_file(tmp_path / "profile.json", state)
+    original = (tmp_path / "profile.json").read_bytes()
+    config = OffloadConfig(profile_storage_dir=str(tmp_path), profile_read_only=read_only, pinned_memory=False)
+    assert profile_module.load_saved_profile(config, identity) is None
+    report = OffloadTimingReport(per_trap=(TrapTimingStats(label="captured", compute_min=2.5),))
+    monkeypatch.setattr(profile_module.flextensor, "collect_offload_timing", lambda: report)
+    profile_module.save_refreshed_profile(config=config, state=state, identity=identity)
+    if read_only:
+        assert (tmp_path / "profile.json").read_bytes() == original
+        assert profile_module.load_saved_profile(config, identity) is None
+    else:
+        loaded = profile_module.load_saved_profile(config, identity)
+        assert loaded is not None
+        assert loaded.profile_metadata["vllm_parallel"] == identity.metadata()
+        assert loaded.stats[0].duration == pytest.approx(2.5)
+        assert ((tmp_path / "profile.json").read_bytes() != original) is (tp_size == 1)
+
+
+def test_profile_identity_metadata_mismatch_uses_fallback(profile_module, monkeypatch, tmp_path):
+    identity = _identity(monkeypatch)
+    foreign = _identity(monkeypatch, data_parallel_size=2)
+    state = replace(_runtime_state(), profile_metadata={"vllm_parallel": foreign.metadata()})
+    TensorManagerStateHandler.save_to_file(identity.directory(tmp_path) / "profile.json", state)
+    config = OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False)
+    assert profile_module.load_saved_profile(config, identity) is None
+
+
+def test_successful_profile_load_logs_path(worker_module, profile_module, monkeypatch, tmp_path) -> None:
+    state = replace(_runtime_state(), profile_metadata={"vllm_parallel": _single_identity().metadata()})
     monkeypatch.setattr(profile_module.TensorManagerStateHandler, "load_from_file", lambda _path: state)
 
     assert (
-        profile_module.load_saved_profile(OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False))
+        profile_module.load_saved_profile(
+            OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False), _single_identity()
+        )
         is state
     )
-    assert ("info", f"saved profile loaded path={tmp_path / 'profile.json'}") in worker_module._test_logger_records
+    assert any(
+        level == "info"
+        and f"saved profile loaded path={_single_identity().directory(tmp_path) / 'profile.json'}" in message
+        for level, message in worker_module._test_logger_records
+    )
 
 
 def test_save_without_profile_directory_does_not_collect(profile_module, monkeypatch) -> None:
@@ -395,11 +497,20 @@ def test_save_without_profile_directory_does_not_collect(profile_module, monkeyp
     monkeypatch.setattr(profile_module.flextensor, "collect_offload_timing", lambda: calls.append("collect"))
 
     profile_module.save_refreshed_profile(
+        identity=_single_identity(),
         config=OffloadConfig(profile_storage_dir=None, pinned_memory=False),
         state=_runtime_state(),
     )
 
     assert calls == []
+
+
+def test_load_without_storage_reports_its_conservative_verdict(worker_module, profile_module):
+    assert profile_module.load_saved_profile(OffloadConfig(pinned_memory=False), _single_identity()) is None
+    assert any(
+        "profile verdict=conservative" in message and "reason=storage_disabled" in message
+        for _level, message in worker_module._test_logger_records
+    )
 
 
 def test_save_logs_report_pass_count(profile_module, monkeypatch, tmp_path) -> None:
@@ -413,6 +524,7 @@ def test_save_logs_report_pass_count(profile_module, monkeypatch, tmp_path) -> N
     monkeypatch.setattr(profile_module.LOGGER, "info", lambda *args: info_calls.append(args))
 
     profile_module.save_refreshed_profile(
+        identity=_single_identity(),
         config=OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False),
         state=_runtime_state(),
     )
@@ -429,6 +541,7 @@ def test_incomplete_report_logs_bounded_missing_label_sample(profile_module, mon
     monkeypatch.setattr(profile_module.LOGGER, "warning", lambda *args: warning_calls.append(args))
 
     profile_module.save_refreshed_profile(
+        identity=_single_identity(),
         config=OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False),
         state=state,
     )
@@ -447,11 +560,12 @@ def test_save_refreshed_profile_replaces_only_copied_durations(profile_module, m
     monkeypatch.setattr(profile_module.flextensor, "collect_offload_timing", lambda: report)
 
     profile_module.save_refreshed_profile(
+        identity=_single_identity(),
         config=OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False),
         state=state,
     )
 
-    saved = TensorManagerStateHandler.load_from_file(tmp_path / "profile.json")
+    saved = TensorManagerStateHandler.load_from_file(_single_identity().directory(tmp_path) / "profile.json")
     assert state.stats[0].duration == pytest.approx(1.0)
     assert state.stats[0].tensors[0].load_time_ms == pytest.approx(0.75)
     assert saved.stats[0].duration == pytest.approx(2.5)
@@ -463,16 +577,17 @@ def test_save_refreshed_profile_replaces_only_copied_durations(profile_module, m
 def test_incomplete_report_preserves_previous_profile(profile_module, monkeypatch, tmp_path) -> None:
     previous = _runtime_state(duration=7.0)
     tmp_path.mkdir(parents=True, exist_ok=True)
-    TensorManagerStateHandler.save_to_file(tmp_path / "profile.json", previous)
+    TensorManagerStateHandler.save_to_file(_single_identity().directory(tmp_path) / "profile.json", previous)
     state = _runtime_state()
     monkeypatch.setattr(profile_module.flextensor, "collect_offload_timing", lambda: OffloadTimingReport())
 
     profile_module.save_refreshed_profile(
+        identity=_single_identity(),
         config=OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False),
         state=state,
     )
 
-    saved = TensorManagerStateHandler.load_from_file(tmp_path / "profile.json")
+    saved = TensorManagerStateHandler.load_from_file(_single_identity().directory(tmp_path) / "profile.json")
     assert saved.stats[0].duration == pytest.approx(7.0)
 
 
@@ -495,5 +610,6 @@ def test_worker_disables_refresh_before_profile_save(worker_module, monkeypatch)
         {
             "config": worker._offload_config,
             "state": state,
+            "identity": worker._flextensor_profile_identity,
         }
     ]

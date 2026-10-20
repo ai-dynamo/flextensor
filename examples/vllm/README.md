@@ -40,7 +40,9 @@ type being measured.
 mkdir -p "$PWD/.flextensor-profiles/qwen2.5-72b-h100-decode"
 ```
 
-Make sure it does not already contain `profile.json` for this first run.
+Make sure the directory is empty for this first run. Profiles without parallel
+metadata are not reused. For a default single-GPU run, a new profile write
+replaces an existing root `profile.json`. Read-only runs leave it unchanged.
 
 ### 2. Start with conservative statistics and collect timings
 
@@ -72,11 +74,25 @@ done
 Wait for this log message before stopping the server:
 
 ```text
-refreshed profile saved path=/profiles/profile.json samples=10
+refreshed profile saved path=/profiles/<topology>/<shard>/profile.json samples=10
 ```
 
 The file on the host is
-`.flextensor-profiles/qwen2.5-72b-h100-decode/profile.json`.
+under `.flextensor-profiles/qwen2.5-72b-h100-decode/`; the log gives its exact path.
+`<topology>/<shard>` above stands for the resolved parallel configuration and
+worker coordinates. TP, PP, PCP, DCP, and EP settings isolate profiles.
+The topology directory uses a fixed field order and omits default values:
+TP2×PP2 uses `tp2-pp2`, without `dp1`, `pcp1`, `dcp1`, or disabled EP.
+The rank directory lists active worker axes, including rank zero. TP2×PP2
+uses names such as `tp0-pp0` and `tp1-pp0`; it does not add inactive DP or CP axes.
+With no separate worker axes, there is no rank directory. With all topology
+defaults, the path is `<storage>/profile.json`. Nondefault EP settings are included
+in the topology directory name. Saved metadata keeps all topology and rank fields explicit.
+Dense-model DP replicas share profiles across replica counts; vLLM normalizes
+these independent workers to DP=1. The preserved replica index selects DP rank 0
+as the sole writer. MoE profiles retain DP-size isolation, and EP workers keep
+separate expert-shard profiles. Use separate `FT_PROFILE_STORAGE_DIR` roots for
+deployments that need different timing profiles.
 
 `FT_VLLM_TIMING_BATCH` defaults to `decode`, which accepts only pure decode
 scheduler iterations. Set it to `prefill` to measure only pure prefill
@@ -100,8 +116,8 @@ docker run --rm --gpus all --ipc=host -p 8000:8000 --entrypoint bash \
 Confirm both messages appear:
 
 ```text
-saved profile loaded path=/profiles/profile.json
-saved profile statistics accepted for bootstrap strategy recomputation
+saved profile loaded path=/profiles/<topology>/<shard>/profile.json
+saved profile statistics accepted; profile verdict=accepted path=/profiles/<topology>/<shard>/profile.json identity=...
 ```
 
 Worker v2 adopts compatible timing statistics from the saved offload profile,
@@ -126,28 +142,32 @@ servers is unsupported. Creator election is namespace-based and does not
 enforce a server-launch boundary, so reusing a namespace can cause separate
 launches to join the same shared session.
 
-The profile must be created first with SHM disabled, using the same model,
-execution mode, and placement-affecting settings such as transfer mode, GPU budget,
-and block count. The following source-checkout workflow uses eager execution
-for both runs:
+Create the profile with SHM disabled and writes enabled (`FT_SHM_ENABLED=0`,
+`FT_PROFILE_READ_ONLY=0`; both are defaults). Keep the model, execution mode,
+transfer mode, GPU budget, and block count the same; use a compatible parallel
+configuration.
 
-The bootstrap profile below is collected by one GPU worker. SHM startup restores
-its saved allocation strategy in every DP worker; it does not re-benchmark H2D
-bandwidth or replan while ranks transfer concurrently. Host-memory, NUMA, or
-PCIe contention can therefore increase transfer waits and latency or reduce
-throughput. Transfer completion is synchronized before a weight is consumed, so
-this is a performance limitation rather than a correctness limitation. The
-DP=2 L1 provides functional coverage only and claims no measured contention
-slack. Qualify performance on the target node, topology, DP size, and workload;
-representative concurrent profile collection is not yet supported by this SHM
-workflow.
+Without SHM, each DP worker keeps its own CPU weights. If those copies exceed
+host RAM, profile a dense model at DP=1, then reuse that profile with
+SHM at a higher DP count. Keep the other settings above unchanged. MoE profiles
+require the same DP size, so this workaround does not apply to them.
+
+SHM restores the saved allocation plan without refreshing profiles,
+re-benchmarking H2D bandwidth, or replanning. Concurrent transfers can increase
+waits and reduce throughput; synchronization preserves correctness. Profile at
+the target DP count when RAM permits, but measure SHM serving performance on
+the target hardware and workload either way. DP=1 timings do not capture replica
+contention, and the DP=2 L1 test checks functionality only.
+
+The example below uses DP=2 and eager execution for both runs. DP rank 0 saves
+the profile:
 
 ```bash
 PROFILE_DIR="$PWD/.flextensor-profiles/qwen2.5-7b-dp2-eager"
 mkdir -p "$PROFILE_DIR"
 
 docker run --rm --gpus all --ipc=host -p 8000:8000 --entrypoint bash \
-  -e CUDA_VISIBLE_DEVICES=0 \
+  -e CUDA_VISIBLE_DEVICES=0,1 \
   -e FT_VLLM_USE_V2_WORKER=1 \
   -e FT_TRANSFER_MODE=allocation_block_transfer \
   -e FT_MAX_GPU_MEM_FRACTION=0.3 \
@@ -157,10 +177,10 @@ docker run --rm --gpus all --ipc=host -p 8000:8000 --entrypoint bash \
   -v "$PROFILE_DIR:/profiles" \
   -v "$PWD:/flextensor" \
   vllm/vllm-openai:v0.17.0 \
-  -c 'pip install /flextensor && exec /flextensor/examples/vllm/serve.sh Qwen/Qwen2.5-7B-Instruct --enforce-eager --max-model-len 256 --max-num-seqs 1 --gpu-memory-utilization 0.9'
+  -c 'pip install /flextensor && exec /flextensor/examples/vllm/serve.sh Qwen/Qwen2.5-7B-Instruct --enforce-eager --max-model-len 256 --max-num-seqs 1 --gpu-memory-utilization 0.9 --data-parallel-size 2 --data-parallel-backend mp'
 ```
 
-Send one request with `client.sh`, wait for the profile confirmation, and stop
+Send requests with `client.sh` until DP rank 0 confirms saving the profile, then stop
 the server:
 
 ```bash
@@ -168,7 +188,7 @@ bash examples/vllm/client.sh Qwen/Qwen2.5-7B-Instruct
 ```
 
 ```text
-refreshed profile saved path=/profiles/profile.json samples=1
+refreshed profile saved path=/profiles/<topology>/<shard>/profile.json samples=1
 ```
 
 Then expose exactly two GPUs and start DP=2. Use a new
@@ -193,6 +213,9 @@ docker run --rm --gpus all --ipc=host -p 8000:8000 --entrypoint bash \
   -c 'pip install /flextensor && exec /flextensor/examples/vllm/serve.sh Qwen/Qwen2.5-7B-Instruct --enforce-eager --max-model-len 256 --max-num-seqs 1 --gpu-memory-utilization 0.9 --data-parallel-size 2 --data-parallel-backend mp'
 ```
 
+SHM startup fails if its profile is missing or incompatible. Ordinary read-only
+startup falls back to conservative timings.
+
 The host `/dev/shm` must be large enough for the shared weights, which is why
 the Docker examples use `--ipc=host`.
 
@@ -206,7 +229,7 @@ This path requires vLLM 0.17.0 or later. The DP=2 acceptance test targets the
 following configuration at the minimum version:
 
 - worker v2 with a native, unconverted, unquantized generation model and `load_format=auto`;
-- `allocation_block_transfer` and an existing read-only `profile.json`;
+- `allocation_block_transfer` and an existing read-only topology-specific profile;
 - one node with local `mp` data parallelism, `DP >= 2`, and TP, PP, PCP, and DCP all equal to 1;
 - no external or hybrid DP load balancing, expert parallelism or EPLB, LoRA, or speculative decoding.
 

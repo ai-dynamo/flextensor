@@ -522,6 +522,7 @@ class TestQwen3Fp8Moe:
             profiling_case,
             output_dir=profiling_output_dir,
         )
+        assert len(list(profile_dir.rglob("profile.json"))) == 1
         assert (profile_dir / "profile.json").is_file()
 
         profiled_case = profiling_case.with_env_vars(("FT_PROFILE_READ_ONLY", "1"))

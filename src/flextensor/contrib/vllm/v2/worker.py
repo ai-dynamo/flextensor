@@ -296,6 +296,8 @@ class FlexTensorOffloadWorker(Worker):
         _validate_enabled_worker(self.vllm_config, offload_config)
         if offload_config.shm_enabled:
             _validate_shm_worker(self.vllm_config, offload_config)
+        self._flextensor_profile_identity = inference_profile.resolve_profile_identity(self.vllm_config)
+        if offload_config.shm_enabled:
             self._load_model_from_shared_profile(offload_config, *args, **kwargs)
             return
 
@@ -306,6 +308,7 @@ class FlexTensorOffloadWorker(Worker):
             and not offload_config.profile_read_only
             and offload_config.offload_timing in {"eager", "cuda_graph"}
             and timing_batch is not None
+            and self._flextensor_profile_identity.is_writer
         )
         if profile_refresh_enabled and profile_sample_target > OFFLOAD_TIMING_MEASURE_MAX_PASSES:
             raise VllmFlexTensorV2Error(
@@ -313,7 +316,7 @@ class FlexTensorOffloadWorker(Worker):
                 f"the durable timing retention limit {OFFLOAD_TIMING_MEASURE_MAX_PASSES}; "
                 f"got {offload_config.profiling_iters}"
             )
-        saved_profile = inference_profile.load_saved_profile(offload_config)
+        saved_profile = inference_profile.load_saved_profile(offload_config, self._flextensor_profile_identity)
 
         get_offloader, set_offloader = _offloader_api()
         previous = get_offloader()
@@ -333,6 +336,25 @@ class FlexTensorOffloadWorker(Worker):
                     profile=saved_profile,
                 )
                 manager_active = True
+            if saved_profile is not None and offload_config.profile_storage_dir is not None:
+                profile_file = (
+                    self._flextensor_profile_identity.directory(offload_config.profile_storage_dir) / "profile.json"
+                )
+                reason = bootstrap_offloader.profile_rejection_reason
+                if reason is None:
+                    LOGGER.info(
+                        "saved profile statistics accepted; profile verdict=accepted path=%s identity=%s",
+                        profile_file,
+                        self._flextensor_profile_identity.metadata(),
+                    )
+                else:
+                    LOGGER.warning(
+                        "saved profile is incompatible; using conservative statistics; "
+                        "profile verdict=conservative path=%s identity=%s reason=%s",
+                        profile_file,
+                        self._flextensor_profile_identity.metadata(),
+                        reason,
+                    )
             self._activate_runtime(raw_model, proxy)
             self.model_runner.model_memory_usage += takeover_memory.consumed_memory
             atexit.register(flextensor.release)
@@ -371,6 +393,16 @@ class FlexTensorOffloadWorker(Worker):
         profile_directory = offload_config.profile_storage_dir
         if namespace is None or profile_directory is None:
             raise VllmFlexTensorV2Error("vLLM SHM integration requires an explicit namespace and profile directory")
+        identity = self._flextensor_profile_identity
+        if inference_profile.load_saved_profile(offload_config, identity) is None:
+            raise VllmFlexTensorV2Error(
+                "vLLM SHM requires a compatible saved profile at "
+                f"{identity.directory(profile_directory) / 'profile.json'}; "
+                "see the vLLM profiling guide: "
+                "https://github.com/ai-dynamo/flextensor/blob/main/"
+                "examples/vllm/README.md#share-weights-across-local-data-parallel-workers"
+            )
+        profile_directory = str(identity.directory(profile_directory))
 
         get_offloader, set_offloader = _offloader_api()
         previous = get_offloader()
@@ -419,6 +451,12 @@ class FlexTensorOffloadWorker(Worker):
             self._flextensor_shm_execution_logged = False
             self._flextensor_profile_refresh_enabled = False
             self._flextensor_replay_patch = None
+            LOGGER.info(
+                "saved profile statistics accepted; profile verdict=accepted path=%s identity=%s shm_role=%s",
+                f"{profile_directory}/profile.json",
+                identity.metadata(),
+                context.role,
+            )
             LOGGER.info("FlexTensor vLLM integration v2 state takeover complete")
         except BaseException as primary_error:
             try:
@@ -553,6 +591,7 @@ class FlexTensorOffloadWorker(Worker):
         inference_profile.save_refreshed_profile(
             config=self._offload_config,
             state=self._flextensor_bootstrap_offloader.runtime_state,
+            identity=self._flextensor_profile_identity,
         )
 
     def shutdown(self) -> None:  # noqa: C901 - all teardown stages run while retaining the first failure.

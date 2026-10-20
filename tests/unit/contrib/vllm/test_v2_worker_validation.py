@@ -593,7 +593,7 @@ def test_enabled_worker_resolves_custom_selectors_before_bootstrap(
     _install_bootstrap_fakes(worker_module, monkeypatch, events)
     monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: config)
     monkeypatch.setattr(worker_module, "_vllm_version", lambda: "0.23.0")
-    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config: None)
+    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config, _identity: None)
     monkeypatch.setattr(worker_module, "atexit", SimpleNamespace(register=lambda _callback: None))
 
     worker.load_model()

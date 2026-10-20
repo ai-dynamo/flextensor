@@ -31,6 +31,7 @@ from tests.integration._vllm_shm import (
     QWEN_MODEL,
     assert_namespace_removed,
     create_qwen_shm_profile,
+    find_qwen_shm_profile,
 )
 from tests.integration._vllm_utils import sanitize_test_name
 from tests.integration.L1_contrib_vllm_shm._host_memory import (
@@ -75,7 +76,7 @@ def test_v2_dp2_reuses_profile_through_shared_memory(test_output_dir: Path, tmp_
         pytest.fail("DP=2 SHM acceptance requires a dedicated runner with two visible CUDA devices")
 
     profile_dir = create_qwen_shm_profile(test_output_dir, tmp_path / "profile_cache")
-    state = TensorManagerStateHandler.load_from_file(profile_dir / "profile.json")
+    state = TensorManagerStateHandler.load_from_file(find_qwen_shm_profile(profile_dir))
     expected_backing, duplicate_weight_bytes = _profile_offload_backing(state)
     assert duplicate_weight_bytes > 0, "Host-memory acceptance needs a profile with offloaded weights"
 
@@ -128,6 +129,7 @@ def test_v2_dp2_reuses_profile_through_shared_memory(test_output_dir: Path, tmp_
         cli_args=_set_cli_arg(baseline_case.cli_args, "--data-parallel-size", "2"),
     ).with_env_vars(
         ("FT_SHM_NAMESPACE", namespace),
+        ("FT_PROFILE_STORAGE_DIR", str(profile_dir)),
         # Both ranks must compile the SHM model instead of reusing either
         # single-worker run's AOT graph on rank 0.
         ("VLLM_CACHE_ROOT", str(tmp_path / "shm_cache")),
@@ -168,7 +170,8 @@ def test_v2_dp2_reuses_profile_through_shared_memory(test_output_dir: Path, tmp_
         match.group(1) for line in shared_init_lines if (match := re.search(r"\bnamespace=([^ ]+)", line)) is not None
     }
     assert shared_namespaces == {manager_namespace}
-    assert sum("saved profile loaded path=" in line for line in log_lines) == 1
+    assert sum("saved profile loaded path=" in line for line in log_lines) == 2
+    assert sum("profile verdict=accepted" in line for line in log_lines) == 2
     assert sum("checkpoint_load=loaded" in line for line in log_lines) == 1
     assert sum("checkpoint_load=skipped" in line for line in log_lines) == 1
     assert sum("follower post-load storage identity verified" in line for line in log_lines) == 1

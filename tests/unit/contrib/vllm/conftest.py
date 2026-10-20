@@ -83,6 +83,7 @@ def worker_module(monkeypatch):  # noqa: C901
         name="vllm.flextensor.v2.worker",
         info=lambda message, *args: record_log("info", message, *args),
         warning=lambda message, *args: record_log("warning", message, *args),
+        error=lambda message, *args: record_log("error", message, *args),
         exception=lambda message, *args: record_log("exception", message, *args),
     )
 

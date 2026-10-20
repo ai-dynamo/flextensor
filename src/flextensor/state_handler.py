@@ -191,6 +191,7 @@ class TensorManagerState:
     # publishing state to followers.
     managed_tensor_dtypes: dict[str, str] = field(default_factory=dict)
     managed_tensor_layouts: dict[str, dict[str, list[int]]] = field(default_factory=dict)
+    profile_metadata: dict[str, Any] = field(default_factory=dict)
 
     def validate_internal(self) -> None:  # noqa: C901
         """Validate consistency that does not depend on a live model or runtime."""
@@ -393,6 +394,7 @@ class TensorManagerState:
             "shm_block_name_map": self.shm_block_name_map,
             "managed_tensor_dtypes": self.managed_tensor_dtypes,
             "managed_tensor_layouts": self.managed_tensor_layouts,
+            "profile_metadata": self.profile_metadata,
         }
 
     @staticmethod
@@ -414,6 +416,8 @@ class TensorManagerState:
     def from_dict(cls, data: dict[str, Any]) -> "TensorManagerState":
         """Create an object from a dictionary, reconstructing Pydantic models."""
         cls._validate_schema_version(data)
+        if not isinstance(data.get("profile_metadata", {}), dict):
+            raise ValueError("Saved profile_metadata must be a JSON object")
         # Convert tensor_id_to_name_map keys back to integers
         tensor_id_to_name_map = {int(k): v for k, v in data["tensor_id_to_name_map"].items()}
 
@@ -454,6 +458,7 @@ class TensorManagerState:
             shm_block_name_map=data["shm_block_name_map"],
             managed_tensor_dtypes=data.get("managed_tensor_dtypes", {}),
             managed_tensor_layouts=data.get("managed_tensor_layouts", {}),
+            profile_metadata=data.get("profile_metadata", {}),
         )
         state.validate_internal()
         return state

@@ -16,6 +16,7 @@ from torch import nn
 from flextensor._logging import _BRIDGE_MARKER
 from flextensor.config import OffloadConfig
 from flextensor.contrib.vllm._patterns import VLLM_DEFAULT_EXCLUDE_PATTERNS, VLLM_DEFAULT_INCLUDE_PATTERNS
+from flextensor.contrib.vllm.v2.profile_identity import resolve_profile_identity
 from flextensor.shared_offload import SharedOffloadSession
 
 from ._v2_worker_test_utils import _install_bootstrap_fakes, _worker
@@ -71,7 +72,9 @@ def test_load_model_rejects_unindexed_worker_device(worker_module) -> None:
 
 
 def test_load_saved_profile_uses_existing_profile_json(worker_module, monkeypatch, tmp_path) -> None:
+    identity = resolve_profile_identity(_worker(worker_module, []).vllm_config)
     profile = object.__new__(worker_module.inference_profile.TensorManagerState)
+    profile.profile_metadata = {"vllm_parallel": identity.metadata()}
     captured = []
     monkeypatch.setattr(
         worker_module.inference_profile.TensorManagerStateHandler,
@@ -80,33 +83,37 @@ def test_load_saved_profile_uses_existing_profile_json(worker_module, monkeypatc
     )
 
     result = worker_module.inference_profile.load_saved_profile(
-        OffloadConfig(profile_storage_dir=str(tmp_path), profile_read_only=True, pinned_memory=False)
+        OffloadConfig(profile_storage_dir=str(tmp_path), profile_read_only=True, pinned_memory=False), identity
     )
 
     assert result is profile
-    assert captured == [tmp_path / "profile.json"]
+    assert captured == [identity.directory(tmp_path) / "profile.json"]
 
 
 def test_missing_saved_profile_uses_conservative_fallback(worker_module, tmp_path) -> None:
+    identity = resolve_profile_identity(_worker(worker_module, []).vllm_config)
     result = worker_module.inference_profile.load_saved_profile(
-        OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False)
+        OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False), identity
     )
 
     assert result is None
     assert any(
-        level == "warning" and message.startswith("saved profile not found")
+        level == "warning" and "profile verdict=conservative reason=missing" in message
         for level, message in worker_module._test_logger_records
     )
 
 
 def test_malformed_saved_profile_shape_uses_conservative_fallback(worker_module, tmp_path) -> None:
-    (tmp_path / "profile.json").write_text(
+    identity = resolve_profile_identity(_worker(worker_module, []).vllm_config)
+    directory = identity.directory(tmp_path)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "profile.json").write_text(
         '{"version": 3, "tensor_id_to_name_map": []}',
         encoding="utf-8",
     )
 
     result = worker_module.inference_profile.load_saved_profile(
-        OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False)
+        OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False), identity
     )
 
     assert result is None
@@ -116,7 +123,8 @@ def test_malformed_saved_profile_shape_uses_conservative_fallback(worker_module,
     )
 
 
-def test_load_model_passes_saved_profile_to_takeover(worker_module, monkeypatch) -> None:
+@pytest.mark.parametrize("rejection_reason", [None, "tensor inventory mismatch"])
+def test_load_model_passes_saved_profile_to_takeover(worker_module, monkeypatch, rejection_reason) -> None:
     events: list[str] = []
     worker = _worker(worker_module, events)
     _install_bootstrap_fakes(worker_module, monkeypatch, events)
@@ -126,12 +134,13 @@ def test_load_model_passes_saved_profile_to_takeover(worker_module, monkeypatch)
         pinned_memory=False,
     )
     profile = object()
+    worker_module.VllmBootstrapOffloader.profile_rejection_reason = rejection_reason
     loaded_configs = []
     monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: config)
     monkeypatch.setattr(
         worker_module.inference_profile,
         "load_saved_profile",
-        lambda actual_config: loaded_configs.append(actual_config) or profile,
+        lambda actual_config, _identity: loaded_configs.append(actual_config) or profile,
     )
     monkeypatch.setattr(worker_module, "atexit", SimpleNamespace(register=lambda _callback: None))
 
@@ -141,6 +150,10 @@ def test_load_model_passes_saved_profile_to_takeover(worker_module, monkeypatch)
     assert worker._offload_config.profile_storage_dir == config.profile_storage_dir
     assert worker_module._test_takeover_profile is profile
     assert worker._flextensor_bootstrap_offloader is worker_module._test_bootstrap
+    verdict = "accepted" if rejection_reason is None else "conservative"
+    assert any(f"profile verdict={verdict}" in message for _level, message in worker_module._test_logger_records)
+    if rejection_reason is not None:
+        assert any(rejection_reason in message for _level, message in worker_module._test_logger_records)
 
 
 @pytest.mark.parametrize("offloader_name", ["UVAOffloader", "PrefetchOffloader", "BaseOffloader"])
@@ -157,7 +170,7 @@ def test_load_model_rejects_active_native_offloader_before_model_construction(
     set_calls = []
     monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: OffloadConfig(pinned_memory=False))
     monkeypatch.setattr(worker_module, "_vllm_version", lambda: "0.23.0")
-    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config: None)
+    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config, _identity: None)
     monkeypatch.setattr(worker_module, "_offloader_api", lambda: (lambda: active_offloader, set_calls.append))
     monkeypatch.setattr(
         worker_module,
@@ -184,7 +197,7 @@ def test_load_model_enables_writable_refresh_with_derived_timing(worker_module, 
         pinned_memory=False,
     )
     monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: config)
-    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config: None)
+    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config, _identity: None)
     monkeypatch.setenv("FT_VLLM_TIMING_BATCH", "decode")
     monkeypatch.setattr(worker_module, "atexit", SimpleNamespace(register=lambda _callback: None))
 
@@ -222,7 +235,7 @@ def test_load_model_disables_refresh_without_every_required_setting(
         pinned_memory=False,
     )
     monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: config)
-    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config: None)
+    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config, _identity: None)
     if timing_batch is None:
         monkeypatch.delenv("FT_VLLM_TIMING_BATCH", raising=False)
     else:
@@ -432,7 +445,7 @@ def test_shm_load_uses_registered_loader_adopts_session_and_session_owned_shutdo
     @contextmanager
     def use_context(context):
         assert context.session is worker_module._test_session
-        assert context.profile_directory == str(tmp_path)
+        assert context.profile_directory == str(resolve_profile_identity(worker.vllm_config).directory(tmp_path))
         assert context.materialize_device == torch.device("cuda:0")
         assert context.underlying_load_format == "auto"
         events.append("enter-shm-loader-context")
@@ -470,7 +483,7 @@ def test_shm_load_uses_registered_loader_adopts_session_and_session_owned_shutdo
     monkeypatch.setattr(
         worker_module.inference_profile,
         "load_saved_profile",
-        lambda _config: pytest.fail("SHM worker must not load the profile before creator election"),
+        lambda _config, _identity: object(),
     )
     monkeypatch.setattr(worker_module, "_publish_model_to_runner", publish)
     monkeypatch.setattr(
@@ -1058,3 +1071,49 @@ def test_shared_integration_helper_defaults_to_v2():
     case = VllmOffloadSmokeCase("model", "output").with_flextensor_offload()
     assert FLEXTENSOR_OFFLOAD_WORKER_CLS == ("flextensor.contrib.vllm.worker.FlexTensorOffloadWorker")
     assert FLEXTENSOR_OFFLOAD_WORKER_CLS in case.cli_args
+
+
+def test_dp_replica_loads_shared_profile_without_refreshing_it(worker_module, monkeypatch):
+    events = []
+    worker = _worker(worker_module, events)
+    worker.vllm_config.parallel_config.data_parallel_size = 2
+    worker.vllm_config.parallel_config.data_parallel_rank = 1
+    _install_bootstrap_fakes(worker_module, monkeypatch, events)
+    config = OffloadConfig(profile_storage_dir="/profiles", pinned_memory=False)
+    identities = []
+    monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: config)
+    monkeypatch.setattr(
+        worker_module.inference_profile,
+        "load_saved_profile",
+        lambda _config, identity: identities.append(identity) or None,
+    )
+    monkeypatch.setattr(worker_module, "atexit", SimpleNamespace(register=lambda _callback: None))
+
+    worker.load_model()
+
+    assert not worker._flextensor_profile_refresh_enabled
+    assert identities == [worker._flextensor_profile_identity]
+    assert not identities[0].is_writer
+
+
+def test_shm_missing_profile_fails_before_session_creation(worker_module, monkeypatch, tmp_path):
+    events = []
+    worker = _worker(worker_module, events)
+    _configure_local_dp_worker(worker)
+    _install_bootstrap_fakes(worker_module, monkeypatch, events)
+    monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: _shm_offload_config(tmp_path))
+    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config, _identity: None)
+    monkeypatch.setattr(
+        worker_module,
+        "SharedOffloadSession",
+        lambda *_args, **_kwargs: pytest.fail("Missing profile must fail before shared session creation"),
+    )
+
+    with pytest.raises(worker_module.VllmFlexTensorV2Error, match="requires a compatible saved profile") as exc_info:
+        worker.load_model()
+    message = str(exc_info.value)
+    assert str(resolve_profile_identity(worker.vllm_config).directory(tmp_path) / "profile.json") in message
+    assert (
+        "https://github.com/ai-dynamo/flextensor/blob/main/"
+        "examples/vllm/README.md#share-weights-across-local-data-parallel-workers"
+    ) in message

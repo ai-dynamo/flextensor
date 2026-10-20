@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Any, Literal, TypeAlias, cast, get_args
 
 import torch
@@ -17,6 +16,10 @@ from vllm.v1.utils import compute_iteration_details
 import flextensor
 from flextensor.config import OffloadConfig, _register_env_var
 from flextensor.contrib.vllm.v2.errors import VllmFlexTensorV2Error
+from flextensor.contrib.vllm.v2.profile_identity import (
+    VllmProfileIdentity,  # noqa: TC001 - beartype runtime annotation.
+)
+from flextensor.contrib.vllm.v2.profile_identity import resolve_profile_identity as resolve_profile_identity
 from flextensor.state_handler import TensorManagerState, TensorManagerStateHandler
 
 LOGGER = init_logger("vllm.flextensor.v2.inference_profile")
@@ -86,23 +89,48 @@ def classify_timing_batch(scheduler_output: Any) -> TimingBatch | None:
     return None
 
 
-def load_saved_profile(config: OffloadConfig) -> TensorManagerState | None:
+def load_saved_profile(config: OffloadConfig, identity: VllmProfileIdentity) -> TensorManagerState | None:
     if config.profile_storage_dir is None:
+        LOGGER.info(
+            "using conservative statistics; profile verdict=conservative path=None reason=storage_disabled identity=%s",
+            identity.metadata(),
+        )
         return None
-    profile_file = Path(config.profile_storage_dir) / PROFILE_FILENAME
+    profile_file = identity.directory(config.profile_storage_dir) / PROFILE_FILENAME
     try:
         state = TensorManagerStateHandler.load_from_file(profile_file)
+        expected = identity.metadata()
+        expected["ranks"]["dp_rank"] = expected["writer_dp_rank"]
+        if state.profile_metadata.get("vllm_parallel") != expected:
+            raise ValueError("saved vLLM parallel identity does not match this topology/shard; regenerate the profile")
     except FileNotFoundError:
-        LOGGER.warning("saved profile not found at %s; using conservative statistics", profile_file)
-        return None
-    except (OSError, KeyError, TypeError, ValueError) as exc:
         LOGGER.warning(
-            "saved profile at %s is unreadable; using conservative statistics: %s",
+            "saved profile not found at %s; using conservative statistics; "
+            "profile verdict=conservative reason=missing identity=%s",
             profile_file,
+            identity.metadata(),
+        )
+        return None
+    except PermissionError as exc:
+        LOGGER.error(
+            "saved profile at %s is unreadable; using conservative statistics; "
+            "profile verdict=conservative identity=%s reason=%s; "
+            "grant the worker read access to the file and directories",
+            profile_file,
+            identity.metadata(),
             exc,
         )
         return None
-    LOGGER.info("saved profile loaded path=%s", profile_file)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        LOGGER.warning(
+            "saved profile at %s is unreadable; using conservative statistics: %s; "
+            "profile verdict=conservative identity=%s",
+            profile_file,
+            exc,
+            identity.metadata(),
+        )
+        return None
+    LOGGER.info("saved profile loaded path=%s identity=%s", profile_file, identity.metadata())
     return state
 
 
@@ -110,7 +138,10 @@ def save_refreshed_profile(
     *,
     config: OffloadConfig,
     state: TensorManagerState,
+    identity: VllmProfileIdentity,
 ) -> None:
+    if config.profile_read_only or not identity.is_writer:
+        return
     if config.profile_storage_dir is None:
         LOGGER.warning("profile refresh save failed; profile storage directory is unavailable")
         return
@@ -130,8 +161,9 @@ def save_refreshed_profile(
         refreshed = replace(
             state,
             stats=[layer.model_copy(update={"duration": durations[layer.label]}) for layer in state.stats],
+            profile_metadata={**state.profile_metadata, "vllm_parallel": identity.metadata()},
         )
-        profile_file = Path(config.profile_storage_dir) / PROFILE_FILENAME
+        profile_file = identity.directory(config.profile_storage_dir) / PROFILE_FILENAME
         TensorManagerStateHandler.save_to_file(profile_file, refreshed)
     except Exception as exc:
         LOGGER.warning("profile refresh save failed; keeping the previous profile: %s", exc)

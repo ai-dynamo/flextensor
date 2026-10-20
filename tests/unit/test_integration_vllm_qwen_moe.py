@@ -70,3 +70,31 @@ def test_qwen3_6_bf16_case_with_moe_backend_requires_base_backend_flag(monkeypat
             "triton",
             output_dir_name="qwen_triton",
         )
+
+
+def test_single_gpu_diagnostics_profile_is_reused_from_root(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from flextensor.contrib.vllm.v2.profile_identity import resolve_profile_identity
+
+    identity = resolve_profile_identity(
+        SimpleNamespace(parallel_config=SimpleNamespace(), model_config=SimpleNamespace(is_moe=True))
+    )
+    launches = []
+
+    def run(case, **kwargs):
+        env = dict(case.extra_env_vars)
+        root = tmp_path / "profile"
+        profile = identity.directory(root) / "profile.json"
+        if env.get("FT_PROFILE_READ_ONLY") == "1":
+            assert profile.is_file()
+        else:
+            profile.parent.mkdir(parents=True)
+            profile.write_text("{}")
+        launches.append(kwargs["output_dir"].name)
+        return None, {}, ["Layer Duration Statistics (ms)", "BLOCK ASSIGNMENT:", "Memory Transfer Statistics"]
+
+    monkeypatch.setattr(qwen_bf16, "run_vllm_server_test", run)
+    monkeypatch.setattr(qwen_bf16, "validate_latest_memory_transfer_stats_for_current_bus", lambda _path: None)
+    qwen_bf16.TestQwen3Fp8Moe().test_qwen3_30b_a3b_fp8_v2_dumps_diagnostics_before_and_after_profile(tmp_path)
+    assert launches == ["profiling", "profiled"]

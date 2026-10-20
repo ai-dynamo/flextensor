@@ -74,6 +74,7 @@ def _install_bootstrap_fakes(  # noqa: C901
 
     class BootstrapOffloader:
         last_coordinate = (0, 1)
+        profile_rejection_reason = None
 
         def __init__(self) -> None:
             fail_construction("bootstrap-constructor")
@@ -120,6 +121,12 @@ def _install_bootstrap_fakes(  # noqa: C901
         else:
             raise AssertionError(f"unexpected offloader {offloader!r}")
 
+    load_saved_profile = worker_module.inference_profile.load_saved_profile
+    monkeypatch.setattr(
+        worker_module.inference_profile,
+        "load_saved_profile",
+        lambda config, identity: object() if config.shm_enabled else load_saved_profile(config, identity),
+    )
     monkeypatch.setattr(worker_module, "VllmBootstrapOffloader", BootstrapOffloader, raising=False)
     monkeypatch.setattr(worker_module, "_offloader_api", lambda: (get_offloader, set_offloader))
     monkeypatch.setattr(worker_module, "DeviceMemoryProfiler", lambda _device: DeviceMemoryProfiler())

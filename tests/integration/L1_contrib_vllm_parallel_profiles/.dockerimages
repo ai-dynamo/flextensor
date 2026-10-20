@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+vllm/vllm-openai:v0.20.2
+nvcr.io/nvidia/vllm:26.04-py3

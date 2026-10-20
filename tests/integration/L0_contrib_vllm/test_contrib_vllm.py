@@ -12,9 +12,9 @@ from pathlib import Path
 import pytest
 import torch
 
+from tests.integration._vllm_profiles import QWEN_CORRECTNESS, QWEN_MODEL, run_profile_roundtrip
 from tests.integration._vllm_server import (
     FLEXTENSOR_SNAPSHOT_WORKER_CLS,
-    VllmCorrectnessCheck,
     VllmOffloadSmokeCase,
     run_vllm_server_test,
 )
@@ -25,8 +25,6 @@ from tests.integration._vllm_utils import (
     sanitize_test_name,
 )
 
-QWEN_MODEL = "Qwen/Qwen2.5-7B-Instruct"
-QWEN_CORRECTNESS = VllmCorrectnessCheck(expected_substrings=("Paris",))
 QWEN_EAGER_ARGS = ("--enforce-eager", "--max-model-len", "256", "--max-num-seqs", "1")
 
 _BASELINE_REQUEST_TIMEOUT_SECONDS = 120
@@ -341,47 +339,17 @@ class TestContribVLLM:
         assert takeover < capture_start < capture_complete
         assert any("state takeover installed loader_type=allocation_block_transfer" in line for line in log_lines)
 
-    @pytest.mark.gpu_vram_40g
-    @pytest.mark.usefixtures("device_gpu")
-    def test_v2_refreshed_profile_is_reused_after_restart(self, test_output_dir: Path) -> None:
-        profile_dir = test_output_dir / "profile"
-        profile_dir.mkdir()
-        base_case = (
-            VllmOffloadSmokeCase(
-                model_name=QWEN_MODEL,
-                output_dir_name="qwen2_5_7b_v2_profile_refresh",
-                cli_args=("--max-model-len", "256", "--max-num-seqs", "1"),
-            )
-            .with_flextensor_offload()
-            .with_env_vars(
-                ("FT_TRANSFER_MODE", "allocation_block_transfer"),
-                ("FT_MIN_BLOCKS", "2"),
-                ("FT_NUM_BLOCKS", "2"),
-                ("FT_PROFILE_STORAGE_DIR", str(profile_dir)),
-                ("FT_PROFILING_ITERS", "1"),
-                ("FT_VLLM_TIMING_BATCH", "decode"),
-            )
-        )
-
-        _, _, refresh_logs = run_vllm_server_test(
-            base_case,
-            output_dir=test_output_dir / "refresh",
-            correctness_check=QWEN_CORRECTNESS,
-            server_ready_timeout=_OFFLOAD_SERVER_READY_TIMEOUT_SECONDS,
-        )
-
-        assert (profile_dir / "profile.json").is_file()
-        assert any("refreshed profile saved path=" in line for line in refresh_logs)
-
-        _, _, restart_logs = run_vllm_server_test(
-            base_case.with_env_vars(("FT_PROFILE_READ_ONLY", "1")),
-            output_dir=test_output_dir / "restart",
-            correctness_check=QWEN_CORRECTNESS,
-            server_ready_timeout=_OFFLOAD_SERVER_READY_TIMEOUT_SECONDS,
-        )
-
-        assert any("saved profile loaded path=" in line for line in restart_logs)
-        assert any("saved profile statistics accepted" in line for line in restart_logs)
+    @pytest.mark.parametrize(
+        ("tp_size", "pp_size"),
+        [
+            pytest.param(1, 1, marks=pytest.mark.gpu_vram_40g, id="tp1-pp1"),
+            pytest.param(1, 2, marks=(pytest.mark.gpu_vram_min_96g, pytest.mark.gpu_count_min_2), id="tp1-pp2"),
+        ],
+    )
+    def test_v2_refreshed_profile_is_reused_after_restart(
+        self, test_output_dir: Path, tp_size: int, pp_size: int
+    ) -> None:
+        run_profile_roundtrip(test_output_dir, tp_size, pp_size)
 
     @pytest.mark.gpu_vram_40g
     @pytest.mark.usefixtures("device_gpu")
