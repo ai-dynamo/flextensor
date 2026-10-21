@@ -3,7 +3,7 @@
 .PHONY: build install install-dev clean docs-clean docs-build docs-serve docs-deploy docs-set-default docs-list test test-unit test-integration mypy lint-imports
 
 DOCS_DIR := build/docs
-DOCS_BRANCH := gh-pages
+DOCS_BRANCH ?= gh-pages
 TEST_LEVEL ?= L0
 PUSH ?= true
 PUSH_FLAG := $(if $(filter true,$(PUSH)),--push,)
