@@ -349,9 +349,9 @@ def test_safe_vllm_compile_derives_flextensor_compile_and_timing_settings(
     assert worker._offload_config.offload_timing == expected_timing
     warnings = [message for level, message in worker_module._test_logger_records if level == "warning"]
     assert warnings == [
-        "worker v2 overrides explicit OffloadConfig.external_compile=False "
+        "FlexTensor vLLM worker overrides explicit OffloadConfig.external_compile=False "
         "with True derived from vLLM compilation mode",
-        f"worker v2 overrides explicit OffloadConfig.offload_timing='off' with {expected_timing!r} "
+        f"FlexTensor vLLM worker overrides explicit OffloadConfig.offload_timing='off' with {expected_timing!r} "
         "derived from vLLM CUDA-graph mode",
     ]
 
@@ -377,9 +377,9 @@ def test_eager_vllm_derives_eager_flextensor_settings(worker_module, monkeypatch
     assert worker._offload_config.offload_timing == "eager"
     warnings = [message for level, message in worker_module._test_logger_records if level == "warning"]
     assert warnings == [
-        "worker v2 overrides explicit OffloadConfig.external_compile=True "
+        "FlexTensor vLLM worker overrides explicit OffloadConfig.external_compile=True "
         "with False derived from vLLM compilation mode",
-        "worker v2 overrides explicit OffloadConfig.offload_timing='cuda_graph' with 'eager' "
+        "FlexTensor vLLM worker overrides explicit OffloadConfig.offload_timing='cuda_graph' with 'eager' "
         "derived from vLLM CUDA-graph mode",
     ]
 
@@ -677,3 +677,13 @@ def test_enabled_worker_rejects_elastic_ep_loading_before_bootstrap(
         worker.load_model(load_dummy_weights=load_dummy_weights)
 
     assert events == []
+
+
+@pytest.mark.parametrize("selection", ["0", "1"])
+def test_removed_worker_selector_is_rejected(worker_module, monkeypatch, selection):
+    from flextensor.config import load_config
+
+    monkeypatch.setenv("FT_VLLM_USE_V2_WORKER", selection)
+
+    with pytest.raises(ValueError, match="Unrecognized environment variable with FT_ prefix: FT_VLLM_USE_V2_WORKER"):
+        load_config()

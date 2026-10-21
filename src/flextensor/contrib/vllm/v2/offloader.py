@@ -310,7 +310,7 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
             raise VllmFlexTensorV2Error("bootstrap state must provide non-empty runtime labels")
         if len(labels) != len(set(labels)):
             raise VllmFlexTensorV2Error("bootstrap state runtime labels must be unique")
-        LOGGER.info("FlexTensor v2 unit inventory: %s", labels)
+        LOGGER.info("FlexTensor unit inventory: %s", labels)
         takeover_config = config.model_copy(
             update={
                 "include_patterns": labels,
@@ -333,7 +333,7 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
             runtime_manager = candidate
             self._runtime_manager = runtime_manager
             self._runtime_state = state
-            LOGGER.info("FlexTensor vLLM integration v2 state takeover installed loader_type=%s", state.loader_type)
+            LOGGER.info("FlexTensor vLLM state takeover installed loader_type=%s", state.loader_type)
             # Runtime ownership is established; unused bootstrap CPU backing can now be reclaimed.
             self._staged_storages.clear()
             self._staged_storage_sources.clear()
@@ -365,7 +365,7 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         self._staged_storages.clear()
         self._staged_storage_sources.clear()
         self._pending_deferred_callbacks.clear()
-        LOGGER.info("FlexTensor vLLM integration v2 state takeover installed loader_type=%s", state.loader_type)
+        LOGGER.info("FlexTensor vLLM state takeover installed loader_type=%s", state.loader_type)
 
     @property
     def runtime_state(self) -> TensorManagerState:

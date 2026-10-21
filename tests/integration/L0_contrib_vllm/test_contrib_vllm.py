@@ -4,7 +4,6 @@
 """Integration tests for vLLM runtime scenarios with FlexTensor offloading."""
 
 import ast
-import re
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -20,7 +19,6 @@ from tests.integration._vllm_server import (
 )
 from tests.integration._vllm_utils import (
     load_gpu_memory_snapshots,
-    parse_block_assignment_layers,
     parse_log_level,
     sanitize_test_name,
 )
@@ -90,80 +88,6 @@ class TestContribVLLM:
 
     @pytest.mark.gpu_vram_40g
     @pytest.mark.usefixtures("device_gpu")
-    def test_legacy_eager_serves_with_layer_traps_and_diagnostics(
-        self,
-        baseline_result,
-        test_output_dir: Path,
-    ) -> None:
-        baseline_memory, _, _ = baseline_result
-        case = (
-            VllmOffloadSmokeCase(
-                model_name=QWEN_MODEL,
-                output_dir_name="qwen2_5_7b_legacy_eager",
-                cli_args=QWEN_EAGER_ARGS,
-            )
-            .with_flextensor_offload()
-            .with_env_vars(("FT_VLLM_USE_V2_WORKER", "0"))
-        )
-        offload_memory, _, log_lines = run_vllm_server_test(
-            case,
-            output_dir=test_output_dir / "legacy_eager",
-            correctness_check=QWEN_CORRECTNESS,
-        )
-
-        assert baseline_memory.weights_memory_gib is not None
-        assert offload_memory.weights_memory_gib is not None
-        assert 0 < offload_memory.weights_memory_gib < baseline_memory.weights_memory_gib
-
-        trap_labels = parse_block_assignment_layers(log_lines)
-        layer_labels = [label for label in trap_labels if re.search(r"\.\d+$", label)]
-        assert len(layer_labels) >= 10, (
-            f"Expected at least 10 numeric layer traps, found {len(layer_labels)}: {layer_labels}"
-        )
-        assert not [label for label in trap_labels if label == "model" or label.endswith(".model")]
-        assert sum("BLOCK ASSIGNMENT:" in line for line in log_lines) == 1
-        assert sum("Memory Transfer Statistics" in line for line in log_lines) == 1
-
-    @pytest.mark.gpu_vram_40g
-    @pytest.mark.usefixtures("device_gpu")
-    def test_legacy_compiled_serves_with_compile_lifecycle(self, test_output_dir: Path) -> None:
-        case = (
-            VllmOffloadSmokeCase(
-                model_name=QWEN_MODEL,
-                output_dir_name="qwen2_5_7b_legacy_compiled",
-                cli_args=(
-                    "--compilation-config",
-                    '{"cudagraph_mode":"NONE"}',
-                    "--max-model-len",
-                    "256",
-                    "--max-num-seqs",
-                    "1",
-                ),
-            )
-            .with_flextensor_offload()
-            .with_env_vars(
-                ("FT_VLLM_USE_V2_WORKER", "0"),
-                ("FT_EXTERNAL_COMPILE", "1"),
-            )
-        )
-
-        _, _, log_lines = run_vllm_server_test(
-            case,
-            output_dir=test_output_dir / "legacy_compiled",
-            correctness_check=QWEN_CORRECTNESS,
-            server_ready_timeout=_OFFLOAD_SERVER_READY_TIMEOUT_SECONDS,
-        )
-        log_text = "\n".join(log_lines)
-
-        assert "FT-COMPILE-PATH: compiled-offload running under vLLM native fullgraph=True" in log_text
-        assert "FlexTensor compiled-offload: suppressed torch.compile" in log_text
-        assert "FlexTensor compiled-offload: re-enabled torch.compile" in log_text
-        assert "FlexTensor compiled-offload: installed compile-transparent forwards" in log_text
-        assert "FlexTensor compiled-offload: armed passive re-plan tail" in log_text
-        assert "FlexTensor compiled offload does not support CUDA graphs yet" not in log_text
-
-    @pytest.mark.gpu_vram_40g
-    @pytest.mark.usefixtures("device_gpu")
     @pytest.mark.parametrize("diagnostics", [False, True], ids=["diagnostics-off", "diagnostics-on"])
     def test_v2_allocation_eager_serves_and_reduces_memory(
         self, baseline_result, test_output_dir: Path, diagnostics: bool
@@ -190,7 +114,6 @@ class TestContribVLLM:
             )
             .with_flextensor_offload()
             .with_env_vars(
-                ("FT_VLLM_USE_V2_WORKER", "1"),
                 ("FT_SHM_ENABLED", "0"),
                 ("FT_ENABLE_DIAGNOSTICS", "1" if diagnostics else "0"),
                 ("FT_TRANSFER_MODE", "allocation_block_transfer"),
@@ -206,7 +129,7 @@ class TestContribVLLM:
 
         assert memory.weights_memory_gib is not None
         assert 0 < memory.weights_memory_gib < baseline_memory.weights_memory_gib
-        assert any("FlexTensor vLLM integration v2 state takeover complete" in line for line in log_lines)
+        assert any("FlexTensor vLLM state takeover complete" in line for line in log_lines)
         assert any("state takeover installed loader_type=allocation_block_transfer" in line for line in log_lines)
 
         # Instrumentation emits through a plain core logger, independently of diagnostics.
@@ -221,8 +144,8 @@ class TestContribVLLM:
                 line = next(line for line in log_lines if prefix in line)
                 assert parse_log_level(line) == "INFO", line
 
-        inventory_line = next(line for line in log_lines if "FlexTensor v2 unit inventory:" in line)
-        unit_inventory = ast.literal_eval(inventory_line.split("FlexTensor v2 unit inventory:", 1)[1].strip())
+        inventory_line = next(line for line in log_lines if "FlexTensor unit inventory:" in line)
+        unit_inventory = ast.literal_eval(inventory_line.split("FlexTensor unit inventory:", 1)[1].strip())
         assert unit_inventory == [f"model.layers.{index}" for index in range(28)]
         assert memory.whole_model_budget_bytes is not None
         assert memory.managed_gpu_resident_bytes is not None
@@ -230,10 +153,8 @@ class TestContribVLLM:
         assert memory.available_kv_cache_memory_gib is not None
         assert memory.available_kv_cache_memory_gib > 0
 
-        budget_line = next(i for i, line in enumerate(log_lines) if "FlexTensor v2 GPU budget resolved:" in line)
-        takeover_line = next(
-            i for i, line in enumerate(log_lines) if "FlexTensor vLLM integration v2 state takeover complete" in line
-        )
+        budget_line = next(i for i, line in enumerate(log_lines) if "FlexTensor GPU budget resolved:" in line)
+        takeover_line = next(i for i, line in enumerate(log_lines) if "FlexTensor vLLM state takeover complete" in line)
         kv_line = next(i for i, line in enumerate(log_lines) if "Available KV cache memory:" in line)
         assert max(budget_line, takeover_line) < kv_line
 
@@ -258,7 +179,7 @@ class TestContribVLLM:
             correctness_check=QWEN_CORRECTNESS,
         )
 
-        assert any("FlexTensor vLLM integration v2 state takeover complete" in line for line in log_lines)
+        assert any("FlexTensor vLLM state takeover complete" in line for line in log_lines)
         assert any("state takeover installed loader_type=raw_block_transfer" in line for line in log_lines)
 
     @pytest.mark.gpu_vram_min_80g
@@ -292,7 +213,7 @@ class TestContribVLLM:
         )
 
         assert metrics["usage"].get("completion_tokens", 0) > 0
-        takeover_count = sum("FlexTensor vLLM integration v2 state takeover complete" in line for line in log_lines)
+        takeover_count = sum("FlexTensor vLLM state takeover complete" in line for line in log_lines)
         if offload_enabled:
             assert takeover_count >= 2
         else:
@@ -329,9 +250,7 @@ class TestContribVLLM:
         )
         assert any("CUDAGraphMode.FULL_AND_PIECEWISE" in line for line in log_lines)
         takeover = next(
-            index
-            for index, line in enumerate(log_lines)
-            if "FlexTensor vLLM integration v2 state takeover complete" in line
+            index for index, line in enumerate(log_lines) if "FlexTensor vLLM state takeover complete" in line
         )
         capture_start = next(index for index, line in enumerate(log_lines) if "Capturing a cudagraph on" in line)
         capture_complete = next(index for index, line in enumerate(log_lines) if "Graph capturing finished in" in line)
@@ -353,13 +272,13 @@ class TestContribVLLM:
 
     @pytest.mark.gpu_vram_40g
     @pytest.mark.usefixtures("device_gpu")
-    def test_legacy_snapshot_captures_all_stages(self, test_output_dir: Path) -> None:
+    def test_snapshot_captures_all_stages(self, test_output_dir: Path) -> None:
         snapshot_dir = test_output_dir / "snapshots"
         snapshot_dir.mkdir(parents=True, exist_ok=True)
         case = (
             VllmOffloadSmokeCase(
                 model_name=QWEN_MODEL,
-                output_dir_name="qwen2_5_7b_legacy_snapshot",
+                output_dir_name="qwen2_5_7b_snapshot",
                 cli_args=QWEN_EAGER_ARGS,
             )
             .with_flextensor_offload(worker_cls=FLEXTENSOR_SNAPSHOT_WORKER_CLS)
@@ -374,10 +293,7 @@ class TestContribVLLM:
         assert "memory_transfer_validation" in metrics
 
         json_files = list(snapshot_dir.glob("gpu_snapshots_rank0_device*.json"))
-        assert len(json_files) == 1, (
-            f"Expected exactly 1 snapshot file, got {len(json_files)}. "
-            "Premature dumps during internal warmup were not suppressed."
-        )
+        assert len(json_files) == 1, f"Expected exactly 1 snapshot file, got {len(json_files)}."
 
         snapshots = load_gpu_memory_snapshots(snapshot_dir)
         labels = [s["label"] for s in snapshots]

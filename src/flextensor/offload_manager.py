@@ -753,8 +753,7 @@ class OffloadManager:
         Floored at ``1``. :meth:`update_state` runs as a post-forward hook, so
         the transition cannot fire until one profile forward has completed —
         the raw ``profiling_iters=0`` would advertise a budget that can never
-        reach INFERENCE, and this property is driven directly as a loop bound
-        (see :meth:`FlexTensorOffloadWorker.warmup_and_profile_model`).
+        reach INFERENCE.
         """
         return max(1, self._eager_profiling_iters())
 

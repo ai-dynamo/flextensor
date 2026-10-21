@@ -127,16 +127,13 @@ def run_online_quantization_smoke(case: OnlineQuantizationSmokeCase, test_output
     )
 
     assert offload_metrics["usage"].get("completion_tokens", 0) > 0, f"{case.model_name} returned no generated tokens"
-    assert any("FlexTensor vLLM integration v2 state takeover complete" in line for line in log_lines), (
-        "v2 worker did not complete online-quantized state takeover"
+    assert any("FlexTensor vLLM state takeover complete" in line for line in log_lines), (
+        "FlexTensor worker did not complete online-quantized state takeover"
     )
     if case.quantization == "fp8_per_tensor":
         assert any("online quantization placement complete" in line for line in log_lines), (
-            "v2 worker served without evidence that deferred online-FP8 placement completed"
+            "FlexTensor worker served without evidence that deferred online-FP8 placement completed"
         )
-    assert not any("FlexTensorModelLoader: Processed" in line for line in log_lines), (
-        "v2 worker unexpectedly used the legacy CPU-first custom loader"
-    )
     assert offload_memory.available_kv_cache_memory_gib is not None, (
         "KV cache memory metric unavailable after online quantization offload processing"
     )

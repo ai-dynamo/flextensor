@@ -202,7 +202,7 @@ See [Pattern Matching](pattern-matching.md) for the full matching semantics, inc
 !!! tip "vLLM worker default patterns"
     When no custom `FT_INCLUDE_PATTERNS` / `FT_EXCLUDE_PATTERNS` are set, `FlexTensorOffloadWorker` installs vLLM-oriented defaults: decoder-layer class includes, common embedding/norm/head paths, and excludes for known MoE sidecars and tiny router/gating tensors that should stay GPU-resident.
 
-    The class patterns give each transformer layer/block its own offload trap, enabling FlexTensor to overlap CPU→GPU transfers with GPU computation without depending on a specific `model.layers.*` path. The exact lists live in `VLLM_DEFAULT_INCLUDE_PATTERNS` and `VLLM_DEFAULT_EXCLUDE_PATTERNS` in `src/flextensor/contrib/vllm/worker.py`. For models with a different layout, inspect module names and classes with `model.named_modules()` and set `FT_INCLUDE_PATTERNS` / `FT_EXCLUDE_PATTERNS` accordingly.
+    The class patterns give each transformer layer/block its own offload trap, enabling FlexTensor to overlap CPU→GPU transfers with GPU computation without depending on a specific `model.layers.*` path. The exact lists live in `VLLM_DEFAULT_INCLUDE_PATTERNS` and `VLLM_DEFAULT_EXCLUDE_PATTERNS` in `src/flextensor/contrib/vllm/_patterns.py`. For models with a different layout, inspect module names and classes with `model.named_modules()` and set `FT_INCLUDE_PATTERNS` / `FT_EXCLUDE_PATTERNS` accordingly.
 
 The default `["*"]` matches all top-level child modules. It is a reasonable starting point for quick experimentation, but for transformer models in production, prefer specific patterns such as `class:*DecoderLayer` or `model.layers.*`. With `["*"]`, every top-level child is wrapped in a single coarse trap, which prevents per-trap pipelining. With layer-level class or name patterns, each matched module gets its own trap, and FlexTensor can overlap CPU→GPU transfers for trap N+1 while the GPU computes trap N.
 
@@ -393,7 +393,7 @@ A stable model identity can first be converted with
 
 When `shm_wait_timeout` is `0.0` (the default), the lower-level path has no overall
 wait limit. `SharedOffloadSession` defaults to 300 seconds and also accepts
-`wait_timeout=0.0` for no overall limit. vLLM worker v2 passes through
+`wait_timeout=0.0` for no overall limit. The FlexTensor vLLM worker passes through
 `shm_wait_timeout`, including its zero default. Both paths check the creator heartbeat
 while initialization is in progress. Positive timeouts also bound coordination-lock
 acquisition; scheduler delays can make measured elapsed time slightly longer
@@ -454,11 +454,11 @@ registered buffers separately from offloaded allocation blocks. Followers valida
 the manifest's dtype, shape, stride, and byte ranges before copying tensors to
 their target device. Tied registrations and buffer persistence are preserved.
 
-!!! note "vLLM worker-v2 local data parallelism"
-    For its supported single-node local `mp` topology, vLLM worker v2 owns the
+!!! note "vLLM local data parallelism"
+    For its supported single-node local `mp` topology, the FlexTensor vLLM worker owns the
     `SharedOffloadSession` lifecycle. The SHM path requires vLLM 0.17.0 or
     later and a compatible read-only profile. It uses the same compilation and
-    CUDA-graph checks as the regular worker. See the
+    CUDA-graph checks as the non-SHM path. See the
     [vLLM example](../../examples/vllm/README.md#share-weights-across-local-data-parallel-workers)
     for the DP=2 workflow and complete support envelope.
 

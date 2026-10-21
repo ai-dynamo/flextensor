@@ -294,7 +294,7 @@ def test_load_model_constructs_once_and_adopts_state_before_return(worker_module
         "info",
         f"FlexTensor test-version offloading enabled with config: {worker._offload_config}",
     ) in worker_module._test_logger_records
-    assert ("info", "FlexTensor vLLM integration v2 state takeover complete") in worker_module._test_logger_records
+    assert ("info", "FlexTensor vLLM state takeover complete") in worker_module._test_logger_records
 
 
 def _configure_local_dp_worker(worker) -> None:

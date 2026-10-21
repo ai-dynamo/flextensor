@@ -143,33 +143,18 @@ def test_run_vllm_server_test_uses_case_cli_args_without_injecting_enforce_eager
 
 
 @pytest.mark.parametrize(
-    ("worker_cls", "worker_env", "worker_logs"),
+    "worker_cls",
     [
-        (
-            FLEXTENSOR_OFFLOAD_WORKER_CLS,
-            (("FT_VLLM_USE_V2_WORKER", "1"),),
-            ["FlexTensor vLLM integration v2 state takeover complete"],
-        ),
-        (
-            FLEXTENSOR_OFFLOAD_WORKER_CLS,
-            (("FT_VLLM_USE_V2_WORKER", "0"),),
-            ["FlexTensor offloading enabled with config", "FlexTensor offloading applied"],
-        ),
-        (
-            FLEXTENSOR_SNAPSHOT_WORKER_CLS,
-            (),
-            ["FlexTensor offloading enabled with config", "FlexTensor offloading applied"],
-        ),
+        FLEXTENSOR_OFFLOAD_WORKER_CLS,
+        FLEXTENSOR_SNAPSHOT_WORKER_CLS,
     ],
 )
 def test_run_vllm_server_test_accepts_worker_specific_offload_logs(
     monkeypatch,
     tmp_path,
     worker_cls,
-    worker_env,
-    worker_logs,
 ) -> None:
-    case = _smoke_case(cli_args=("--port", "8123")).with_flextensor_offload(worker_cls).with_env_vars(*worker_env)
+    case = _smoke_case(cli_args=("--port", "8123")).with_flextensor_offload(worker_cls)
     validated_instrumentation_dirs = []
     transfer_validation = {
         "pcie_link_gen": 4,
@@ -184,7 +169,7 @@ def test_run_vllm_server_test_accepts_worker_specific_offload_logs(
     started_cases = _patch_successful_vllm_server(
         monkeypatch,
         case,
-        log_lines=["Automatically detected platform cuda.", *worker_logs],
+        log_lines=["Automatically detected platform cuda.", "FlexTensor vLLM state takeover complete"],
     )
 
     def validate_transfer(instrumentation_dir):
@@ -221,18 +206,18 @@ def test_run_vllm_server_test_rejects_zero_completion_tokens(monkeypatch, tmp_pa
         run_vllm_server_test(case, output_dir=tmp_path)
 
 
-def test_run_vllm_server_test_rejects_v2_takeover_log_for_baseline(monkeypatch, tmp_path) -> None:
+def test_run_vllm_server_test_rejects_takeover_log_for_baseline(monkeypatch, tmp_path) -> None:
     case = _smoke_case(cli_args=("--port", "8123"))
     _patch_successful_vllm_server(
         monkeypatch,
         case,
         log_lines=[
             "Automatically detected platform cuda.",
-            "FlexTensor vLLM integration v2 state takeover complete",
+            "FlexTensor vLLM state takeover complete",
         ],
     )
 
-    with pytest.raises(AssertionError, match="Unexpected v2 state takeover in baseline"):
+    with pytest.raises(AssertionError, match="Unexpected FlexTensor state takeover in baseline"):
         run_vllm_server_test(case, output_dir=tmp_path)
 
 
@@ -581,7 +566,7 @@ def test_parse_memory_profiling_logs_extracts_all_known_metrics() -> None:
             "non-torch forward increase memory: 0.75 GiB; weights memory: 9.00 GiB"
         ),
         "Available KV cache memory: 42.75 GiB",
-        "FlexTensor v2 GPU budget resolved: whole_model_budget_bytes=123456 managed_gpu_resident_bytes=120000",
+        "FlexTensor GPU budget resolved: whole_model_budget_bytes=123456 managed_gpu_resident_bytes=120000",
     ])
 
     assert metrics == MemoryProfilingMetrics(

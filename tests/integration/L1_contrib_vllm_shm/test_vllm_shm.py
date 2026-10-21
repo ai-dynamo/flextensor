@@ -175,7 +175,7 @@ def test_v2_dp2_reuses_profile_through_shared_memory(test_output_dir: Path, tmp_
     assert sum("checkpoint_load=loaded" in line for line in log_lines) == 1
     assert sum("checkpoint_load=skipped" in line for line in log_lines) == 1
     assert sum("follower post-load storage identity verified" in line for line in log_lines) == 1
-    assert sum("FlexTensor vLLM integration v2 state takeover complete" in line for line in log_lines) == 2
+    assert sum("FlexTensor vLLM state takeover complete" in line for line in log_lines) == 2
     execution_lines = [line for line in log_lines if "FlexTensor vLLM SHM execution" in line]
     assert len(execution_lines) == 2
     executed_dp_indexes = {

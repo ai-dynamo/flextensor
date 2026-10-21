@@ -233,7 +233,7 @@ stay on GPU, or container modules are inflating block sizes, narrow the scope.
 For vLLM, prefer leaving `FT_INCLUDE_PATTERNS` / `FT_EXCLUDE_PATTERNS` unset
 unless you need a model-specific override; the worker defaults use
 decoder-layer class includes and MoE sidecar excludes. The exact defaults live
-in `src/flextensor/contrib/vllm/worker.py`.
+in `src/flextensor/contrib/vllm/_patterns.py`.
 
 **Why this helps:** Offloaded layers are distributed across `num_blocks` GPU memory blocks, each sized to the largest layer assigned to it. With `["*"]`, container modules become the "largest layer" and inflate every memory block to the full model's size. Per-layer patterns remove the containers, so memory blocks are sized to individual layers.
 

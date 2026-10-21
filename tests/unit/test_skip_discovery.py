@@ -115,9 +115,8 @@ class TestSkipDiscoveryConfig:
         Pydantic v2 bypasses ``@model_validator`` on ``model_copy`` by
         design, so a bare copy could smuggle in an illegal combination.
         The ``OffloadConfig`` override re-parses through the validator
-        chain — vLLM's worker relies on ``model_copy`` in production
-        (see ``FlexTensorOffloadWorker.load_model``), so an invalid
-        override there must fail at construction, not silently activate.
+        chain, so an invalid override must fail at construction, not silently
+        activate.
 
         Exercises ``_validate_profile_mode``: ``profile_mode='torch_function'``
         is incompatible with a block ``transfer_mode``.
@@ -1158,11 +1157,9 @@ class TestEagerProfilingItersFloor:
     """The public property must not advertise a budget that can't reach INFERENCE.
 
     ``OffloadManager.eager_profiling_iters`` is documented as "profiling
-    forwards required before the PROFILING→INFERENCE transition" and is driven
-    as a loop bound in production (``contrib/vllm/worker.py``). ``update_state``
-    is a post-forward hook, so one forward is always required; returning ``0``
-    at ``profiling_iters=0`` makes that loop a no-op. vLLM is shielded by its
-    own ``VLLM_PROFILING_ITER_FLOOR``, but a direct caller is not.
+    forwards required before the PROFILING→INFERENCE transition".
+    ``update_state`` is a post-forward hook, so one forward is always required;
+    returning ``0`` at ``profiling_iters=0`` cannot reach the transition.
     """
 
     def _make_manager(self, **config_kwargs: object) -> OffloadManager:

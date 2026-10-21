@@ -29,6 +29,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** vLLM worker v2 requires parallel metadata for profile reuse and
   uses new paths for parallel runs. Regenerate profiles with SHM disabled and
   profile writes enabled before reuse or SHM startup.
+- vLLM worker logs and errors no longer say "v2", because it is the only worker. For example,
+  `FlexTensor vLLM integration v2 state takeover complete` is now
+  `FlexTensor vLLM state takeover complete`; update scripts that match the old text.
+
+### Removed
+
+- **Breaking:** Remove the legacy vLLM worker. `FlexTensorOffloadWorker` and
+  `FlexTensorSnapshotWorker` always run worker v2, which does not support:
+  - speculative decoding with a draft model, such as MTP or EAGLE; `ngram` and other
+    model-free methods still work;
+  - `FT_TRANSFER_MODE=strategy`; use `allocation_block_transfer` (the default) or
+    `raw_block_transfer`;
+  - vLLM's `STOCK_TORCH_COMPILE` compilation mode.
+- **Breaking:** Remove `flextensor.contrib.vllm.FlexTensorModelLoader`. Worker v2 loads
+  weights with vLLM's own loader.
+- **Breaking:** Remove `FT_VLLM_USE_V2_WORKER`. Worker v2 has been the default since
+  v0.4.0, so the variable no longer selects anything. Setting it to any value, including
+  `1`, now stops the server when the model loads with `Unrecognized environment variable
+  with FT_ prefix`; unset it.
 
 ### Fixed
 
@@ -45,7 +64,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reset prefetch policy after partial or aborted claims so strict mode permits model handoff.
 - Reject missing or invalid transfer estimates when a full-model fill-stall budget is set.
 - Reject non-finite `max_stall_ms` values; use `None` for an unset fill-stall budget.
-
 
 ## [0.5.0] — 2026-10-12
 

@@ -170,8 +170,6 @@ class TestExampleVLLM:
         })
         if extra_env:
             env.update(extra_env)
-        use_v2_worker = env.get("FT_VLLM_USE_V2_WORKER", "1") == "1"
-
         log_lines: list[str] = []
         process = subprocess.Popen(  # noqa: S603 - inputs are controlled by test
             ["bash", serve_script, MODEL_NAME, *vllm_args],  # noqa: S607
@@ -242,17 +240,9 @@ class TestExampleVLLM:
 
             log_text = "\n".join(log_lines)
             assert_vllm_cuda_platform_logged(log_lines)
-            if use_v2_worker:
-                assert "FlexTensor vLLM integration v2 state takeover complete" in log_text, (
-                    "FlexTensor v2 state takeover message not found in server logs"
-                )
-            else:
-                assert "FlexTensor offloading enabled with config" in log_text, (
-                    "FlexTensor legacy offloading config not found in server logs"
-                )
-                assert "FlexTensor offloading applied" in log_text, (
-                    "FlexTensor legacy offloading applied message not found in server logs"
-                )
+            assert "FlexTensor vLLM state takeover complete" in log_text, (
+                "FlexTensor state takeover message not found in server logs"
+            )
 
         finally:
             _stop_server(process)
@@ -263,21 +253,20 @@ class TestExampleVLLM:
                 for line in log_lines[-50:]:
                     print(f"  {line}")
 
-        if not use_v2_worker:
-            transfer_validation = validate_latest_memory_transfer_stats_for_current_bus(instrumentation_dir)
-            print("\nexamples/vllm - Memory transfer validation:")
-            print(
-                "  Bus: "
-                f"PCIe Gen{transfer_validation['pcie_link_gen']} x{transfer_validation['pcie_link_width']} "
-                f"({transfer_validation['pci_bus_id']}), CPU affinity={transfer_validation['cpu_affinity']}, "
-                f"NUMA affinity={transfer_validation['numa_affinity']}"
-            )
-            print(
-                "  Observed bandwidth: "
-                f"{transfer_validation['observed_bandwidth_gbps']:.2f} GB/s "
-                f"(expected {transfer_validation['min_expected_bandwidth_gbps']:.2f}-"
-                f"{transfer_validation['max_expected_bandwidth_gbps']:.2f} GB/s)"
-            )
+        transfer_validation = validate_latest_memory_transfer_stats_for_current_bus(instrumentation_dir)
+        print("\nexamples/vllm - Memory transfer validation:")
+        print(
+            "  Bus: "
+            f"PCIe Gen{transfer_validation['pcie_link_gen']} x{transfer_validation['pcie_link_width']} "
+            f"({transfer_validation['pci_bus_id']}), CPU affinity={transfer_validation['cpu_affinity']}, "
+            f"NUMA affinity={transfer_validation['numa_affinity']}"
+        )
+        print(
+            "  Observed bandwidth: "
+            f"{transfer_validation['observed_bandwidth_gbps']:.2f} GB/s "
+            f"(expected {transfer_validation['min_expected_bandwidth_gbps']:.2f}-"
+            f"{transfer_validation['max_expected_bandwidth_gbps']:.2f} GB/s)"
+        )
 
         return log_lines
 
@@ -291,7 +280,7 @@ class TestExampleVLLM:
         2. Wait for the server to become healthy
         3. Run client.sh and assert it exits successfully (smoke test)
         4. Make structured Python requests for detailed assertions
-        5. Assert the FlexTensor v2 state-takeover log message is present
+        5. Assert the FlexTensor state-takeover log message is present
         6. Stop the server
         """
         self._run_serve_and_validate(tmp_path)
@@ -300,20 +289,17 @@ class TestExampleVLLM:
     def test_env_var_passthrough(self, tmp_path: Path) -> None:
         """Test that FT_* environment variables pass through to FlexTensor.
 
-        Simulates ``docker run -e`` by selecting the legacy worker and enabling
-        diagnostics in the subprocess environment. The legacy-worker selection
-        is verified by ``_run_serve_and_validate``; the BLOCK ASSIGNMENT table
-        verifies that diagnostics also passed through.
+        Simulates ``docker run -e`` by setting a FlexTensor option in the
+        subprocess environment and checking the worker's resolved config.
         """
         log_lines = self._run_serve_and_validate(
             tmp_path,
-            extra_env={"FT_VLLM_USE_V2_WORKER": "0", "FT_ENABLE_DIAGNOSTICS": "1"},
+            extra_env={"FT_PROFILE_READ_ONLY": "1"},
             run_client=False,
             vllm_args=("--enforce-eager",),
         )
 
         log_text = "\n".join(log_lines)
-        assert "BLOCK ASSIGNMENT" in log_text, (
-            "FT_ENABLE_DIAGNOSTICS=1 was set but BLOCK ASSIGNMENT table not "
-            "found in server logs — env var passthrough may be broken"
+        assert "profile_read_only=True" in log_text, (
+            "FT_PROFILE_READ_ONLY=1 was not present in the resolved worker config"
         )

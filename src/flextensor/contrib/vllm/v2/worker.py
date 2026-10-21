@@ -252,7 +252,7 @@ class FlexTensorOffloadWorker(Worker):
             return
         if offload_config.transfer_mode not in BLOCK_TRANSFER_MODES:
             raise VllmFlexTensorV2Error(
-                "worker v2 requires a block transfer_mode for production profiling; "
+                "FlexTensor vLLM worker requires a block transfer_mode for production profiling; "
                 f"got {offload_config.transfer_mode!r}"
             )
 
@@ -271,14 +271,14 @@ class FlexTensorOffloadWorker(Worker):
             and offload_config.external_compile != external_compile
         ):
             LOGGER.warning(
-                "worker v2 overrides explicit OffloadConfig.external_compile=%r "
+                "FlexTensor vLLM worker overrides explicit OffloadConfig.external_compile=%r "
                 "with %r derived from vLLM compilation mode",
                 offload_config.external_compile,
                 external_compile,
             )
         if config_field_was_set(offload_config, "offload_timing") and offload_config.offload_timing != offload_timing:
             LOGGER.warning(
-                "worker v2 overrides explicit OffloadConfig.offload_timing=%r "
+                "FlexTensor vLLM worker overrides explicit OffloadConfig.offload_timing=%r "
                 "with %r derived from vLLM CUDA-graph mode",
                 offload_config.offload_timing,
                 offload_timing,
@@ -365,7 +365,7 @@ class FlexTensorOffloadWorker(Worker):
             self._flextensor_profile_sample_target = profile_sample_target
             self._flextensor_profile_refresh_enabled = profile_refresh_enabled
             self._flextensor_replay_patch: inference_profile.ReplayPatch | None = None
-            LOGGER.info("FlexTensor vLLM integration v2 state takeover complete")
+            LOGGER.info("FlexTensor vLLM state takeover complete")
         except Exception:
             try:
                 if manager_active:
@@ -373,7 +373,7 @@ class FlexTensorOffloadWorker(Worker):
             finally:
                 set_offloader(previous)
             LOGGER.exception(
-                "FlexTensor vLLM integration v2 load failed: last_coordinate=%s",
+                "FlexTensor vLLM load failed: last_coordinate=%s",
                 getattr(locals().get("bootstrap_offloader"), "last_coordinate", None),
             )
             raise
@@ -457,7 +457,7 @@ class FlexTensorOffloadWorker(Worker):
                 identity.metadata(),
                 context.role,
             )
-            LOGGER.info("FlexTensor vLLM integration v2 state takeover complete")
+            LOGGER.info("FlexTensor vLLM state takeover complete")
         except BaseException as primary_error:
             try:
                 session.close()
@@ -490,7 +490,7 @@ class FlexTensorOffloadWorker(Worker):
                     add_note(f"FlexTensor could not restore the native vLLM offloader: {restore_error!r}")
                 LOGGER.exception("FlexTensor could not restore the native vLLM offloader after SHM load failure")
             LOGGER.exception(
-                "FlexTensor vLLM integration v2 SHM load failed: last_coordinate=%s cleanup_failed=%s",
+                "FlexTensor vLLM SHM load failed: last_coordinate=%s cleanup_failed=%s",
                 getattr(locals().get("bootstrap_offloader"), "last_coordinate", None),
                 cleanup_failed,
             )

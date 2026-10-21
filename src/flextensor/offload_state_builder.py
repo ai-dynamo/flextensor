@@ -451,7 +451,7 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
     }
     managed_gpu_resident_bytes = sum(managed_gpu_resident_storage.values())
     (logger or LOGGER).info(
-        "FlexTensor v2 GPU budget resolved: whole_model_budget_bytes=%d managed_gpu_resident_bytes=%d",
+        "FlexTensor GPU budget resolved: whole_model_budget_bytes=%d managed_gpu_resident_bytes=%d",
         whole_model_budget,
         managed_gpu_resident_bytes,
     )

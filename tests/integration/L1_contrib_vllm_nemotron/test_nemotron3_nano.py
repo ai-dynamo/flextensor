@@ -4,7 +4,6 @@
 """Nemotron 3 Nano vLLM functional smoke tests."""
 
 import json
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -61,20 +60,6 @@ NEMOTRON_3_NANO_NVFP4_SMOKE_CASE = VllmOffloadSmokeCase(
     ),
     extra_env_vars=(("FT_MAX_GPU_MEM_FRACTION", "0.75"),),
 ).with_flextensor_offload()
-NEMOTRON_3_NANO_NVFP4_CASES = (
-    pytest.param(NEMOTRON_3_NANO_NVFP4_SMOKE_CASE, id="compiled-v2"),
-    pytest.param(
-        replace(
-            NEMOTRON_3_NANO_NVFP4_SMOKE_CASE,
-            output_dir_name="nemotron3_nano_nvfp4_legacy_eager",
-            cli_args=("--enforce-eager", *NEMOTRON_3_NANO_NVFP4_SMOKE_CASE.cli_args),
-        ).with_env_vars(
-            ("FT_VLLM_USE_V2_WORKER", "0"),
-            ("FT_EXTERNAL_COMPILE", "0"),
-        ),
-        id="legacy-eager-canary",
-    ),
-)
 NEMOTRON_3_NANO_NVFP4_REQUIRED_MOE_BACKENDS = (
     "FLASHINFER_TRTLLM",
     "FLASHINFER_CUTLASS",
@@ -189,19 +174,18 @@ class TestNemotron3Nano:
 
     @pytest.mark.gpu_vram_96g
     @pytest.mark.gpu_sm_min_120
-    @pytest.mark.parametrize("case", NEMOTRON_3_NANO_NVFP4_CASES)
     def test_nemotron3_nano_nvfp4_moe_serves_with_offloading(
         self,
-        case: VllmOffloadSmokeCase,
         test_output_dir: Path,
     ) -> None:
         """Smoke-test Nemotron 3 Nano NVFP4 MoE serving through the vLLM worker.
 
         This is offload-only by design: the functional signal is that the
-        NVFP4/hybrid-MoE checkpoint loads through FlexTensor's CPU-first loader,
-        completes FT warmup/profiling, and serves a chat request. Baseline memory
-        comparison remains covered by the smaller 40GB Qwen test.
+        NVFP4/hybrid-MoE checkpoint completes FlexTensor state takeover and
+        serves a chat request. Baseline memory comparison remains covered by
+        the smaller 40GB Qwen test.
         """
+        case = NEMOTRON_3_NANO_NVFP4_SMOKE_CASE
         case = with_nemotron3_nano_reasoning_parser(case)
         output_dir = test_output_dir / case.output_dir_name
         output_dir.mkdir(parents=True, exist_ok=True)

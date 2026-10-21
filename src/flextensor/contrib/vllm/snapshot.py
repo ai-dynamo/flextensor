@@ -45,7 +45,7 @@ else:
 logger = logging.getLogger(__name__)
 
 try:
-    from flextensor.contrib.vllm._legacy_worker import FlexTensorOffloadWorker
+    from flextensor.contrib.vllm.v2.worker import FlexTensorOffloadWorker
 except (ModuleNotFoundError, ImportError):
     FlexTensorOffloadWorker = None  # type: ignore[assignment,misc]
 
@@ -210,9 +210,9 @@ if Worker is not None:
             super().init_device()
             self._take_snapshot("after_init_device")
 
-        def load_model(self) -> None:
+        def load_model(self, *args: Any, **kwargs: Any) -> None:
             """Load model weights and capture post-load memory snapshot."""
-            super().load_model()
+            super().load_model(*args, **kwargs)
             self._take_snapshot("after_load_model")
 
         def determine_available_memory(self) -> int:
@@ -260,9 +260,9 @@ if FlexTensorOffloadWorker is not None:
             super().init_device()
             self._take_snapshot("after_init_device")
 
-        def load_model(self) -> None:
+        def load_model(self, *args: Any, **kwargs: Any) -> None:
             """Load model weights and capture post-load memory snapshot."""
-            super().load_model()
+            super().load_model(*args, **kwargs)
             self._take_snapshot("after_load_model")
 
         def determine_available_memory(self) -> int:
@@ -284,28 +284,9 @@ if FlexTensorOffloadWorker is not None:
             super().initialize_from_config(kv_cache_config)
             self._take_snapshot("after_kv_cache_init")
 
-        def warmup_and_profile_model(self) -> None:
-            """Run FlexTensor discovery/profiling without triggering snapshot dump.
-
-            Sets an internal flag so compile_or_warm_up_model() calls during
-            profiling do not take snapshots or dump to disk. The snapshot and
-            dump happen only on the final vLLM-orchestrated call.
-            """
-            self._in_ft_warmup = True
-            try:
-                super().warmup_and_profile_model()
-            finally:
-                self._in_ft_warmup = False
-
         def compile_or_warm_up_model(self) -> Any:
-            """Warm up model; capture snapshot and dump only on the final vLLM call.
-
-            When called from warmup_and_profile_model() (internal profiling),
-            _in_ft_warmup is True and the snapshot/dump are suppressed.
-            The snapshot and dump happen only on the external lifecycle call.
-            """
+            """Warm up model, capture the final snapshot, and dump snapshots."""
             result = super().compile_or_warm_up_model()
-            if not getattr(self, "_in_ft_warmup", False):
-                self._take_snapshot("after_compile_warmup")
-                self._dump_snapshots()
+            self._take_snapshot("after_compile_warmup")
+            self._dump_snapshots()
             return result

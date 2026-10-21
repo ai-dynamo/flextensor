@@ -38,7 +38,7 @@ EXPECTED_MEMORY_PRESSURE_FAILURE_MARKERS = (
     "No available memory for the cache blocks",
     "larger than the available KV cache memory",
 )
-OFFLOAD_APPLIED_MARKER = "FlexTensor vLLM integration v2 state takeover complete"
+OFFLOAD_APPLIED_MARKER = "FlexTensor vLLM state takeover complete"
 STRATEGY_BUDGET_FAILURE_MARKERS = (
     "bootstrap placement exceeds GPU budget",
     "conservative state resident tensors exceed GPU budget",

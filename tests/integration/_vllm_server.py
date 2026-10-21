@@ -266,7 +266,7 @@ def parse_memory_profiling_logs(log_lines: list[str]) -> MemoryProfilingMetrics:
         metrics.available_kv_cache_memory_gib = float(match.group(1))
 
     budget_pattern = (
-        r"FlexTensor v2 GPU budget resolved: "
+        r"FlexTensor GPU budget resolved: "
         r"whole_model_budget_bytes=(\d+) managed_gpu_resident_bytes=(\d+)"
     )
     match = re.search(budget_pattern, log_text)
@@ -429,27 +429,12 @@ def run_vllm_server_test(  # noqa: C901 - Keep server and optional sampler lifet
                 assert_vllm_cuda_platform_logged(log_lines)
 
                 log_text = "\n".join(log_lines)
-                offload_config_found = "FlexTensor offloading enabled with config" in log_text
-                offload_applied_found = "FlexTensor offloading applied" in log_text
-                v2_takeover_found = "FlexTensor vLLM integration v2 state takeover complete" in log_text
+                takeover_found = "FlexTensor vLLM state takeover complete" in log_text
 
-                worker_selection = dict(server_case.extra_env_vars).get("FT_VLLM_USE_V2_WORKER", "1")
-                if offload_enabled and worker_cls == FLEXTENSOR_OFFLOAD_WORKER_CLS:
-                    if worker_selection == "0":
-                        assert offload_config_found, "FlexTensor legacy offloading config not found"
-                        assert offload_applied_found, "FlexTensor legacy offloading applied message not found"
-                        assert not v2_takeover_found, "Unexpected v2 state takeover for legacy worker"
-                    else:
-                        assert v2_takeover_found, "FlexTensor v2 state takeover message not found"
-                        assert not offload_config_found, "Unexpected legacy config marker for v2 worker"
-                        assert not offload_applied_found, "Unexpected legacy applied marker for v2 worker"
-                elif offload_enabled and worker_cls == FLEXTENSOR_SNAPSHOT_WORKER_CLS:
-                    assert offload_config_found, "FlexTensor offloading config not found in logs"
-                    assert offload_applied_found, "FlexTensor offloading applied message not found"
+                if offload_enabled and worker_cls in (FLEXTENSOR_OFFLOAD_WORKER_CLS, FLEXTENSOR_SNAPSHOT_WORKER_CLS):
+                    assert takeover_found, "FlexTensor state takeover message not found"
                 else:
-                    assert not offload_config_found, "Unexpected offloading config in baseline"
-                    assert not offload_applied_found, "Unexpected offloading applied in baseline"
-                    assert not v2_takeover_found, "Unexpected v2 state takeover in baseline"
+                    assert not takeover_found, "Unexpected FlexTensor state takeover in baseline"
 
     memory_metrics = parse_memory_profiling_logs(log_lines)
 

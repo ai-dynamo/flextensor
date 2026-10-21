@@ -49,7 +49,6 @@ QWEN3_30B_A3B_FP8_CASE = (
     )
     .with_flextensor_offload()
     .with_env_vars(
-        ("FT_VLLM_USE_V2_WORKER", "1"),
         ("VLLM_USE_DEEP_GEMM", "0"),
     )
 )
@@ -502,7 +501,7 @@ class TestQwen36Bf16Moe:
 
 
 class TestQwen3Fp8Moe:
-    """Qwen 3 FP8 MoE regressions for FlexTensor's v2 worker."""
+    """Qwen 3 FP8 MoE regressions for FlexTensor's vLLM worker."""
 
     @pytest.mark.gpu_vram_96g
     @pytest.mark.gpu_sm_120

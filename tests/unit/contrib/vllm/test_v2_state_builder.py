@@ -507,7 +507,7 @@ def test_build_state_caps_reclaimed_gpu_budget_and_deduplicates_constants(
 
     assert strategy.calls[0][2] == expected_strategy_budget
     assert (
-        "FlexTensor v2 GPU budget resolved: "
+        "FlexTensor GPU budget resolved: "
         f"whole_model_budget_bytes={expected_strategy_budget + 20} managed_gpu_resident_bytes=50"
     ) in caplog.messages
     state.validate_internal()

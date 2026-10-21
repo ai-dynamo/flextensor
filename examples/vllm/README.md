@@ -5,14 +5,9 @@
 # Serve a vLLM model with FlexTensor
 
 This tutorial serves `Qwen/Qwen2.5-72B-Instruct` on one NVIDIA H100 with the
-FlexTensor vLLM worker. Worker v2 is selected by default. It takes over the
-model state after vLLM loads the model, places model weights according to a
-FlexTensor offloading strategy, and can refresh an offload profile from serving
-traffic.
-
-The legacy/v1 worker (`FT_VLLM_USE_V2_WORKER=0`) is deprecated and will be
-removed in v0.6.0. Unset `FT_VLLM_USE_V2_WORKER` or set it to `1` to use worker
-v2 with the same public worker class path.
+FlexTensor vLLM worker. It takes over the model state after vLLM loads the
+model, places model weights according to a FlexTensor offloading strategy, and
+can refresh an offload profile from serving traffic.
 
 `serve.sh` forwards every argument after the model name to `vllm serve`. This
 tutorial leaves model-specific vLLM settings at their defaults.
@@ -120,7 +115,7 @@ saved profile loaded path=/profiles/<topology>/<shard>/profile.json
 saved profile statistics accepted; profile verdict=accepted path=/profiles/<topology>/<shard>/profile.json identity=...
 ```
 
-Worker v2 adopts compatible timing statistics from the saved offload profile,
+The FlexTensor worker adopts compatible timing statistics from the saved offload profile,
 but does not reuse its old strategy. It scans the current model and recomputes
 the strategy from the current configuration, GPU budget, and transfer
 benchmark. An active server does not replan or recapture CUDA graphs when the
@@ -128,7 +123,7 @@ profile is written; the restart is what applies the refreshed timings.
 
 ## Share weights across local data-parallel workers
 
-Worker v2 can bootstrap single-node local `mp` data-parallel workers from a
+The FlexTensor worker can bootstrap single-node local `mp` data-parallel workers from a
 compatible profile through POSIX shared memory. One elected worker invokes
 checkpoint loading. Followers build the same model topology on `meta`,
 materialize their GPU-resident tensors, and attach to the restored FlexTensor
@@ -168,7 +163,6 @@ mkdir -p "$PROFILE_DIR"
 
 docker run --rm --gpus all --ipc=host -p 8000:8000 --entrypoint bash \
   -e CUDA_VISIBLE_DEVICES=0,1 \
-  -e FT_VLLM_USE_V2_WORKER=1 \
   -e FT_TRANSFER_MODE=allocation_block_transfer \
   -e FT_MAX_GPU_MEM_FRACTION=0.3 \
   -e FT_PROFILE_STORAGE_DIR=/profiles \
@@ -199,7 +193,6 @@ SHM_NAMESPACE="qwen25-7b-dp2-$(date +%s)-$$"
 
 docker run --rm --gpus all --ipc=host -p 8000:8000 --entrypoint bash \
   -e CUDA_VISIBLE_DEVICES=0,1 \
-  -e FT_VLLM_USE_V2_WORKER=1 \
   -e FT_TRANSFER_MODE=allocation_block_transfer \
   -e FT_MAX_GPU_MEM_FRACTION=0.3 \
   -e FT_PROFILE_STORAGE_DIR=/profiles \
@@ -228,7 +221,7 @@ support.
 This path requires vLLM 0.17.0 or later. The DP=2 acceptance test targets the
 following configuration at the minimum version:
 
-- worker v2 with a native, unconverted, unquantized generation model and `load_format=auto`;
+- the FlexTensor worker with a native, unconverted, unquantized generation model and `load_format=auto`;
 - `allocation_block_transfer` and an existing read-only topology-specific profile;
 - one node with local `mp` data parallelism, `DP >= 2`, and TP, PP, PCP, and DCP all equal to 1;
 - no external or hybrid DP load balancing, expert parallelism or EPLB, LoRA, or speculative decoding.
@@ -241,7 +234,7 @@ but have not yet been exercised by the L1 acceptance test.
 
 The single-worker profile-reuse tutorial uses vLLM's compiled path and CUDA
 graphs. The SHM example above explicitly selects eager execution. Both paths
-use the same compilation checks, and worker v2 derives the matching FlexTensor
+use the same compilation checks, and the FlexTensor worker derives the matching FlexTensor
 configuration from the resolved vLLM configuration:
 
 - `OffloadConfig.external_compile=True` only for `VLLM_COMPILE`; it is false for eager vLLM
@@ -249,7 +242,7 @@ configuration from the resolved vLLM configuration:
 - `OffloadConfig.offload_timing="cuda_graph"` when CUDA graphs are requested at model load;
   otherwise it is `"eager"`.
 
-Worker v2 owns and overwrites those two settings. If you explicitly configure a
+The FlexTensor worker owns and overwrites those two settings. If you explicitly configure a
 conflicting value, it logs a warning before overriding it. vLLM may resolve
 attention-backend compatibility later and downgrade the requested CUDA-graph
 mode. External timing events selected for a requested graph mode also support
@@ -263,7 +256,7 @@ operator in its splitting operators, and keep
 `use_inductor_graph_partition=false`.
 
 `CompilationMode.STOCK_TORCH_COMPILE` and whole-graph Inductor partitioning are
-not supported. Worker v2 also rejects elastic expert parallelism, u-batching,
+not supported. The FlexTensor worker also rejects elastic expert parallelism, u-batching,
 vLLM native weight transfer, and model-backed speculative loading. Model-free
 speculative methods (`ngram`, `ngram_gpu`, `suffix`, and `custom_class`) are
 supported by the worker validation.
@@ -289,8 +282,8 @@ flextensor.contrib.vllm.worker.FlexTensorOffloadWorker
 ## Scripts and configuration
 
 - `install.sh` installs the versions in `requirements.txt`.
-- `serve.sh` enables FlexTensor, selects worker v2 by default, adds the worker
-  class, and forwards vLLM arguments.
+- `serve.sh` enables FlexTensor, adds the worker class, and forwards vLLM
+  arguments.
 - `client.sh` sends a chat completion request and lists available models. Its
   arguments are `MODEL_NAME [PORT]`, with port 8000 by default.
 

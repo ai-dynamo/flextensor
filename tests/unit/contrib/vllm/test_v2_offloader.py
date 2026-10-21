@@ -392,7 +392,7 @@ def test_takeover_adopts_state_retains_manager_and_clears_bootstrap_storage(
     assert offloader._staged_storages == {}
     assert offloader._staged_storage_sources == {}
     assert manager.runtime_calls == ["sync_prev_onload", "join_after_forward"]
-    assert "FlexTensor v2 unit inventory: ['model.layers.0']" in caplog.text
+    assert "FlexTensor unit inventory: ['model.layers.0']" in caplog.text
     assert "state takeover installed loader_type=raw_block_transfer" in caplog.text
 
 
