@@ -61,7 +61,7 @@ plugins:
       handlers:
         python:
           paths: ["src"]
-          import:
+          inventories:
             - https://docs.python.org/3/objects.inv
             - https://pytorch.org/docs/stable/objects.inv
           options:
