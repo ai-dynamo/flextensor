@@ -64,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reset prefetch policy after partial or aborted claims so strict mode permits model handoff.
 - Reject missing or invalid transfer estimates when a full-model fill-stall budget is set.
 - Reject non-finite `max_stall_ms` values; use `None` for an unset fill-stall budget.
+- Ship the `py.typed` marker in the wheel so type checkers such as mypy and pyright use FlexTensor's type hints.
 
 ## [0.5.0] — 2026-10-12
 
