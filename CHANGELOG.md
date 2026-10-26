@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reject missing or invalid transfer estimates when a full-model fill-stall budget is set.
 - Reject non-finite `max_stall_ms` values; use `None` for an unset fill-stall budget.
 - Ship the `py.typed` marker in the wheel so type checkers such as mypy and pyright use FlexTensor's type hints.
+- `FT_ENABLED=0` now fully disables configuration loading: the config file and
+  all other `FT_*` variables are ignored, so a stale or mistyped variable no
+  longer stops vLLM from starting with FlexTensor off. A disabled config keeps
+  only explicit keyword arguments.
 
 ## [0.5.0] — 2026-10-12
 

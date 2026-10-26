@@ -1015,6 +1015,32 @@ def _load_from_env(
     return config_dict
 
 
+def _explicitly_disabled(env_prefix: str, use_env: bool, kwargs: dict[str, Any]) -> bool:
+    """Return whether ``{env_prefix}ENABLED`` disables offloading and no ``enabled`` kwarg overrides it.
+
+    Args:
+        env_prefix: Prefix for environment variable names
+        use_env: Whether environment variables are consulted
+        kwargs: Keyword overrides passed to :func:`load_config`
+
+    Returns:
+        True if ``{env_prefix}ENABLED`` is set to a false value and ``enabled`` is not in kwargs
+
+    Raises:
+        ValueError: If ``{env_prefix}ENABLED`` is not a valid boolean
+    """
+    if "enabled" in kwargs or not use_env:
+        return False
+    env_var_name = f"{env_prefix}ENABLED"
+    env_value = os.environ.get(env_var_name)
+    if env_value is None:
+        return False
+    try:
+        return _convert_env_value(env_value, bool) is False
+    except ValueError as e:
+        raise ValueError(f"Failed to convert {env_var_name}={env_value}: {e}") from e
+
+
 def load_config(
     config_path: str | Path | None = None,
     env_prefix: str = "FT_",
@@ -1035,7 +1061,16 @@ def load_config(
     4. OffloadConfig defaults
 
     When loading from environment only (no file), `enabled` defaults to False.
-    You must explicitly set FT_ENABLED=1 to enable offloading.
+    You must explicitly set ``{env_prefix}ENABLED=1`` (``FT_ENABLED=1`` by default)
+    to enable offloading. A config file that does not set `enabled` enables
+    offloading (the OffloadConfig default).
+
+    ``{env_prefix}ENABLED`` set to a false value (``FT_ENABLED=0`` by default) is a
+    kill switch when no ``enabled`` kwarg is passed: the config file and all other
+    environment variables are ignored, and only kwargs are applied. An ``enabled``
+    kwarg takes the normal path and overrides ``{env_prefix}ENABLED``.
+
+    Unknown environment variables under ``env_prefix`` raise ``ValueError``.
 
     Supported file formats (auto-detected by extension):
 
@@ -1053,6 +1088,10 @@ def load_config(
     Returns:
         OffloadConfig instance
 
+    Raises:
+        FileNotFoundError: If the config file does not exist, unless ``{env_prefix}ENABLED`` disables offloading
+        ValueError: If an environment variable is unrecognized or cannot be converted
+
     Examples:
         >>> # Full integration: file + env + kwargs
         >>> config = load_config("flextensor.conf")
@@ -1063,6 +1102,12 @@ def load_config(
         >>> # Env only (no file, enabled defaults to False)
         >>> config = load_config()
     """
+    if _explicitly_disabled(env_prefix, use_env, kwargs):
+        logger.debug(
+            "%sENABLED disables offloading; ignoring the config file and other %s variables", env_prefix, env_prefix
+        )
+        return OffloadConfig(enabled=False, **kwargs)
+
     field_types = _get_field_types()
     config_dict: dict[str, Any] = {}
 
@@ -1141,7 +1186,9 @@ def load_config_from_env(prefix: str = "FT_", **kwargs: Any) -> OffloadConfig:
     - FT_DISCOVERY_ITERS=5
 
     Note: When loading from environment, `enabled` defaults to False.
-    You must explicitly set FT_ENABLED=1 to enable offloading.
+    You must explicitly set ``{prefix}ENABLED=1`` to enable offloading. Setting
+    ``{prefix}ENABLED=0`` (``FT_ENABLED=0`` by default) ignores all other
+    ``{prefix}*`` variables.
 
     Type conversions:
 

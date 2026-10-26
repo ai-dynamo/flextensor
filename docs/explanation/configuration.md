@@ -64,6 +64,11 @@ config = load_config_from_env()  # Reads FT_* variables
 !!! note "Environment-only Loading"
     When loading from environment variables without a config file, `enabled` defaults to `False`. You must explicitly set `FT_ENABLED=1` to enable offloading. This prevents accidental offloading when environment variables are partially set.
 
+!!! note "Disabling and Unknown Variables"
+    - `FT_ENABLED=0` turns FlexTensor off completely: `load_config()` ignores the config file and every other `FT_*` variable, so a stale or mistyped variable cannot stop the host application from starting.
+    - A config file that does not set `enabled` enables offloading, because `enabled` defaults to `True` in `OffloadConfig`.
+    - Otherwise, an unknown `FT_*` variable raises `ValueError` and suggests the closest known name (for example, `FT_ENABLE` → `FT_ENABLED`).
+
 ### Loading from Files
 
 FlexTensor supports INI, JSON, and YAML formats:
