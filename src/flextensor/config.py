@@ -619,9 +619,10 @@ class OffloadConfig(BaseModel):
         validated_update = self._reject_removed_fields(dict(update))  # type: ignore[operator]
         copied = super().model_copy(update=validated_update, deep=deep)
         gpu_blocks = validated_update.get("gpu_blocks", self.gpu_blocks)
-        dump = copied.model_dump()
-        dump.pop("gpu_blocks", None)
-        revalidated = type(self).model_validate(dump)
+        # Revalidate field values without serializing custom strategy objects.
+        values = dict(copied)
+        values.pop("gpu_blocks", None)
+        revalidated = type(self).model_validate(values)
         object.__setattr__(revalidated, "__pydantic_fields_set__", set(copied.model_fields_set))
         object.__setattr__(revalidated, "gpu_blocks", gpu_blocks)
         if gpu_blocks is not None and revalidated.gpu_pool is not None:

@@ -69,6 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all other `FT_*` variables are ignored, so a stale or mistyped variable no
   longer stops vLLM from starting with FlexTensor off. A disabled config keeps
   only explicit keyword arguments.
+- Preserve custom dataclass and Pydantic strategy instances when copying
+  `OffloadConfig` with updated settings, including shallow/deep copy semantics.
 
 ## [0.5.0] — 2026-10-12
 
