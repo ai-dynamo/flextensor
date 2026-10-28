@@ -32,7 +32,7 @@ The documentation uses three related terms at different levels of specificity:
 
 A tensor attached as a custom attribute to another tensor — for example,
 `weight.scale` used for FP8 dequantization. Inner tensor fields are not standard
-PyTorch parameters, so they require [tensor discovery](../explanation/tensor-discovery.md)
+PyTorch parameters, so they require [tensor discovery](explanation/tensor-discovery.md)
 to be found and offloaded together with their parent tensor.
 
 ### Module
@@ -68,7 +68,7 @@ all their parameters. **Parameter-level patterns** (e.g., `"layers.*.weight"`)
 automatically derive the parent module pattern for patching, but only offload
 parameters that match the full pattern.
 
-See: [Configuration — Include Patterns](../explanation/configuration.md#include-exclude-patterns)
+See: [Configuration — Include Patterns](explanation/configuration.md#include-exclude-patterns)
 
 ---
 
@@ -154,7 +154,7 @@ FlexTensor uses an internal state machine that progresses automatically:
 NOT_INITIALIZED → DISCOVERY → PROFILING → INFERENCE
 ```
 
-See: [Internal Phases](../explanation/phases.md)
+See: [Internal Phases](explanation/phases.md)
 
 ### Discovery Phase
 
@@ -195,7 +195,7 @@ Built-in strategies: `KnapsackStrategy`, `GreedyStrategy`, `NthLayerStrategy`,
 `AdaptiveKnapsackStrategy`, `AdaptiveStrategy`, `GlobalOffloadStrategy`,
 `GlobalTensorSelectionStrategy`.
 
-See: [Strategies reference](strategies.md)
+See: [Strategies reference](api/strategies.md)
 
 ### Release Strategy
 
@@ -237,7 +237,7 @@ built. A successful rebuild consumes them, so it cannot be repeated.
 `OffloadManager.strategy_replan_status` reports whether a replan is available
 and whether it applied.
 
-See: [torch.compile](../how-to/torch-compile.md)
+See: [torch.compile](how-to/torch-compile.md)
 
 ---
 
@@ -311,4 +311,4 @@ interception — typically tensors accessed by custom CUDA/Triton kernels.
 Uses three strategies in sequence: auto trap discovery, module tracker discovery,
 and prefix matching.
 
-See: [Tensor Discovery](../explanation/tensor-discovery.md)
+See: [Tensor Discovery](explanation/tensor-discovery.md)

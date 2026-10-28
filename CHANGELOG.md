@@ -91,7 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as `(name, module)` pairs for external per-unit compile.
 - Add `OffloadManager.external_compile_active` and
   `OffloadManager.strategy_replan_status` to check whether a
-  [strategy replan](docs/api/glossary.md#strategy-replan) is available and
+  [strategy replan](docs/glossary.md#strategy-replan) is available and
   whether it succeeded, without affecting the run. See
   [torch.compile](docs/how-to/torch-compile.md#preflight-and-verify-the-replan).
 - Add profile-backed POSIX-SHM bootstrap to vLLM worker v2 for single-node

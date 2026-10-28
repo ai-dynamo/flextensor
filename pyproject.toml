@@ -80,6 +80,10 @@ fallback_version = "0.0.0"
 [tool.setuptools.package-data]
 flextensor = ["py.typed"]
 
+# setuptools-scm adds every tracked file under src/; keep agent guides (AGENTS.md, CLAUDE.md) out of the wheel.
+[tool.setuptools.exclude-package-data]
+"*" = ["*.md"]
+
 [tool.mypy]
 warn_return_any = true
 warn_unused_configs = true

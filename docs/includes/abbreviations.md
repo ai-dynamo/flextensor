@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Auto-appended to every page by pymdownx.snippets for tooltip definitions. -->
-<!-- Keep entries sorted alphabetically. See docs/api/glossary.md for full descriptions. -->
+<!-- Keep entries sorted alphabetically. See docs/glossary.md for full descriptions. -->
 
 *[assignment strategy]: Algorithm that maps weights to memory blocks for pipelined transfer (e.g., StrictRoundRobinAssignment).
 *[auto trap]: Synonym for forward patching — FlexTensor automatically wraps matched modules' forward methods.

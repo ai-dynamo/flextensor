@@ -30,7 +30,7 @@ from flextensor import TensorManager
 from flextensor.profile_block_controller import ProfileBlockController
 from flextensor.strategy import KnapsackStrategy
 
-# CI runner gating per ``tests/CLAUDE.md``. The test models are small (a 4-input,
+# CI runner gating per ``tests/integration/AGENTS.md``. The test models are small (a 4-input,
 # 8-hidden MLP), so any CUDA runner is sufficient — ``min_24g`` is the smallest
 # documented bracket and lets CI dispatch onto any of the GPU runner pools.
 pytestmark = pytest.mark.gpu_vram_min_24g

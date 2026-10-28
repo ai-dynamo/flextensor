@@ -9,6 +9,13 @@ site_dir: build/docs
 repo_url: https://github.com/ai-dynamo/flextensor
 repo_name: flextensor
 
+# Internal agent guidance is kept in Git, outside the published documentation.
+exclude_docs: |
+  agents/
+  adr/
+  **/AGENTS.md
+  **/CLAUDE.md
+
 theme:
   name: material
   logo: assets/logo.png
@@ -45,7 +52,7 @@ nav:
       - Shared GPU Buffers: how-to/shared-gpu-blocks.md
   - Reference:
       - Overview: api/index.md
-      - Glossary: api/glossary.md
+      - Glossary: glossary.md
       - Simplified API: api/simplified.md
       - OffloadManager: api/offload-manager.md
       - Configuration: api/configuration.md

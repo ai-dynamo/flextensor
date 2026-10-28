@@ -2,48 +2,112 @@
 # SPDX-License-Identifier: Apache-2.0
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 
-# Keep review comments high-signal and adversarial: correctness, reliability, performance, and missing tests matter more than style.
+# Keep review comments high-signal: correctness, reliability, performance, and missing tests matter more than style.
+# Not replying to other bots prevents bot-to-bot threads. Limit: 250 characters.
 tone_instructions: |
-  Be direct, technical, and skeptical. Report only material issues with evidence.
-  Prioritize correctness, reliability, performance, design assumptions, and missing tests.
-  Avoid low-confidence, speculative, or non-review commentary.
+  Be direct and technical. Report only material issues with evidence.
+  Prioritize correctness, reliability, performance, and missing tests.
+  Do not reply to other automated reviewers, but do not repeat findings they already posted.
+
+# Reply only when mentioned, so CodeRabbit does not join every thread.
+chat:
+  auto_reply: false
 
 reviews:
-  # Keep reviews assertive and challenge-oriented; suppress low-value noise through the instructions below.
-  profile: assertive
+  # Chill keeps comments to material issues; assertive adds nitpicks that conflict with the review rules.
+  profile: chill
 
-  # Keep the summary in CodeRabbit's walkthrough instead of rewriting the MR description.
+  # Keep the summary in CodeRabbit's walkthrough instead of rewriting the PR/MR description.
   high_level_summary: false
   high_level_summary_in_walkthrough: true
   high_level_summary_instructions: |
-    Summarize reviewer-relevant behavior changes, risk areas, and tests run or missing.
-    Do not write release notes unless the MR explicitly asks for them.
+    Summarize reviewer-relevant behavior changes and risk areas.
+    Do not write release notes unless the PR/MR explicitly asks for them.
 
   # Nudge generated titles toward the repo's conventional-commit style when title generation is requested.
   auto_title_instructions: |
     Generate concise conventional-commit-style titles with a FlexTensor scope when possible.
     Example: "fix(strategy): handle empty tensor candidates".
 
-  # Keep MR metadata checks advisory while nudging title/description toward repo conventions.
+  # Keep PR/MR metadata checks advisory, with explicit pass/fail criteria from docs/agents/submitting-changes.md.
+  # No docstring-coverage gate exists, and tickets live in a separate tracker, so those checks are off.
   pre_merge_checks:
+    docstrings:
+      mode: "off"
+    issue_assessment:
+      mode: "off"
     title:
       mode: warning
       requirements: |
-        Title should follow the MR title convention in CLAUDE.md.
+        Fail if the title is not `type(scope): summary`, with an optional `!` before the colon and a type from
+        feat, fix, perf, refactor, docs, test, build, ci, or chore. Fail if it contains a ticket ID, a PR/MR ID, or a
+        URL.
     description:
       mode: warning
     custom_checks:
-      - name: "MR metadata convention"
+      - name: "PR/MR description format"
         mode: warning
         instructions: |
-          Check that the MR description follows the reviewer-facing summary and validation guidance in CLAUDE.md.
+          Fail if the description is empty, uses Markdown headings, or reports test runs or pass counts: validation
+          goes in a PR/MR comment, per docs/agents/submitting-changes.md. Allow one line on why a fix has no
+          regression test and one line on measured performance or "not measured".
+      - name: "Public content"
+        mode: warning
+        instructions: |
+          The title and description can become a public commit message. Fail if either contains non-public company
+          information: an internal hostname, URL, or file or cluster path; a link to the internal code host, CI,
+          chat, or wiki; ticket titles or content; customer, partner, or employee names; unreleased products or
+          hardware; credentials. Also fail on any internal issue-tracker or GitLab URL or an `@coderabbitai` command.
+          Also fail on a bare `#N`, an `!N` reference, or a closing keyword for a non-GitHub item. Allow an internal
+          ticket ID only as a last-line `Related to <ticket ID>`, and GitHub items as `ai-dynamo/flextensor#N`.
+      - name: "Breaking change disclosure"
+        mode: warning
+        instructions: |
+          A breaking change is any of: a removed or renamed public name (in a package or subpackage `__all__`, or
+          documented under `docs/api/`); a bumped saved-format
+          version (`SCHEMA_VERSION`, `_SCHEMA_VERSION`, `_VERSION` in `shm/tensor_store.py`,
+          `SHM_PROTOCOL_VERSION`); a removed `FT_*` environment variable or `OffloadConfig` field; a raised
+          `requires-python`, `torch`, or `vllm` lower bound in `pyproject.toml`. If the diff contains one, fail unless
+          the title has `!` before the colon, the description has a `BREAKING CHANGE:` paragraph followed only by an
+          optional `Related to <ticket ID>` line, and
+          `CHANGELOG.md` has an entry under `## [Unreleased]`. Removing public API without a prior deprecation release
+          also fails, per docs/agents/deprecation.md. Pass when the diff contains no breaking change.
+      - name: "Changelog entry"
+        mode: warning
+        instructions: |
+          Applies when the title type is `feat` or `fix` and the diff changes files under `src/flextensor/`. Fail if
+          `CHANGELOG.md` is unchanged and the description says neither that the change is not user-visible nor that
+          it fixes an unreleased change. Pass otherwise. This is a reminder; follow docs/agents/changelog.md for what
+          needs an entry.
+      - name: "Docs-to-code alignment"
+        mode: warning
+        instructions: |
+          Fail if the diff adds, removes, or renames an `OffloadConfig` field, an `FT_*` environment variable, or a
+          public signature, or changes documented user-visible behavior, and the files under `docs/` or `examples/`
+          that describe it are not updated in the same PR/MR. Pass when no documented surface changes or all affected
+          docs are updated.
+      - name: "Regression test for fixes"
+        mode: warning
+        instructions: |
+          Applies when the title type is `fix`. Fail if the diff adds or changes no test that would fail without
+          the fix, and the description does not say why no such test exists. Pass for
+          other types.
+      - name: "Performance evidence"
+        mode: warning
+        instructions: |
+          Applies when the diff changes runtime behavior, not only comments, types, or tests, in
+          `src/flextensor/core/transfer.py` or `src/flextensor/{loaders,piecewise_prefetch_policy,
+          memory_block_planner,gpu_budget,allocation_block}.py`. Fail if the description
+          gives neither the measured effect on throughput or latency and peak GPU memory, nor
+          the words "not measured" with a reason. Pass otherwise.
 
-  # Keep CodeRabbit advisory: it should comment on risks, not block merge or own GitLab status checks.
+  # Keep CodeRabbit advisory: it should comment on risks, not block merge or own status checks. Post status
+  # messages so a skipped review is not mistaken for zero findings.
   request_changes_workflow: false
-  review_status: false
+  review_status: true
   commit_status: false
 
-  # Follow the Dynamo-style low-noise auto-review behavior: review ready MRs, but avoid draft and commit spam.
+  # Follow the Dynamo-style low-noise auto-review behavior: review ready PRs/MRs, but avoid draft and commit spam.
   auto_review:
     enabled: true
     drafts: false
@@ -58,7 +122,7 @@ reviews:
   sequence_diagrams: false
   estimate_code_review_effort: false
 
-  # Avoid speculative cross-linking unless reviewers explicitly ask CodeRabbit for issue or MR context.
+  # Avoid speculative cross-linking unless reviewers explicitly ask CodeRabbit for issue or PR/MR context.
   assess_linked_issues: false
   related_issues: false
   related_prs: false
@@ -68,7 +132,7 @@ reviews:
   suggested_reviewers: false
   auto_apply_labels: false
 
-  # Disable non-review content and AI-agent handoff snippets that add noise to GitLab discussions.
+  # Disable non-review content and AI-agent handoff snippets that add noise to review discussions.
   in_progress_fortune: false
   poem: false
   enable_prompt_for_ai_agents: false
@@ -80,37 +144,45 @@ reviews:
     unit_tests:
       enabled: false
 
+  # Pre-commit and CI own lint with pinned versions and repo config. CodeRabbit's bundled ruff differs from the
+  # pinned version, its yamllint reads only .yamllint.y*ml (this repo uses yamllint.yml), and markdownlint and
+  # languagetool have no repo config. Keep shellcheck and gitleaks: pre-commit has only shfmt and detect-private-key.
+  tools:
+    ruff:
+      enabled: false
+    yamllint:
+      enabled: false
+    markdownlint:
+      enabled: false
+    languagetool:
+      enabled: false
+    shellcheck:
+      enabled: true
+    gitleaks:
+      enabled: true
+
+  # Skip generated files: ATTRIBUTIONS.md is regenerated by tooling, and uv.lock follows pyproject.toml, whose
+  # dependency bounds have their own path instruction.
+  path_filters:
+    - "!ATTRIBUTIONS.md"
+    - "!uv.lock"
+
   # Route review attention to the repo-specific risk areas instead of using one generic reviewer prompt.
   path_instructions:
-    # Mirror the Codex adversarial-review stance: challenge the approach and assumptions, but stay grounded.
+    # Shared review rules live in AGENTS.md and docs/agents/review-guide.md (code_guidelines); do not copy them here.
     - path: "**/*"
       instructions: |
-        Apply this global instruction together with any narrower path instruction; narrower entries add focus
-        but do not weaken the materiality, evidence, or low-noise requirements here.
-        Review adversarially. Try to find the strongest grounded reason the change should not ship yet,
-        including flaws in the chosen approach, design assumptions, tradeoffs, and failure handling.
-        Evaluate design fit, user/API impact, unnecessary complexity, test adequacy, documentation needs,
-        and concurrency or resource-ownership risks in the context of the surrounding code.
-        Treat happy-path-only behavior as a real weakness when the changed code can face bad inputs,
-        retries, partial failures, stale state, version skew, empty states, timeouts, or concurrent execution.
-        Report only material findings with concrete evidence from the diff or surrounding code. Do not post
-        checklist-style comments, style, naming, low-value cleanup, or speculative risks that are not defensible
-        from the repository context.
-        Do not recommend abstractions or future-proofing unless they reduce concrete current complexity or risk.
-        Do not restate deterministic lint, formatting, or metadata checks already covered by pre-commit or CI
-        unless they expose a material correctness, security, packaging, or release risk.
-        Each finding should explain what can go wrong, why this code path is vulnerable, the likely impact,
-        and the concrete change that would reduce the risk.
+        Follow the Review guidelines in AGENTS.md and docs/agents/review-guide.md. Narrower path instructions add
+        focus but do not lower that bar.
+        Never include internal issue-tracker or GitLab URLs in comments, summaries, or replies. On GitHub, also omit
+        `!N` references.
     - path: "src/flextensor/**/*.py"
       instructions: |
         Review for correctness of the tensor offload lifecycle, memory ownership, and public API compatibility.
         Check that changes preserve the NOT_INITIALIZED -> DISCOVERY -> PROFILING -> INFERENCE state flow.
         Flag hidden GPU synchronization, unnecessary CPU/GPU transfer churn, and missing error handling.
-        For public API or user-visible behavior changes, apply the documentation and changelog rules in CLAUDE.md.
-    - path: "src/flextensor/{__init__.py,offload_manager.py,tensor_manager.py,config.py}"
-      instructions: |
-        Treat these as public API and configuration surfaces. Apply the public API, documentation, changelog,
-        deprecation, and migration guidance from CLAUDE.md and src/flextensor/CLAUDE.md.
+        For public API changes, apply the docs, changelog, and deprecation rules in AGENTS.md and
+        docs/agents/deprecation.md.
     - path: "src/flextensor/strategy/**/*.py"
       instructions: |
         Review strategy changes for algorithmic correctness, deterministic behavior where expected, and clear handling
@@ -120,6 +192,22 @@ reviews:
       instructions: |
         Treat shared-memory changes as high risk.
         Review cleanup on failure, process-safety, resource leaks, stale handles, and clear producer/consumer ownership.
+    - path: "src/flextensor/{shared_gpu_blocks.py,shared_offload.py,shared_gpu_pool_spec.py}"
+      instructions: |
+        Treat shared GPU buffer changes as high risk.
+        Review cross-model ownership, buffer lifetime, cleanup on failure, and loading of serialized pool specs.
+    - path: "src/flextensor/{memory_block_planner.py,gpu_budget.py,allocation_block.py}"
+      instructions: |
+        Review memory planning for budget correctness: off-by-one sizes, alignment, fragmentation, and requests
+        that cannot fit the budget.
+    - path: "src/flextensor/{state_transition.py,state_handler.py,state_adoption.py,benchmark_tensor_mode.py}"
+      instructions: |
+        Check that changes preserve the NOT_INITIALIZED -> DISCOVERY -> PROFILING -> INFERENCE state flow,
+        including failed and repeated transitions, and that saved state from other versions still loads.
+    - path: "pyproject.toml"
+      instructions: |
+        Treat changes to requires-python, torch, or vllm version bounds as high risk. Check the reason and CI coverage
+        of the new range.
     - path: "src/flextensor/contrib/vllm/**/*.py"
       instructions: |
         Review vLLM integration changes for compatibility boundaries, worker lifecycle assumptions, and fallback
@@ -139,7 +227,7 @@ reviews:
         of the scenario.
     - path: "docs/**"
       instructions: |
-        Review documentation against docs/CLAUDE.md and the Diataxis structure used by this repo.
+        Review documentation against docs/AGENTS.md and the Diataxis structure used by this repo.
         Check for accurate commands, prerequisites, terminology, and behavioral caveats.
         Flag claims that are not supported by code, tests, or the documented FlexTensor state model.
     - path: "examples/**"
@@ -156,9 +244,19 @@ knowledge_base:
   learnings:
     scope: local
 
-  # Use tracked CLAUDE.md files and the review guide as durable review standards.
+  # Use tracked AGENTS.md files and the review guide as durable review standards. Plain string entries apply only to
+  # their own directory tree, so guides under docs/agents/ map their scope with applyTo.
   code_guidelines:
     enabled: true
     filePatterns:
-      - "**/CLAUDE.md"
-      - "REVIEW_GUIDE.md"
+      - "**/AGENTS.md"
+      - files: "src/flextensor/shm/AGENTS.md"
+        applyTo: "src/flextensor/shared_offload.py"
+      - files: "docs/agents/review-guide.md"
+        applyTo: "**"
+      - files: "docs/agents/submitting-changes.md"
+        applyTo: "**"
+      - files: "docs/agents/deprecation.md"
+        applyTo: "src/flextensor/**"
+      - files: "docs/agents/changelog.md"
+        applyTo: "CHANGELOG.md"
