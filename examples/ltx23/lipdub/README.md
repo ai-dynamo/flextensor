@@ -172,7 +172,7 @@ The effect is to remove the Gemma encode phase as the global memory peak, leavin
 
 ## Setup
 
-Start from an NGC PyTorch container with the workspace mounted. The command below is the shape used for dlcluster-style bare-metal Docker sessions:
+Start from an NGC PyTorch container with the workspace mounted. The command below is the shape used for bare-metal Docker sessions:
 
 ```bash
 mkdir -p /tmp/ltx23-lipdub

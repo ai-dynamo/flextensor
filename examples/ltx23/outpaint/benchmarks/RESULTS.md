@@ -4,7 +4,7 @@ SPDX-License-Identifier: Apache-2.0
 -->
 # LTX 2.3 outpaint — E2E speedup results
 
-**Hardware:** `luna-prod-48` (8x A100-SXM4-40GB) and `luna-prod-78-80gb` (8x A100-SXM4-80GB), both
+**Hardware:** the primary host (8x A100-SXM4-40GB) and an 8x A100-SXM4-80GB host, both
 NVSwitch (NV12 between all 8 GPUs). Each table states which.
 **Software:** torch 2.9.1+cu128, LTX-2 `9377758`, driver 580-class.
 **Workload:** 1280x704, `real_input_30s.mp4` (720 frames, 24 fps, md5 `c0495dd8c5aff4c9dee4edd196f5188f`,
@@ -42,7 +42,7 @@ Two ratios come out of this and they are **not** interchangeable. Both are given
 | 8 GPU DiT-shard-only -> maxed | **1.36x** |
 | 8 GPU DiT-shard-only -> best mesh | **1.38x** |
 
-## 30 s clip (NF=721), 8x A100-SXM4-**80GB** (`luna-prod-78-80gb`)
+## 30 s clip (NF=721), 8x A100-SXM4-**80GB**
 
 | config | warm median | all iterations | peak GPU |
 |---|---:|---|---:|
@@ -106,13 +106,13 @@ harness does not yet do.
 
 ## Independent reproduction on a second machine
 
-Everything above was measured on `luna-prod-48`. To check that the numbers are a property of the
-work rather than of that machine, the whole matrix was re-run on **`luna-dvt-43`** (8x A100-SXM4-40GB,
+Everything above was measured on the primary host. To check that the numbers are a property of the
+work rather than of that machine, the whole matrix was re-run on a **fresh host** (8x A100-SXM4-40GB,
 NVSwitch NV12) — a box that had never seen this project, provisioned from a bare OS, from a clean
 clone of this branch, with **no conditioning footage supplied** (the synthetic clip described in
 README.md).
 
-| config | `luna-prod-48` | `luna-dvt-43` | delta |
+| config | primary host | fresh host | delta |
 |---|---:|---:|---:|
 | `1gpu_flextensor` | OOM | OOM | matches |
 | `b0_dit_shard_only` | 281.30 s | 280.85 s | -0.2% |
@@ -139,8 +139,8 @@ so the configurations that are documented *not* to fit reproduce as faithfully a
 
 Two honest caveats:
 
-- **The mesh ordering inverted.** CP2xTP4 wins on `luna-prod-48` (186.89 vs 192.11); CP4xTP2 wins on
-  `luna-dvt-43` (177.60 vs 180.61). The margin is ~1.7% either way, comparable to the run-to-run
+- **The mesh ordering inverted.** CP2xTP4 wins on the primary host (186.89 vs 192.11); CP4xTP2 wins on
+  the fresh host (177.60 vs 180.61). The margin is ~1.7% either way, comparable to the run-to-run
   spread, so the supportable claim is that the two meshes are *equivalent* at 30 s on 40 GB — not
   that either reliably wins. Do not quote a preference between them from a single machine.
 - These runs use the synthetic conditioning clip, so the output mp4s do not match the published ones

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Integration tests for HuggingFace model benchmarking with bermuda TensorManager."""
+"""Integration tests for HuggingFace model benchmarking with FlexTensor TensorManager."""
 
 import gc
 
