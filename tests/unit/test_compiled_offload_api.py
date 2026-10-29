@@ -187,40 +187,39 @@ def test_apply_compile_fn_skips_unit_when_callable_raises(manager: OffloadManage
 # fit the unit count automatically -- no caller ceremony.
 
 
-def test_bump_dynamo_limits_raises_to_fit_units(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bump_dynamo_limits_raises_to_fit_units() -> None:
     import torch._dynamo as dynamo
 
-    monkeypatch.setattr(dynamo.config, "recompile_limit", 8, raising=False)
-    monkeypatch.setattr(dynamo.config, "cache_size_limit", 8, raising=False)
+    # config.patch, not monkeypatch: pytest>=9.2 deletes the attribute on undo, which hides a torch config key.
+    with dynamo.config.patch(recompile_limit=8):
+        bump_dynamo_limits_for_compiled_offload(40)
 
-    bump_dynamo_limits_for_compiled_offload(40)
-
-    # needed = 40*2 + 16 = 96, comfortably above the 40 units and the default 8.
-    assert dynamo.config.recompile_limit >= 40
-    assert dynamo.config.cache_size_limit >= 40
+        # needed = 40*2 + 16 = 96, comfortably above the 40 units and the default 8.
+        assert dynamo.config.recompile_limit >= 40
+        assert dynamo.config.cache_size_limit >= 40
 
 
-def test_bump_dynamo_limits_never_lowers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bump_dynamo_limits_never_lowers() -> None:
     import torch._dynamo as dynamo
 
-    monkeypatch.setattr(dynamo.config, "recompile_limit", 10_000, raising=False)
-    bump_dynamo_limits_for_compiled_offload(3)
-    # A tiny stack must not shrink an already-generous limit.
-    assert dynamo.config.recompile_limit == 10_000
+    with dynamo.config.patch(recompile_limit=10_000):
+        bump_dynamo_limits_for_compiled_offload(3)
+        # A tiny stack must not shrink an already-generous limit.
+        assert dynamo.config.recompile_limit == 10_000
 
 
-def test_apply_compile_fn_bumps_dynamo_limit(manager: OffloadManager, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_apply_compile_fn_bumps_dynamo_limit(manager: OffloadManager) -> None:
     import torch._dynamo as dynamo
 
-    monkeypatch.setattr(dynamo.config, "recompile_limit", 8, raising=False)
     model = _model_with("blocks", n=12)  # > default limit of 8
     manager._model = model  # noqa: SLF001
     manager._patched_modules = list(model.blocks)  # noqa: SLF001
     manager._compiled.compile_fn = lambda m: m
 
-    manager._compiled.apply_compile_fn()
+    with dynamo.config.patch(recompile_limit=8):
+        manager._compiled.apply_compile_fn()
 
-    assert dynamo.config.recompile_limit >= 12
+        assert dynamo.config.recompile_limit >= 12
 
 
 # -- passive tail state machine --------------------------------------------

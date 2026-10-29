@@ -24,7 +24,9 @@ def restore_inductor_state(monkeypatch):
     cache = pytest.importorskip("torch._inductor.codecache")
     monkeypatch.setattr(cache.FxGraphHashDetails, "__init__", inspect.unwrap(cache.FxGraphHashDetails.__init__))
     monkeypatch.setattr(tiling, "extract_normalized_read_writes", inspect.unwrap(tiling.extract_normalized_read_writes))
-    monkeypatch.setattr(config, "cache_key_tag", "caller-cache-tag")
+    # config.patch, not monkeypatch: pytest>=9.2 deletes the attribute on undo, which hides a torch config key.
+    with config.patch(cache_key_tag="caller-cache-tag"):
+        yield
 
 
 @pytest.fixture
