@@ -59,7 +59,8 @@ make mypy
 - Name concepts as `docs/glossary.md` does (trap vs module vs layer, weight vs parameter vs tensor).
 - SPDX license header in all owned source files — `.py`: `#` comment, `.md`/`.html`: `<!-- -->`, `.css`: `/* */`.
 - Commits: Conventional Commits.
-- Sign off every commit with `git commit -s`; the GitHub DCO check requires it.
+- For GitHub PRs, sign off commits with `git commit -s` unless the commit author belongs to the repository's GitHub
+  organization and GitHub verifies the commit's cryptographic signature. See `CONTRIBUTING.md`.
 - A security risk a diff introduces is a normal review finding. Keep a vulnerability in code already on `main` or
   released out of issues, PRs/MRs, and comments; tell the user to report it privately, per `SECURITY.md`.
 - `main` is mirrored to a public GitHub repository. Keep non-public company information out of code, comments, docs,

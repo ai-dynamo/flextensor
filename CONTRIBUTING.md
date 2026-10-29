@@ -50,8 +50,9 @@ We require that all contributors "sign-off" on their commits. This certifies tha
 the contribution is your original work, or you have the rights to submit it under
 the same license or a compatible license.
 
-**Note:** Organization members are exempt from the DCO requirement; their commits
-do not need to be signed off.
+**Note:** Organization members are exempt from DCO sign-off only when GitHub verifies
+their commit's cryptographic signature. Otherwise, their commits must include a valid
+`Signed-off-by` trailer.
 
 Any contribution from non-members which contains commits that are not Signed-Off
 will not be accepted.
