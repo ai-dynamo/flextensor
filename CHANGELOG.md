@@ -6,74 +6,51 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Before 1.0, minor releases may include breaking changes; such entries are marked **Breaking:**.
 
 ## [Unreleased]
 
 ### Added
 
-- Add serializable `SharedGpuPoolSpec` configurations that restore process-local
-  GPU pool sharing after a JSON round trip.
-
+- Add serializable `SharedGpuPoolSpec` configurations that restore process-local GPU pool sharing after a JSON round
+  trip.
 - Add `claim_memory(..., prepare_weights=False)` to defer weight loading to inference traps.
-
-- Add `SharedGpuBlocks` with deferred allocation, exclusive claims, streaming
-  and bulk full-model residency, profile reuse and CUDA graph replay.
-- Add `keep_resident_weights=False` to include eligible first-trap and small
-  weights in the managed block plan.
-- Add full-model prefetch with per-layer waits and an optional fill-stall budget.
+- Add `SharedGpuBlocks` with deferred allocation, exclusive claims, streaming and bulk full-model residency, profile
+  reuse and CUDA graph replay. A parameter object shared by two managers is rejected before any weights move.
+- Add `keep_resident_weights=False` to include eligible first-trap and small weights in the managed block plan.
+- Add full-model prefetch with per-layer waits and an optional fill-stall budget, `max_stall_ms`. The budget must be
+  finite and needs valid transfer estimates; use `None` to leave it unset.
 
 ### Changed
 
-- **Breaking:** vLLM worker v2 requires parallel metadata for profile reuse and
-  uses new paths for parallel runs. Regenerate profiles with SHM disabled and
-  profile writes enabled before reuse or SHM startup.
-- vLLM worker logs and errors no longer say "v2", because it is the only worker. For example,
-  `FlexTensor vLLM integration v2 state takeover complete` is now
-  `FlexTensor vLLM state takeover complete`; update scripts that match the old text.
+- Drop "v2" from vLLM worker logs and errors, since it is the only worker: for example,
+  `FlexTensor vLLM integration v2 state takeover complete` is now `FlexTensor vLLM state takeover complete`. Update
+  scripts that match the old text.
 
 ### Removed
 
-- **Breaking:** Remove the legacy vLLM worker. `FlexTensorOffloadWorker` and
-  `FlexTensorSnapshotWorker` always run worker v2, which does not support:
-  - speculative decoding with a draft model, such as MTP or EAGLE; `ngram` and other
-    model-free methods still work;
-  - `FT_TRANSFER_MODE=strategy`; use `allocation_block_transfer` (the default) or
-    `raw_block_transfer`;
-  - vLLM's `STOCK_TORCH_COMPILE` compilation mode.
-- **Breaking:** Remove `flextensor.contrib.vllm.FlexTensorModelLoader`. Worker v2 loads
-  weights with vLLM's own loader.
-- **Breaking:** Remove `FT_VLLM_USE_V2_WORKER`. Worker v2 has been the default since
-  v0.4.0, so the variable no longer selects anything. Setting it to any value, including
-  `1`, now stops the server when the model loads with `Unrecognized environment variable
-  with FT_ prefix`; unset it.
+- **Breaking:** Remove the legacy vLLM worker. `FlexTensorOffloadWorker` and `FlexTensorSnapshotWorker` now always run
+  the current worker, which does not support draft-model speculative decoding such as MTP or EAGLE (`ngram` still
+  works), `FT_TRANSFER_MODE=strategy` (use the default `allocation_block_transfer`), or `STOCK_TORCH_COMPILE`.
+- **Breaking:** Remove `flextensor.contrib.vllm.FlexTensorModelLoader`. The vLLM worker loads weights with vLLM's own
+  loader.
+- **Breaking:** Remove `FT_VLLM_USE_V2_WORKER`; unset it. Any value, including `1`, now stops the server at model load
+  with `Unrecognized environment variable with FT_ prefix`.
 
 ### Fixed
 
-- Restore core `flextensor.*` INFO logs in vLLM worker v2 when SHM is disabled.
-- Isolate vLLM v2 profiles by parallel topology and worker shard so TP/PP workers
-  cannot overwrite each other's timings. Dense DP replicas share profiles across
-  replica counts with a single writer; MoE profiles isolate DP sizes and EP shards
-  keep separate profiles. SHM preparation and loading use the same paths.
-
-- Preserve outer shared-memory claims across partial model forwards and repeated decoder steps.
-
-- Reject shared parameter objects across managers before moving weights.
-- Clear transfer tickets after aborted shared fills so inference can retry.
-- Reset prefetch policy after partial or aborted claims so strict mode permits model handoff.
-- Reject missing or invalid transfer estimates when a full-model fill-stall budget is set.
-- Reject non-finite `max_stall_ms` values; use `None` for an unset fill-stall budget.
+- **Breaking:** Fix TP/PP vLLM workers overwriting each other's profiles: each topology and worker shard now has its own
+  profile path, and reuse requires parallel metadata. Regenerate profiles with SHM disabled and profile writes enabled
+  before reuse or SHM startup.
+- Restore core `flextensor.*` INFO logs in the vLLM worker when SHM is disabled.
 - Ship the `py.typed` marker in the wheel so type checkers such as mypy and pyright use FlexTensor's type hints.
-- `FT_ENABLED=0` now fully disables configuration loading: the config file and
-  all other `FT_*` variables are ignored, so a stale or mistyped variable no
-  longer stops vLLM from starting with FlexTensor off. A disabled config keeps
-  only explicit keyword arguments.
-- Preserve custom dataclass and Pydantic strategy instances when copying
-  `OffloadConfig` with updated settings, including shallow/deep copy semantics.
-- Fix strategy replan under CUDA graphs: it no longer counts the wait at a
-  piecewise graph boundary inside a trap as compute time. The compute column of
-  the offload-timing table now ends at that boundary, so it can be lower than
+- `FT_ENABLED=0` now ignores the config file and all other `FT_*` variables, so a stale or mistyped variable no longer
+  stops vLLM from starting with FlexTensor off. Explicit keyword arguments still apply.
+- Preserve custom dataclass and Pydantic strategy instances when copying `OffloadConfig` with updated settings.
+- Fix strategy replan under CUDA graphs: it no longer counts the wait at a piecewise graph boundary inside a trap
+  as compute time. The compute column of the offload-timing table now ends at that boundary, so it can be lower than
   before for such traps.
 
 ## [0.5.0] — 2026-10-12
