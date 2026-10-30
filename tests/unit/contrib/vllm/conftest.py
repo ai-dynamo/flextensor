@@ -147,6 +147,7 @@ def worker_module(monkeypatch):  # noqa: C901
                 "parallel_config",
                 SimpleNamespace(enable_elastic_ep=False, use_ubatching=False),
             )
+            kwargs.setdefault("additional_config", {})
             super().__init__(**kwargs)
 
     class GPUModelRunnerV2(SimpleNamespace):

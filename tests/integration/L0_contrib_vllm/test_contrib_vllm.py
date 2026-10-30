@@ -23,6 +23,7 @@ from tests.integration._vllm_utils import (
     sanitize_test_name,
 )
 
+SMALL_QWEN_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 QWEN_EAGER_ARGS = ("--enforce-eager", "--max-model-len", "256", "--max-num-seqs", "1")
 
 _BASELINE_REQUEST_TIMEOUT_SECONDS = 120
@@ -257,6 +258,51 @@ class TestContribVLLM:
 
         assert takeover < capture_start < capture_complete
         assert any("state takeover installed loader_type=allocation_block_transfer" in line for line in log_lines)
+
+    @pytest.mark.gpu_vram_24g
+    @pytest.mark.usefixtures("device_gpu")
+    def test_v2_compiled_skips_compile_cache_from_vanilla_start(self, test_output_dir: Path) -> None:
+        """A vanilla start's AOT compile artifact must not serve a later FlexTensor start."""
+        cache_root = test_output_dir / "vllm_cache"
+        aot_cache = cache_root / "torch_compile_cache" / "torch_aot_compile"
+        vanilla = VllmOffloadSmokeCase(
+            model_name=SMALL_QWEN_MODEL,
+            output_dir_name="qwen2_5_0_5b_shared_compile_cache_vanilla",
+            cli_args=("--max-model-len", "256", "--max-num-seqs", "1"),
+        ).with_env_vars(("VLLM_CACHE_ROOT", str(cache_root)))
+        vanilla_memory, _, _ = run_vllm_server_test(
+            vanilla, output_dir=test_output_dir / "vanilla", correctness_check=QWEN_CORRECTNESS
+        )
+        vanilla_keys = set(aot_cache.iterdir()) if aot_cache.is_dir() else set()
+        if not vanilla_keys:
+            pytest.skip("vLLM did not save an AOT compile artifact; nothing to reuse")
+        assert vanilla_memory.weights_memory_gib is not None
+        # A graph without FlexTensor ops only corrupts output when some weights are actually offloaded.
+        gpu_memory_fraction = (
+            0.5 * vanilla_memory.weights_memory_gib * 1024**3 / torch.cuda.get_device_properties(0).total_memory
+        )
+
+        offload = (
+            replace(vanilla, output_dir_name="qwen2_5_0_5b_shared_compile_cache_offload")
+            .with_flextensor_offload()
+            .with_env_vars(
+                ("FT_TRANSFER_MODE", "allocation_block_transfer"),
+                ("FT_MAX_GPU_MEM_FRACTION", str(gpu_memory_fraction)),
+            )
+        )
+        memory, _, _ = run_vllm_server_test(
+            offload,
+            output_dir=test_output_dir / "offload",
+            correctness_check=QWEN_CORRECTNESS,
+            server_ready_timeout=_OFFLOAD_SERVER_READY_TIMEOUT_SECONDS,
+        )
+
+        assert memory.weights_memory_gib is not None
+        assert 0 < memory.weights_memory_gib < vanilla_memory.weights_memory_gib
+        # The FlexTensor start saved its graph under its own key and left the vanilla graph in place.
+        offload_keys = set(aot_cache.iterdir())
+        assert vanilla_keys < offload_keys
+        assert len(offload_keys) == len(vanilla_keys) + 1
 
     @pytest.mark.parametrize(
         ("tp_size", "pp_size"),

@@ -24,6 +24,7 @@ from flextensor.contrib.vllm._patterns import (
     resolve_vllm_patterns,
 )
 from flextensor.contrib.vllm.v2.breakable_cudagraph import install_breakable_segment_join
+from flextensor.contrib.vllm.v2.compile_cache import add_compile_cache_factors
 from flextensor.contrib.vllm.v2.errors import VllmFlexTensorV2Error
 from flextensor.contrib.vllm.v2.offloader import VllmBootstrapOffloader
 from flextensor.offload_timing import OFFLOAD_TIMING_MEASURE_MAX_PASSES
@@ -296,6 +297,7 @@ class FlexTensorOffloadWorker(Worker):
         _validate_enabled_worker(self.vllm_config, offload_config)
         if offload_config.shm_enabled:
             _validate_shm_worker(self.vllm_config, offload_config)
+        add_compile_cache_factors(self.vllm_config, offload_config)
         self._flextensor_profile_identity = inference_profile.resolve_profile_identity(self.vllm_config)
         if offload_config.shm_enabled:
             self._load_model_from_shared_profile(offload_config, *args, **kwargs)

@@ -16,6 +16,7 @@ from torch import nn
 from flextensor._logging import _BRIDGE_MARKER
 from flextensor.config import OffloadConfig
 from flextensor.contrib.vllm._patterns import VLLM_DEFAULT_EXCLUDE_PATTERNS, VLLM_DEFAULT_INCLUDE_PATTERNS
+from flextensor.contrib.vllm.v2.compile_cache import ADDITIONAL_CONFIG_KEY, compile_cache_factors
 from flextensor.contrib.vllm.v2.profile_identity import resolve_profile_identity
 from flextensor.shared_offload import SharedOffloadSession
 
@@ -58,6 +59,36 @@ def test_load_model_passes_explicit_logical_device_index(worker_module, monkeypa
 
     assert captured == {"gpu_device": 3}
     assert events == ["vllm-load-model"]
+
+
+def test_load_model_without_offload_keeps_compile_cache_key(worker_module, monkeypatch) -> None:
+    worker = _worker(worker_module, [])
+    monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: OffloadConfig(enabled=False))
+
+    worker.load_model()
+
+    assert worker.vllm_config.additional_config == {}
+
+
+def test_load_model_adds_resolved_compile_cache_factors(worker_module, monkeypatch) -> None:
+    events: list[str] = []
+    worker = _worker(worker_module, events)
+    _install_bootstrap_fakes(worker_module, monkeypatch, events)
+    worker.vllm_config.additional_config = {"other": 1}
+    config = OffloadConfig(transfer_mode="allocation_block_transfer", pinned_memory=False)
+    monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: config)
+    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config, _identity: None)
+    monkeypatch.setattr(worker_module, "atexit", SimpleNamespace(register=lambda _callback: None))
+
+    worker.load_model()
+
+    assert worker.vllm_config.additional_config == {
+        "other": 1,
+        ADDITIONAL_CONFIG_KEY: compile_cache_factors(worker._offload_config),
+    }
+    assert worker.vllm_config.additional_config[ADDITIONAL_CONFIG_KEY]["include_patterns"] == (
+        VLLM_DEFAULT_INCLUDE_PATTERNS
+    )
 
 
 def test_load_model_rejects_unindexed_worker_device(worker_module) -> None:
