@@ -1464,6 +1464,7 @@ def _make_timing_hook_spy() -> tuple[OffloadTimingCollector, list[tuple]]:
         "record_compute_end",
         "record_wait_start",
         "record_wait_end",
+        "record_window_end",
     ):
         setattr(collector, name, _record(name))
     return collector, calls
@@ -1548,6 +1549,33 @@ class TestLoaderTimingHookWiring:
             w_i = next(i for i, (n, a, _) in enumerate(calls) if n == "record_wait_start" and a[0] == label)
             c_i = next(i for i, (n, a, _) in enumerate(calls) if n == "record_compute_start" and a[0] == label)
             assert w_i < c_i, f"reordered: wait({label}) before compute_start({label}): {names}"
+
+    @pytest.mark.parametrize(
+        "loader_cls",
+        [PreallocatedBatchTransferTensorLoader, PreallocatedBatchTransferTensorLoaderReordered],
+    )
+    def test_piece_join_inside_layer_ends_its_hiding_window(self, loader_cls: type) -> None:
+        labels = ["embed", "L0", "L1"]
+        spy, calls = _make_timing_hook_spy()
+        with _create_loader(
+            loader_cls,
+            _make_layer_stats(labels),
+            {"embed": 0, "L0": 1},
+            {"embed": "L0", "L0": "L1"},
+            SyncRecorder(),
+            offload_timing_collector=spy,
+        ) as loader:
+            loader.enter("embed")
+            loader.join_after_forward()
+            loader.exit("embed")
+            loader.join_after_forward()
+            loader.enter("L0")
+
+        windows = [(i, args[0]) for i, (name, args, _) in enumerate(calls) if name == "record_window_end"]
+        assert [label for _, label in windows] == ["embed"]
+        compute_start = next(i for i, (n, a, _) in enumerate(calls) if n == "record_compute_start" and a[0] == "embed")
+        compute_end = next(i for i, (n, a, _) in enumerate(calls) if n == "record_compute_end" and a[0] == "embed")
+        assert compute_start < windows[0][0] < compute_end
 
 
 class TestLoaderDynamoDisable:

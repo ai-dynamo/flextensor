@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only explicit keyword arguments.
 - Preserve custom dataclass and Pydantic strategy instances when copying
   `OffloadConfig` with updated settings, including shallow/deep copy semantics.
+- Fix strategy replan under CUDA graphs: it no longer counts the wait at a
+  piecewise graph boundary inside a trap as compute time. The compute column of
+  the offload-timing table now ends at that boundary, so it can be lower than
+  before for such traps.
 
 ## [0.5.0] — 2026-10-12
 

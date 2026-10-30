@@ -25,8 +25,13 @@ Tests cover:
    produce identical results every time.
 5. **Graph-vs-eager correctness**: Output from graph replay must match eager
    (non-graph) inference under the same offloading setup.
+6. **Replay timing with a mid-trap join**: with ``offload_timing='cuda_graph'``,
+   a piece join that drains in-flight H2D inside a trap ends that trap's
+   replayed ``compute_ms``.
 """
 
+import logging
+import statistics
 import uuid
 
 import pytest
@@ -505,6 +510,91 @@ class TestBaselineConsistency:
 
             assert checksum_baseline == checksum_graph, (
                 f"GPU baseline vs offload+graph mismatch: {checksum_baseline} vs {checksum_graph}"
+            )
+        finally:
+            om.release()
+
+
+class TestReplayTimingWithJoinInsideTrap:
+    """Replayed ``compute_ms`` must stop at a piece join that drains in-flight H2D."""
+
+    # Larger than the suite model so per-layer compute and the join stall sit
+    # well above CUDA event resolution.
+    DIM = 1024
+    INTER_DIM = 4096
+    NUM_LAYERS = 6
+    SEQ_LEN = 2048
+    JOIN_LAYER = 1
+    REPLAYS = 10
+
+    def test_compute_ms_ends_at_join(self, device: torch.device, caplog: pytest.LogCaptureFixture) -> None:
+        manager_name = f"test_cg_join_timing_{uuid.uuid4().hex[:8]}"
+        om = get_offload_manager(manager_name)
+        config = OffloadConfig(
+            include_patterns=MODULE_PATTERNS,
+            discovery_iters=1,
+            profiling_iters=PROFILING_ITERS,
+            transfer_mode="allocation_block_transfer",
+            num_blocks=4,
+            pinned_memory=True,
+            skip_discovery=False,
+            offload_timing="cuda_graph",
+        )
+        model = make_simple_model(
+            num_layers=self.NUM_LAYERS,
+            dim=self.DIM,
+            inter_dim=self.INTER_DIM,
+            num_experts=2,
+            dtype=torch.bfloat16,
+            device="cpu",
+            seed=SEED,
+        )
+        x = torch.randn(1, self.SEQ_LEN, self.DIM, device=device, dtype=torch.bfloat16)
+
+        # External events record into the graph, so each replay rewrites them.
+        trap_entry, join_point, trap_exit = (torch.cuda.Event(enable_timing=True, external=True) for _ in range(3))
+        layer = model.layers[self.JOIN_LAYER]
+        layer.register_forward_pre_hook(lambda *_: trap_entry.record())
+        layer.register_forward_hook(lambda *_: trap_exit.record())
+
+        def _join_after_first_expert(*_: object) -> None:
+            join_point.record()
+            om.join_after_forward()
+
+        layer.experts[0].register_forward_hook(_join_after_first_expert)
+
+        proxy = om.offload(model, config)
+        try:
+            run_offload_lifecycle(proxy, x, discovery_iters=1, profiling_iters=PROFILING_ITERS, feedback_iters=1)
+            with caplog.at_level(logging.WARNING, logger="flextensor.piecewise_prefetch_policy"):
+                graph, _ = capture_cuda_graph(proxy, x, feedback_iters=1)
+            label = f"layers.{self.JOIN_LAYER}"
+            assert any("outstanding H2D" in r.getMessage() and label in r.getMessage() for r in caplog.records), (
+                f"join inside {label} did not drain an in-flight transfer; the test would not exercise the fix"
+            )
+
+            om.reset_offload_timing()
+            before_join_ms: list[float] = []
+            entry_to_exit_ms: list[float] = []
+            for _ in range(self.REPLAYS):
+                graph.replay()
+                assert om.update_offload_timing(), "replay pass was not published"
+                before_join_ms.append(trap_entry.elapsed_time(join_point))
+                entry_to_exit_ms.append(trap_entry.elapsed_time(trap_exit))
+
+            report = om.collect_offload_timing()
+            assert report is not None
+            assert report.num_passes == self.REPLAYS
+            stats = next(s for s in report.per_trap if s.label == label)
+            compute_ms = stats.compute_median
+            before_ms = statistics.median(before_join_ms)
+            full_ms = statistics.median(entry_to_exit_ms)
+
+            assert compute_ms == pytest.approx(before_ms, rel=0.25, abs=0.05), (
+                f"{label} compute_ms={compute_ms:.3f} should match time before the join ({before_ms:.3f} ms)"
+            )
+            assert compute_ms < 0.6 * full_ms, (
+                f"{label} compute_ms={compute_ms:.3f} should be well below trap entry->exit ({full_ms:.3f} ms)"
             )
         finally:
             om.release()

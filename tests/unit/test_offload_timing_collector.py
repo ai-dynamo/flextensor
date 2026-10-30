@@ -78,7 +78,10 @@ class TestHasFlagsRequireCompletedPairs:
         start_ev = MagicMock(name="start")
         end_ev = MagicMock(name="end")
 
-        with patch("flextensor.offload_timing._make_timing_cuda_event", side_effect=[start_ev, end_ev] * 3):
+        with patch(
+            "flextensor.offload_timing._make_timing_cuda_event",
+            side_effect=[start_ev, end_ev] * 3 + [MagicMock(name="window")],
+        ):
             collector = OffloadTimingCollector(["L0"], enabled=True)
 
         collector.record_transfer_start("L0", stream)
@@ -100,7 +103,7 @@ class TestHasFlagsRequireCompletedPairs:
 
     def test_end_marks_pair_ready(self) -> None:
         stream = MagicMock(name="transfer")
-        events = [MagicMock(name=f"e{i}") for i in range(6)]
+        events = [MagicMock(name=f"e{i}") for i in range(7)]
         with patch("flextensor.offload_timing._make_timing_cuda_event", side_effect=events):
             collector = OffloadTimingCollector(["L0"], enabled=True)
 
@@ -123,11 +126,12 @@ class TestHasFlagsRequireCompletedPairs:
         t_start.elapsed_time.return_value = 1.5
         c_start.elapsed_time.return_value = 2.5
         w_start.elapsed_time.return_value = 3.5
+        window = MagicMock(name="window")
 
         # Constructor allocates events as transfer, compute, wait (start then end).
         with patch(
             "flextensor.offload_timing._make_timing_cuda_event",
-            side_effect=[t_start, t_end, c_start, c_end, w_start, w_end],
+            side_effect=[t_start, t_end, c_start, c_end, w_start, w_end, window],
         ):
             collector = OffloadTimingCollector(["L0"], enabled=True)
 
@@ -142,9 +146,57 @@ class TestHasFlagsRequireCompletedPairs:
             snap = collector._read_pass_snapshot()
 
         t_start.elapsed_time.assert_called_once_with(t_end)
-        c_start.elapsed_time.assert_called_once_with(c_end)
+        c_start.elapsed_time.assert_called_once_with(window)
         w_start.elapsed_time.assert_called_once_with(w_end)
         assert snap.per_trap == (TrapTimingRecord(label="L0", transfer_ms=1.5, compute_ms=2.5, wait_ms=3.5),)
+
+    def test_window_end_bounds_compute_at_first_join(self) -> None:
+        events = {name: MagicMock(name=name) for name in ("t0", "t1", "c0", "c1", "w0", "w1", "window")}
+        events["c0"].elapsed_time.side_effect = lambda end: 0.4 if end is events["window"] else 1.2
+        with patch("flextensor.offload_timing._make_timing_cuda_event", side_effect=list(events.values())):
+            collector = OffloadTimingCollector(["L0"], enabled=True)
+
+        collector.record_window_end("L0")
+        assert collector._has_window == {}
+        collector.record_compute_start("L0")
+        collector.record_window_end("L0")
+        collector.record_window_end("L0")
+        collector.record_compute_end("L0")
+        events["window"].record.assert_called_once_with()
+
+        with patch("flextensor.offload_timing.torch.cuda.synchronize"):
+            assert collector._read_pass_snapshot().per_trap[0].compute_ms == pytest.approx(0.4)
+
+    def test_compute_end_records_window_when_no_join_came_first(self) -> None:
+        events = {name: MagicMock(name=name) for name in ("t0", "t1", "c0", "c1", "w0", "w1", "window")}
+        with patch("flextensor.offload_timing._make_timing_cuda_event", side_effect=list(events.values())):
+            collector = OffloadTimingCollector(["L0"], enabled=True)
+
+        events["c0"].elapsed_time.return_value = 1.2
+        collector.record_compute_start("L0")
+        collector.record_compute_end("L0")
+        collector.record_window_end("L0")
+        events["window"].record.assert_called_once_with()
+
+        with patch("flextensor.offload_timing.torch.cuda.synchronize"):
+            collector._read_pass_snapshot()
+        events["c0"].elapsed_time.assert_called_once_with(events["window"])
+
+    def test_replay_after_preserving_flush_reads_window_end(self) -> None:
+        events = {name: MagicMock(name=name) for name in ("t0", "t1", "c0", "c1", "w0", "w1", "window")}
+        events["c0"].elapsed_time.side_effect = lambda end: 0.4 if end is events["window"] else 1.2
+        with patch("flextensor.offload_timing._make_timing_cuda_event", side_effect=list(events.values())):
+            collector = OffloadTimingCollector(["L0"], enabled=True)
+
+        collector.on_pass_start()
+        collector.record_compute_start("L0")
+        collector.record_window_end("L0")
+        collector.record_compute_end("L0")
+        collector._pass_was_captured = True
+
+        with patch("flextensor.offload_timing.torch.cuda.synchronize"):
+            assert collector.flush_pending_eager_pass(preserve_replay_state=True)
+            assert collector._read_pass_snapshot().per_trap[0].compute_ms == pytest.approx(0.4)
 
 
 class TestOnPassStartCaptureBranch:

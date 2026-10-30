@@ -396,6 +396,8 @@ class OffloadTimingCollector:
         self._compute_end: dict[str, torch.cuda.Event] = {}
         self._wait_start: dict[str, torch.cuda.Event] = {}
         self._wait_end: dict[str, torch.cuda.Event] = {}
+        self._window_end: dict[str, torch.cuda.Event] = {}
+        self._has_window: dict[str, bool] = {}
         self._has_wait: dict[str, bool] = {}
         self._has_transfer: dict[str, bool] = {}
         self._has_compute: dict[str, bool] = {}
@@ -435,6 +437,9 @@ class OffloadTimingCollector:
                 external=self._external_events,
             )
             self._wait_end[label] = _make_timing_cuda_event(
+                external=self._external_events,
+            )
+            self._window_end[label] = _make_timing_cuda_event(
                 external=self._external_events,
             )
 
@@ -483,12 +488,29 @@ class OffloadTimingCollector:
         if label in self._label_set:
             self._compute_start[label].record()
             self._has_compute[label] = False
+            self._has_window[label] = False
+            self._mark_captured_if_recording_under_capture()
+
+    def record_window_end(self, label: str) -> None:
+        """Mark where ``label``'s compute first waits for the transfer stream.
+
+        Transfers cannot hide behind compute after that join, so the compute
+        column always reads this event, never ``record_compute_end``. Only the
+        first mark after ``record_compute_start`` counts; ``record_compute_end``
+        marks the window itself when no join came first.
+        """
+        if label in self._label_set and self._has_window.get(label) is False:
+            self._window_end[label].record()
+            self._has_window[label] = True
             self._mark_captured_if_recording_under_capture()
 
     def record_compute_end(self, label: str) -> None:
         if label in self._label_set:
             self._compute_end[label].record()
             self._has_compute[label] = True
+            # Eager passes never join mid-layer; recording here keeps the window
+            # event recorded before any captured pass is read back.
+            self.record_window_end(label)
             self._mark_captured_if_recording_under_capture()
 
     def record_wait_start(self, label: str) -> None:
@@ -614,6 +636,7 @@ class OffloadTimingCollector:
         self._has_wait.clear()
         self._has_transfer.clear()
         self._has_compute.clear()
+        self._has_window.clear()
         self._pass_active = False
         self._pass_was_captured = False
 
@@ -705,7 +728,7 @@ class OffloadTimingCollector:
                 wait_ms = self._wait_start[label].elapsed_time(self._wait_end[label])
 
             if self._has_compute.get(label, False):
-                compute_ms = self._compute_start[label].elapsed_time(self._compute_end[label])
+                compute_ms = self._compute_start[label].elapsed_time(self._window_end[label])
 
             records.append(
                 TrapTimingRecord(
@@ -747,6 +770,7 @@ class OffloadTimingCollector:
         self._has_wait.clear()
         self._has_transfer.clear()
         self._has_compute.clear()
+        self._has_window.clear()
         self._pass_active = False
         self._pass_was_captured = False
 

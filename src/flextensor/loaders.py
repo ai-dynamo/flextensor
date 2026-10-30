@@ -1531,6 +1531,12 @@ class PreallocatedLoader(Loader):
         self.allocation_controller = allocation_controller
         self.offload_timing_collector = offload_timing_collector or OffloadTimingCollector(enabled=False)
         self.piecewise_prefetch_policy = piecewise_prefetch_policy or PiecewisePrefetchPolicy()
+        self._active_label: str | None = None
+
+    def _record_window_end(self) -> None:
+        label = getattr(self, "_active_label", None)
+        if label is not None:
+            self.offload_timing_collector.record_window_end(label)
 
     @abstractmethod
     def preload(self) -> None:
@@ -1833,6 +1839,7 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
     def enter(self, label: str) -> None:
         tc = self.offload_timing_collector
         pp = self.piecewise_prefetch_policy
+        self._active_label = label
 
         if label == self.first_layer_label or self._memory_claim_pending:
             recovering = self._transfer_runtime.is_active
@@ -1884,6 +1891,7 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
         # Record compute_end BEFORE the wait so compute_ms reflects
         # pure forward work, not forward + stall.
         tc.record_compute_end(label)
+        self._active_label = None
 
         ticket = self.scheduled_transfers.get(label)
         if ticket is not None:
@@ -1949,6 +1957,7 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
         except PiecewisePrefetchPolicyError as exc:
             policy_error = exc
 
+        self._record_window_end()
         self._transfer_runtime.join()
         self.scheduled_transfers.clear()
 
@@ -2040,6 +2049,7 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
     def enter(self, label: str) -> None:
         tc = self.offload_timing_collector
         pp = self.piecewise_prefetch_policy
+        self._active_label = label
 
         if label == self.first_layer_label or self._memory_claim_pending:
             recovering = self._transfer_runtime.is_active
@@ -2122,6 +2132,7 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         # Record compute_end BEFORE the join so compute_ms reflects
         # pure forward work, not forward + stall.
         tc.record_compute_end(label)
+        self._active_label = None
 
         slots = self._compute_to_block_ids.get(label)
         if self._transfer_runtime.is_active and slots:
@@ -2175,6 +2186,7 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         except PiecewisePrefetchPolicyError as exc:
             policy_error = exc
 
+        self._record_window_end()
         self._transfer_runtime.join()
         self.scheduled_transfers.clear()
 
