@@ -54,6 +54,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - Fix strategy replan under CUDA graphs: it no longer counts the wait at a piecewise graph boundary inside a trap
   as compute time. The compute column of the offload-timing table now ends at that boundary, so it can be lower than
   before for such traps.
+- Fix overstated host-to-device transfer times measured during profiling for small and medium tensors, which made
+  offload plans treat these weights as slower to load than they are. Profiles saved before upgrading keep the old
+  times; regenerate them to plan with the corrected ones.
 
 ## [0.5.0] — 2026-10-12
 

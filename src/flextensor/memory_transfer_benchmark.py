@@ -7,12 +7,11 @@ either through live GPU benchmarking or extraction from layer statistics.
 """
 
 import gc
+import statistics
 
 import torch
 
 from .collectors import LayerStatistics, extract_memory_transfers_from_layer_stats  # noqa: F401
-from .tensor_processors import BenchmarkTensorProcessor
-from .utils import calculate_tensor_size
 
 
 def _format_human_size(size_bytes: int) -> str:
@@ -59,9 +58,10 @@ def format_memory_transfer_table(memory_stats: dict[int, float]) -> str:
 def benchmark_memory_transfers(
     layer_stats: list[LayerStatistics],
     device_gpu: torch.device,
-    max_depth: int = 4,
+    max_depth: int | None = None,
     max_size_bytes: int = 4 * 1024 * 1024 * 1024,
     pin_memory: bool = True,
+    min_size_bytes: int = 1024 * 1024,
 ) -> dict[int, float]:
     """
     Benchmark memory transfer speeds for different tensor sizes.
@@ -72,9 +72,15 @@ def benchmark_memory_transfers(
     Args:
         layer_stats: List of layer statistics to determine max tensor size.
         device_gpu: Target GPU device for transfers.
-        max_depth: Number of power-of-2 divisions to benchmark (default 4).
+        max_depth: Maximum number of sizes halved from the largest layer; ``None``
+            (default) halves down to ``min_size_bytes``.
         max_size_bytes: Maximum single tensor size to benchmark (default 4GB).
         pin_memory: Whether to use pinned memory for transfers (default True).
+        min_size_bytes: Smallest size to benchmark (default 1 MiB), added as the
+            last point. Partial and compressed blocks are often far below the
+            largest layer, and interpolation below the smallest point is
+            extrapolation. A halved size less than 1.5x above it is replaced by
+            it, so the two smallest points are always at least 1.5x apart.
 
     Returns:
         Dictionary mapping tensor size (bytes) to transfer time (ms).
@@ -95,35 +101,56 @@ def benchmark_memory_transfers(
     # Determine tensor sizes to benchmark (in bytes, aligned to element size)
     base_size = min(max_layer_size_bytes, max_size_bytes_aligned)
     base_size_aligned = (base_size // element_size) * element_size
-    tensor_sizes_bytes = [
-        (int(base_size_aligned / (2**depth)) // element_size) * element_size for depth in range(max_depth)
-    ]
+    tensor_sizes_bytes = []
+    depth = 0
+    while max_depth is None or depth < max_depth:
+        size = (int(base_size_aligned / (2**depth)) // element_size) * element_size
+        if size <= 0 or (depth > 0 and size < min_size_bytes):
+            break
+        tensor_sizes_bytes.append(size)
+        depth += 1
+    floor = (min_size_bytes // element_size) * element_size
+    if tensor_sizes_bytes and floor > 0 and tensor_sizes_bytes[-1] > floor:
+        # Two points closer than 1.5x make the slope below the floor timing noise.
+        if tensor_sizes_bytes[-1] >= 1.5 * floor:
+            tensor_sizes_bytes.append(floor)
+        elif len(tensor_sizes_bytes) > 1:
+            tensor_sizes_bytes[-1] = floor
 
-    # Benchmark each size
+    # Every size is a slice of one source and one destination, like offloaded
+    # weights and their resident blocks. Fresh buffers per size, allocated after
+    # the larger ones were freed, doubled the small-copy times on GB200.
     memory_transfers: dict[int, float] = {}
-    benchmark_tensor_processor = BenchmarkTensorProcessor(device_gpu=device_gpu)
-
-    for tensor_size_bytes in tensor_sizes_bytes:
-        if tensor_size_bytes <= 0:
-            continue
-        # Convert bytes to number of elements
-        num_elements = tensor_size_bytes // element_size
-        if num_elements <= 0:
-            continue
-        tensor_cpu = torch.rand(num_elements, dtype=tensor_dtype, device="cpu", pin_memory=pin_memory)
-        new_tensor = benchmark_tensor_processor.process(tensor_cpu)
-        transfer_time = benchmark_tensor_processor.get_results()["tensor_statistics_map"][id(new_tensor)].load_time_ms
-        # Store with actual byte size as key (calculated from tensor properties)
-        actual_size_bytes = calculate_tensor_size(tensor_cpu)
-        memory_transfers[actual_size_bytes] = transfer_time
-
-        # Release memory
-        benchmark_tensor_processor.tensors_map.clear()
-        del tensor_cpu
+    if not tensor_sizes_bytes:
+        return memory_transfers
+    source = torch.rand(tensor_sizes_bytes[0] // element_size, dtype=tensor_dtype, device="cpu", pin_memory=pin_memory)
+    destination = torch.empty_like(source, device=device_gpu)
+    try:
+        for tensor_size_bytes in tensor_sizes_bytes:
+            num_elements = tensor_size_bytes // element_size
+            memory_transfers[num_elements * element_size] = _time_copy(
+                destination[:num_elements], source[:num_elements]
+            )
+    finally:
+        del source, destination
         gc.collect()
         torch._C._host_emptyCache()  # type: ignore[attr-defined, unused-ignore]  # noqa: SLF001  # private API, name varies by torch version
 
-    torch._C._host_emptyCache()  # type: ignore[attr-defined, unused-ignore]  # noqa: SLF001  # private API, name varies by torch version
-    gc.collect()
-
     return memory_transfers
+
+
+def _time_copy(destination: torch.Tensor, source: torch.Tensor, warmup: int = 5, iterations: int = 10) -> float:
+    """Median host-to-device copy time in ms, timed like ``BenchmarkTensorProcessor``."""
+    for _ in range(warmup):
+        destination.copy_(source, non_blocking=True)
+        torch.cuda.synchronize(destination.device)
+    samples = []
+    for _ in range(iterations):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        destination.copy_(source, non_blocking=True)
+        end.record()
+        torch.cuda.synchronize(destination.device)
+        samples.append(start.elapsed_time(end))
+    return float(statistics.median(samples))

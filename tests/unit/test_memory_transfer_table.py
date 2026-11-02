@@ -1,8 +1,106 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for format_memory_transfer_table."""
+"""Unit tests for format_memory_transfer_table and the benchmarked sizes."""
 
-from flextensor.memory_transfer_benchmark import format_memory_transfer_table
+import itertools
+import math
+
+import pytest
+import torch
+
+from flextensor import memory_transfer_benchmark
+from flextensor.collectors import LayerStatistics, TensorStatistics
+from flextensor.memory_transfer_benchmark import benchmark_memory_transfers, format_memory_transfer_table
+
+_MIB = 1 << 20
+
+
+def _benchmark(
+    monkeypatch: pytest.MonkeyPatch, layer_bytes: int, **kwargs: int | None
+) -> tuple[dict[int, float], list[tuple[torch.Tensor, torch.Tensor]]]:
+    copies: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def fake_time_copy(destination: torch.Tensor, source: torch.Tensor) -> float:
+        copies.append((destination, source))
+        return source.numel() * source.element_size() / _MIB
+
+    monkeypatch.setattr(memory_transfer_benchmark, "_time_copy", fake_time_copy)
+    layer = LayerStatistics(
+        label="l0",
+        tensors=[TensorStatistics(tensor_id=0, name="w", size_bytes=layer_bytes, load_time_ms=0.0)],
+        duration=1.0,
+    )
+    stats = benchmark_memory_transfers([layer], torch.device("cpu"), pin_memory=False, **kwargs)
+    return stats, copies
+
+
+def _benchmarked_sizes(monkeypatch: pytest.MonkeyPatch, layer_bytes: int, **kwargs: int | None) -> list[int]:
+    return sorted(_benchmark(monkeypatch, layer_bytes, **kwargs)[0], reverse=True)
+
+
+class TestBenchmarkedSizes:
+    """Which sizes benchmark_memory_transfers measures."""
+
+    def test_halves_down_to_one_mib_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert _benchmarked_sizes(monkeypatch, 32 * _MIB) == [s * _MIB for s in (32, 16, 8, 4, 2, 1)]
+
+    def test_floor_is_added_when_halving_skips_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert _benchmarked_sizes(monkeypatch, 3 * _MIB) == [3 * _MIB, 3 * _MIB // 2, _MIB]
+
+    def test_max_depth_caps_the_halving_and_keeps_the_floor(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert _benchmarked_sizes(monkeypatch, 32 * _MIB, max_depth=4) == [s * _MIB for s in (32, 16, 8, 4, 1)]
+
+    def test_halved_size_just_above_the_floor_is_replaced_by_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sizes = _benchmarked_sizes(monkeypatch, 16 * _MIB + 8 * 1024)
+        assert sizes[-1] == _MIB
+        assert all(larger >= 1.5 * smaller for larger, smaller in itertools.pairwise(sizes))
+
+    def test_layer_below_the_floor_keeps_one_point(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert _benchmarked_sizes(monkeypatch, _MIB // 2) == [_MIB // 2]
+
+    def test_every_size_slices_one_source_and_destination(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stats, copies = _benchmark(monkeypatch, 8 * _MIB, max_depth=3)
+        assert len(copies) == len(stats) == 4
+        assert len({source.untyped_storage().data_ptr() for _, source in copies}) == 1
+        assert len({destination.untyped_storage().data_ptr() for destination, _ in copies}) == 1
+        assert stats == {s * _MIB: float(s) for s in (8, 4, 2, 1)}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA support")
+def test_time_copy_copies_pinned_host_to_gpu_and_returns_duration() -> None:
+    source = torch.rand(_MIB // 4, pin_memory=True)
+    destination = torch.empty_like(source, device=torch.device("cuda"))
+
+    duration = memory_transfer_benchmark._time_copy(destination, source)
+
+    assert torch.equal(destination.cpu(), source)
+    assert math.isfinite(duration)
+    assert duration > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA support")
+def test_source_is_pinned_cpu_under_cuda_default_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    sources: list[torch.Tensor] = []
+    time_copy = memory_transfer_benchmark._time_copy
+
+    def spy_time_copy(destination: torch.Tensor, source: torch.Tensor) -> float:
+        sources.append(source)
+        return time_copy(destination, source)
+
+    monkeypatch.setattr(memory_transfer_benchmark, "_time_copy", spy_time_copy)
+    layer = LayerStatistics(
+        label="l0",
+        tensors=[TensorStatistics(tensor_id=0, name="w", size_bytes=2 * _MIB, load_time_ms=0.0)],
+        duration=1.0,
+    )
+
+    with torch.device("cuda"):
+        stats = benchmark_memory_transfers([layer], torch.device("cuda"), pin_memory=True)
+
+    assert len(stats) == len(sources) == 2
+    for source in sources:
+        assert source.device.type == "cpu"
+        assert source.is_pinned()
 
 
 class TestFormatMemoryTransferTable:

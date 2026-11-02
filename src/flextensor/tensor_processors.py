@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import collections
+import functools
 import inspect
 import logging
 import statistics
@@ -981,18 +982,29 @@ class BenchmarkTensorProcessor(TensorProcessor):
 
         if load_time_ms is None:
             transfer_times = []
+            # Offload copies land in preallocated blocks without blocking. Allocating
+            # per copy, or a blocking copy that queues end_event only after the host
+            # wakes up, would be timed as transfer.
+            # Subclasses keep the allocating copy: their in-place copy_ may be unsupported.
+            if type(result_tensor) in (torch.Tensor, torch.nn.Parameter):
+                destination = torch.empty_like(result_tensor, device=self.device_gpu)
+                copy = functools.partial(destination.copy_, result_tensor, non_blocking=True)
+                del destination
+            else:
+                copy = functools.partial(result_tensor.to, device=self.device_gpu, non_blocking=True)
             for _ in range(self.warmup_iterations):
-                result_tensor.to(device=self.device_gpu)
+                copy()
                 torch.cuda.synchronize()
             for _ in range(self.iterations):
                 start_event = torch.cuda.Event(enable_timing=True)
                 end_event = torch.cuda.Event(enable_timing=True)
                 start_event.record()
-                _ = result_tensor.to(device=self.device_gpu)
+                copy()
                 end_event.record()
                 torch.cuda.synchronize()
                 duration = start_event.elapsed_time(end_event)
                 transfer_times.append(duration)
+            del copy
             load_time_ms = float(statistics.median(transfer_times))
             self.cache_results[key] = load_time_ms
 
