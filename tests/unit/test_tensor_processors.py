@@ -1188,53 +1188,6 @@ class TestPreserveParameterType:
             "this would break id()-based tensor tracking"
         )
 
-    def test_force_update_creates_new_parameter(self):
-        """When force_update_nn_parameters=True, a new nn.Parameter is created.
-
-        This intentionally breaks identity — use when building an independent
-        model copy where parameters should not be shared.
-        """
-        original = nn.Parameter(torch.randn(4, 4))
-        new_data = torch.randn(4, 4)
-        original_id = id(original)
-
-        result = preserve_parameter_type(original, new_data, force_update=True)
-
-        assert isinstance(result, nn.Parameter), "Result should be nn.Parameter"
-        assert id(result) != original_id, "Should create a new Parameter object"
-        assert torch.equal(result.data, new_data), "Data should match new_data"
-
-    def test_force_update_preserves_requires_grad(self):
-        """force_update_nn_parameters=True should still preserve requires_grad."""
-
-        param_grad = nn.Parameter(torch.randn(3, 3), requires_grad=True)
-        param_no_grad = nn.Parameter(torch.randn(3, 3), requires_grad=False)
-        new_data = torch.randn(3, 3)
-
-        result_grad = preserve_parameter_type(param_grad, new_data.clone(), force_update=True)
-        result_no_grad = preserve_parameter_type(param_no_grad, new_data.clone(), force_update=True)
-
-        assert result_grad.requires_grad is True
-        assert result_no_grad.requires_grad is False
-
-    def test_force_update_through_apply_creates_new_parameters(self):
-        """End-to-end: force_update_nn_parameters=True creates new Parameters via _apply_on."""
-
-        class ModelWithParameter(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.param = nn.Parameter(torch.randn(5, 5))
-
-        model = ModelWithParameter()
-        original_id = id(model.param)
-
-        # Clone processor with force_update — should create new Parameter objects
-        processor = _CloneProcessor(force_update_nn_parameters=True)
-        processor.apply(model)
-
-        assert isinstance(model.param, nn.Parameter), "Should still be nn.Parameter"
-        assert id(model.param) != original_id, "Should be a new Parameter object"
-
 
 class TestUnwrapCompiledModule:
     """``_unwrap_compiled_module`` must follow Dynamo's OptimizedModule contract."""
@@ -1286,100 +1239,6 @@ class TestUnwrapCompiledModule:
         _CloneProcessor().apply(compiled)
         assert isinstance(inner.scale_shift_table, nn.Parameter)
         assert id(inner.scale_shift_table) == original_id
-
-
-class TestParameterFactory:
-    """Test the parameter_factory hook in preserve_parameter_type and process_and_preserve."""
-
-    def test_default_behavior_unchanged_without_factory(self):
-        """Without a factory, force_update uses the default type(original)(...) path."""
-        original = nn.Parameter(torch.randn(4, 4))
-        new_data = torch.randn(4, 4)
-
-        result = preserve_parameter_type(original, new_data, force_update=True)
-
-        assert isinstance(result, nn.Parameter)
-        assert id(result) != id(original)
-        assert torch.equal(result.data, new_data)
-
-    def test_factory_called_on_force_update(self):
-        """When force_update=True and a factory is provided, the factory constructs the parameter."""
-
-        class CustomParam(nn.Parameter):
-            def __new__(cls, data, requires_grad=True, label="default"):
-                instance = super().__new__(cls, data, requires_grad=requires_grad)
-                instance.label = label
-                return instance
-
-        original = CustomParam(torch.randn(3, 3), label="custom")
-        new_data = torch.randn(3, 3)
-
-        def factory(orig: nn.Parameter, data: torch.Tensor) -> nn.Parameter:
-            return CustomParam(data, requires_grad=orig.requires_grad, label=orig.label)
-
-        result = preserve_parameter_type(original, new_data, force_update=True, parameter_factory=factory)
-
-        assert isinstance(result, CustomParam), "Factory should produce a CustomParam"
-        assert result.label == "custom", "Factory should preserve custom attributes"
-        assert torch.equal(result.data, new_data)
-        assert id(result) != id(original)
-
-    def test_factory_ignored_when_force_update_false(self):
-        """When force_update=False, the factory is never called — in-place update is used."""
-        original = nn.Parameter(torch.randn(4, 4))
-        new_data = torch.randn(4, 4)
-        original_id = id(original)
-
-        def factory(orig, data):
-            raise AssertionError("Factory should not be called when force_update=False")
-
-        result = preserve_parameter_type(original, new_data, force_update=False, parameter_factory=factory)
-
-        assert id(result) == original_id, "Should update in-place, preserving identity"
-        assert torch.equal(result.data, new_data)
-
-    def test_factory_via_process_and_preserve(self):
-        """End-to-end: process_and_preserve forwards the factory to preserve_parameter_type."""
-
-        class CustomParam(nn.Parameter):
-            def __new__(cls, data, requires_grad=True, tag=""):
-                instance = super().__new__(cls, data, requires_grad=requires_grad)
-                instance.tag = tag
-                return instance
-
-        factory_calls = []
-
-        def factory(orig: nn.Parameter, data: torch.Tensor) -> nn.Parameter:
-            factory_calls.append(orig)
-            return CustomParam(data, requires_grad=orig.requires_grad, tag=orig.tag)
-
-        original = CustomParam(torch.randn(3, 3), tag="test")
-
-        processor = _CloneProcessor(force_update_nn_parameters=True)
-        ctx = ProcessingContext(processor)
-
-        result = ctx.process_and_preserve(original, parameter_factory=factory)
-
-        assert len(factory_calls) == 1, "Factory should have been called once"
-        assert isinstance(result, CustomParam), "Result should be CustomParam"
-        assert result.tag == "test", "Factory should preserve the tag"
-        assert id(result) != id(original), "Should be a new object (force_update=True)"
-
-    def test_factory_not_called_via_process_and_preserve_inplace(self):
-        """process_and_preserve with force_update=False should not invoke the factory."""
-
-        def factory(orig, data):
-            raise AssertionError("Factory should not be called for in-place update")
-
-        original = nn.Parameter(torch.randn(3, 3))
-        original_id = id(original)
-
-        processor = _CloneProcessor(force_update_nn_parameters=False)
-        ctx = ProcessingContext(processor)
-
-        result = ctx.process_and_preserve(original, parameter_factory=factory)
-
-        assert id(result) == original_id, "Should update in-place"
 
 
 class TestTypeHandlerSystem:
@@ -2276,41 +2135,6 @@ class TestDocstringExamples:
 
         assert isinstance(model.weight, nn.Parameter), "Parameter type should be preserved"
         assert id(model.weight) == original_id, "Parameter identity should be preserved (in-place update)"
-
-    # --- ctx.process_and_preserve(parameter_factory=...) example ---
-
-    def test_process_and_preserve_example_with_factory(self):
-        """The factory docstring example reconstructs a Parameter subclass via custom factory."""
-
-        class CustomParam(nn.Parameter):
-            def __new__(cls, data, requires_grad=True, partitions=None):
-                instance = super().__new__(cls, data, requires_grad=requires_grad)
-                instance.partitions = partitions or {}
-                return instance
-
-        class CustomParamHandler:
-            def can_handle(self, value):
-                return isinstance(value, CustomParam)
-
-            def process_attribute(self, value, ctx):
-                return ctx.process_and_preserve(value, parameter_factory=self._create)
-
-            def _create(self, original, new_data):
-                return CustomParam(new_data, requires_grad=original.requires_grad, partitions=original.partitions)
-
-        class ModelWithCustomParam(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.weight = CustomParam(torch.randn(3, 3), partitions={"a": 1, "b": 2})
-
-        model = ModelWithCustomParam()
-
-        processor = _CloneProcessor(force_update_nn_parameters=True)
-        processor.register_type_handler(CustomParamHandler())
-        processor.apply(model)
-
-        assert isinstance(model.weight, CustomParam), "Subclass type should be preserved"
-        assert model.weight.partitions == {"a": 1, "b": 2}, "Custom attributes should be preserved"
 
     # --- ctx.dispatch() example: NamedTupleHandler ---
 

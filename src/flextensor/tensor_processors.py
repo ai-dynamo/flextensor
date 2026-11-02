@@ -24,55 +24,22 @@ _UNMAPPED_GPU_MOVE_SAFETY_BYTES = 16 * 1024**2
 # ---------------------------------------------------------------------------
 
 
-ParameterFactory = Callable[[torch.nn.Parameter, torch.Tensor], torch.nn.Parameter]
-"""Callable that creates a new ``nn.Parameter`` (or subclass) from the original and new data.
-
-Used by :func:`preserve_parameter_type` and
-:meth:`ProcessingContext.process_and_preserve` to let custom
-:class:`TypeHandler` implementations control how ``nn.Parameter`` subclasses
-with exotic constructors are reconstructed during ``force_update``.
-
-The callable receives:
-
-- **original** — the original ``nn.Parameter`` (or subclass) before processing.
-- **new_data** — the processed tensor data to wrap.
-
-It must return a new ``nn.Parameter`` (or subclass) instance.
-"""
-
-
 def preserve_parameter_type(
     original_value: object,
     new_value: object,
-    force_update: bool = False,
-    parameter_factory: ParameterFactory | None = None,
 ) -> object:
     """Preserve ``nn.Parameter`` wrapper when tensor processing strips it.
 
     Operations like ``tensor.to()`` or ``tensor.pin_memory()`` return a plain
     ``torch.Tensor``, stripping the ``nn.Parameter`` wrapper.
 
-    By default the existing Parameter's ``.data`` is updated in-place,
+    The existing Parameter's ``.data`` is updated in-place,
     preserving object identity — critical for id()-based tracking in
     ``tensors_map``, ``traced_tensors``, and processor caches.
-
-    When *force_update* is ``True``, a new ``nn.Parameter`` is created instead.
-    Use this when building an independent copy of a model where identity should
-    intentionally differ (e.g. creating a separate profile model).
-
-    When *force_update* is ``True`` and *parameter_factory* is provided, the
-    factory is used to construct the new parameter instead of the default
-    ``type(original)(new_data, requires_grad=...)``.  This allows
-    ``nn.Parameter`` subclasses with incompatible constructors to be
-    reconstructed correctly.
 
     Args:
         original_value: The original value before processing.
         new_value: The processed value.
-        force_update: If True, create a new Parameter instead of updating in-place.
-        parameter_factory: Optional callable ``(original, new_data) -> nn.Parameter``
-            used to construct the new parameter when *force_update* is True.
-            Ignored when *force_update* is False.
 
     Returns:
         The value with ``Parameter`` wrapper preserved if applicable.
@@ -82,11 +49,6 @@ def preserve_parameter_type(
         and isinstance(new_value, torch.Tensor)
         and not isinstance(new_value, torch.nn.Parameter)
     ):
-        if force_update:
-            if parameter_factory is not None:
-                return parameter_factory(original_value, new_value)
-            param_type = type(original_value)
-            return param_type(new_value, requires_grad=original_value.requires_grad)
         original_value.data = new_value
         return original_value
     return new_value
@@ -189,7 +151,6 @@ class ProcessingContext:
     def process_and_preserve(
         self,
         value: object,
-        parameter_factory: ParameterFactory | None = None,
     ) -> object:
         """Process a value and preserve ``nn.Parameter`` type.
 
@@ -199,18 +160,12 @@ class ProcessingContext:
 
         Args:
             value: The value to process (typically ``torch.Tensor`` or ``nn.Parameter``).
-            parameter_factory: Optional callable ``(original, new_data) -> nn.Parameter``
-                used to construct the new parameter when ``force_update`` is enabled
-                on the processor.  Allows ``nn.Parameter`` subclasses with incompatible
-                constructors to be reconstructed correctly.  Ignored when the processor
-                updates parameters in-place.
 
         Returns:
             The processed value with ``Parameter`` wrapper preserved.
 
         Examples:
-            Most handlers simply call this without a factory — Parameter
-            preservation is handled automatically::
+            Parameter identity is preserved automatically::
 
                 class MyTensorHandler:
                     def can_handle(self, value):
@@ -218,26 +173,9 @@ class ProcessingContext:
 
                     def process_attribute(self, value, ctx):
                         return ctx.process_and_preserve(value)
-
-            A handler for an ``nn.Parameter`` subclass with an exotic
-            constructor can pass a factory to control reconstruction::
-
-                class SharedWeightHandler:
-                    def can_handle(self, value):
-                        return hasattr(value, "partitions")
-
-                    def process_attribute(self, value, ctx):
-                        return ctx.process_and_preserve(
-                            value, parameter_factory=self._create
-                        )
-
-                    def _create(self, original, new_data):
-                        return type(original)(
-                            new_data, partitions=original.partitions
-                        )
         """
         new_value = self._processor.process(value)
-        return preserve_parameter_type(value, new_value, self._processor.force_update_nn_parameters, parameter_factory)
+        return preserve_parameter_type(value, new_value)
 
     def dispatch(self, value: object) -> object:
         """Process a value through the full handler chain.
@@ -451,13 +389,11 @@ class TensorProcessor:
         update_attributes: bool = True,
         recursive: bool = True,
         process_dict: bool = True,
-        force_update_nn_parameters: bool = False,
         type_handlers: list[TypeHandler] | None = None,
     ):
         self.update_attributes = update_attributes
         self.recursive = recursive
         self.process_dict = process_dict
-        self.force_update_nn_parameters = force_update_nn_parameters
         self._custom_type_handlers: list[TypeHandler] = list(type_handlers or [])
         # Cycle/dup guard: OptimizedModule._orig_mod re-exposes the original
         # model as a child, producing self-references during recursion.  Also
@@ -788,7 +724,7 @@ class TensorReplacementProcessor(TensorProcessor):
         tensor_id_mapping: dict[int, torch.Tensor],
         update_nn_parameters: bool = True,
         *,
-        parameter_factory: ParameterFactory | None = None,
+        parameter_factory: Callable[[torch.nn.Parameter, torch.Tensor], torch.nn.Parameter] | None = None,
     ) -> None:
         super().__init__()
         self.tensor_id_mapping = tensor_id_mapping
@@ -798,6 +734,24 @@ class TensorReplacementProcessor(TensorProcessor):
 
     def cleanup(self) -> None:
         self.cache = {}
+
+    def _materialize_meta_parameter(self, src: torch.nn.Parameter, mapped: torch.Tensor) -> torch.nn.Parameter:
+        """Materialize a meta parameter while preserving its subtype and metadata.
+
+        Args:
+            src: Meta parameter defining the subtype, attributes, and grad flag.
+            mapped: Replacement tensor data.
+
+        Returns:
+            A materialized parameter, using the custom factory when provided.
+        """
+        data = mapped.detach() if isinstance(mapped, torch.nn.Parameter) else mapped
+        if self.parameter_factory is not None:
+            return self.parameter_factory(src, data)
+        # Constructors such as vLLM's require metadata beyond data.
+        parameter = torch.nn.Parameter.__new__(type(src), data, requires_grad=src.requires_grad)
+        parameter.__dict__.update(src.__dict__)
+        return parameter
 
     def process(self, src: object) -> object:
         if not isinstance(src, torch.Tensor):
@@ -812,14 +766,7 @@ class TensorReplacementProcessor(TensorProcessor):
         new_tensor = self.tensor_id_mapping[src_tensor_id]
         if src.is_meta:
             if isinstance(src, torch.nn.parameter.Parameter):
-                # Unwrap a mapped Parameter so the source subtype and grad flag win.
-                new_data = new_tensor.detach() if isinstance(new_tensor, torch.nn.Parameter) else new_tensor
-                if self.parameter_factory is not None:
-                    new_tensor = self.parameter_factory(src, new_data)
-                else:
-                    # Constructors such as vLLM's require metadata beyond data.
-                    new_tensor = torch.nn.Parameter.__new__(type(src), new_data, requires_grad=src.requires_grad)
-                    new_tensor.__dict__.update(src.__dict__)
+                new_tensor = self._materialize_meta_parameter(src, new_tensor)
         elif isinstance(src, torch.nn.parameter.Parameter):
             if self.update_nn_parameters:
                 src.data = new_tensor
