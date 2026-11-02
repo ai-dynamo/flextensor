@@ -796,6 +796,10 @@ class OffloadManager:
             RuntimeError: If tensor manager is not initialized or no profile data exists.
             ValueError: If no directory is provided and config.profile_storage_dir is not set,
                 or if config.profile_read_only is True.
+            ProfileNotDurableError: If ``profile.json`` was replaced but syncing its directory
+                failed. The new profile is in place but may not survive a power loss.
+            OSError: If the save fails before ``profile.json`` is replaced; the previous file
+                is unchanged.
         """
         if self.config.profile_read_only:
             raise ValueError(
@@ -2989,6 +2993,12 @@ def save_profile(profile_directory: str | None = None, name: str = DEFAULT_MANAG
         profile_directory: Directory to save profile to.
             If None, uses config.profile_storage_dir.
         name: Name for the offload manager. Defaults to DEFAULT_MANAGER_NAME.
+
+    Raises:
+        ProfileNotDurableError: If ``profile.json`` was replaced but syncing its directory
+            failed. The new profile is in place but may not survive a power loss.
+        OSError: If the save fails before ``profile.json`` is replaced; the previous file
+            is unchanged.
     """
     om = get_offload_manager(name)
     om.save_profile(profile_directory)

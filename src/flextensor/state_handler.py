@@ -1456,6 +1456,11 @@ class TensorManagerStateHandler:
         Args:
             file_path: Path to the file to save the state to.
             state: The TensorManagerState to save.
+
+        Raises:
+            ProfileNotDurableError: If the file was replaced but syncing its
+                directory failed.
+            OSError: If the save fails before the file is replaced.
         """
         state_dict = state.to_dict()
         atomic_write_json(file_path, state_dict)

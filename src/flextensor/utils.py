@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import errno
 import json
 import logging
 import math
+import os
 import pathlib
 import re
-import tempfile
+import secrets
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -23,6 +25,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PACKED_TENSOR_ALIGNMENT_BYTES = 128
 
 __all__ = [
+    "ProfileNotDurableError",
     "any_path_matches_pattern",
     "atomic_write_json",
     "calculate_tensor_size",
@@ -406,17 +409,87 @@ def _match_parts(
         return False
 
 
+# Some network and FUSE filesystems reject directory fsync with these codes.
+_UNSUPPORTED_DIRECTORY_FSYNC_ERRNOS = frozenset(
+    code
+    for code in (errno.EINVAL, getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None))
+    if code is not None
+)
+
+
+class ProfileNotDurableError(OSError):
+    """The profile file was replaced, but syncing its directory failed.
+
+    The new file is in place and readers see it, but it may not survive a power
+    loss. Any other ``OSError`` from a profile save leaves the previous file
+    unchanged.
+    """
+
+
+def _fsync_directory(directory: pathlib.Path) -> None:
+    """Flush a directory's entries to disk.
+
+    Skipped on Windows and where the filesystem does not support directory
+    fsync.
+
+    Raises:
+        OSError: If the directory cannot be opened or synced for any other
+            reason, so callers never treat an unsynced entry as durable.
+    """
+    if not hasattr(os, "O_DIRECTORY"):  # Windows cannot open a directory for fsync
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        if e.errno not in _UNSUPPORTED_DIRECTORY_FSYNC_ERRNOS:
+            raise
+        logger.debug("Skipped directory fsync for %s: %s", directory, e)
+
+
+def _make_directories(directory: pathlib.Path) -> list[pathlib.Path]:
+    """Create ``directory`` and its missing parents.
+
+    Returns:
+        The directories that did not exist before, deepest first.
+    """
+    missing: list[pathlib.Path] = []
+    current = directory
+    while not current.exists() and current != current.parent:
+        missing.append(current)
+        current = current.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    return missing
+
+
 def atomic_write_json(file_path: str | pathlib.Path, data: dict[str, Any]) -> None:
     """
-    Write JSON data to a file atomically.
+    Write JSON data to a file atomically and durably.
 
-    The data is first written to a temporary file in the same directory,
-    then atomically renamed to the target path. This ensures the file is
-    never partially written in case of a crash.
+    The data is first written to a temporary file in the same directory and
+    synced to disk, then atomically renamed to the target path, and the
+    directory entry is synced. Directories created for the file are synced
+    into their parents before the write. Readers see either the previous or
+    the new file, never a partial one, and the new file survives a power loss
+    once this function returns.
+
+    The file gets the permissions of a plain ``open()``: ``0o666`` masked by
+    the process umask (``0o644`` under the common ``022`` umask), so other
+    users can read it when the umask allows.
 
     Args:
         file_path: Path to the file to write to.
         data: Dictionary to serialize as JSON.
+
+    Raises:
+        ProfileNotDurableError: If the target was replaced but syncing its
+            directory failed. The new file is in place but may not survive a
+            power loss.
+        OSError: If creating or syncing the directories, writing or renaming
+            fails. The previous file is unchanged.
 
     Example:
         >>> data = {"model": "gpt2", "layers": 12}
@@ -424,20 +497,23 @@ def atomic_write_json(file_path: str | pathlib.Path, data: dict[str, Any]) -> No
     """
     target_path = pathlib.Path(file_path)
 
-    # Create parent directory if it doesn't exist
-    target_path.parent.mkdir(parents=True, exist_ok=True)
+    # A new directory survives a power loss only once its entry in the parent is synced.
+    for directory in _make_directories(target_path.parent):
+        _fsync_directory(directory.parent)
 
-    # Write to temporary file in the same directory (ensures same filesystem for atomic rename)
+    # Write to temporary file in the same directory (ensures same filesystem for atomic rename).
+    # Exclusive open() honours the umask; tempfile would always create the file with mode 0o600.
     tmp_path = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", dir=target_path.parent, prefix=f".{target_path.name}.", suffix=".tmp", delete=False
-        ) as tmp_file:
-            tmp_path = pathlib.Path(tmp_file.name)  # Capture path before potential json.dump error
+        candidate = target_path.parent / f".{target_path.name}.{secrets.token_hex(8)}.tmp"
+        with candidate.open("x", encoding="utf-8") as tmp_file:
+            tmp_path = candidate  # Set only after creation so cleanup never removes another writer's file
             json.dump(data, tmp_file, indent=2)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
 
         # Atomic rename (replaces existing file if present)
-        tmp_path.replace(target_path)
+        candidate.replace(target_path)
         tmp_path = None  # Successfully renamed, no cleanup needed
     finally:
         # Clean up temp file if rename failed or exception occurred
@@ -446,6 +522,13 @@ def atomic_write_json(file_path: str | pathlib.Path, data: dict[str, Any]) -> No
                 tmp_path.unlink()
             except OSError as e:
                 logger.warning("Failed to clean up temp file %s: %s", tmp_path, e)
+
+    try:
+        _fsync_directory(target_path.parent)
+    except OSError as e:
+        raise ProfileNotDurableError(
+            e.errno, f"file replaced, but directory sync failed: {e.strerror}", str(target_path)
+        ) from e
 
 
 def is_dense_layout(tensor: torch.Tensor) -> bool:

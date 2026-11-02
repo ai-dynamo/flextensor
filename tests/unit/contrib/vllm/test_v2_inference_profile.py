@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
+import os
+import stat
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -572,6 +575,35 @@ def test_save_refreshed_profile_replaces_only_copied_durations(profile_module, m
     assert saved.stats[0].tensors[0].load_time_ms == pytest.approx(0.75)
     assert saved.load_strategy["layer"][0].load_time_ms == pytest.approx(0.75)
     assert saved.tensor_id_to_name_map == {7: "layer.weight"}
+
+
+def test_failed_directory_sync_logs_saved_but_not_durable(worker_module, profile_module, monkeypatch, tmp_path) -> None:
+    identity = _single_identity()
+    report = OffloadTimingReport(per_trap=(TrapTimingStats(label="layer", compute_min=2.5),))
+    monkeypatch.setattr(profile_module.flextensor, "collect_offload_timing", lambda: report)
+    real_fsync = os.fsync
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+
+    profile_module.save_refreshed_profile(
+        identity=identity,
+        config=OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False),
+        state=_runtime_state(duration=7.0),
+    )
+
+    profile_file = identity.directory(tmp_path) / "profile.json"
+    warnings = [message for level, message in worker_module._test_logger_records if level == "warning"]
+    assert any(
+        f"refreshed profile saved path={profile_file}, but it may not survive a power loss" in message
+        for message in warnings
+    )
+    assert not any("keeping the previous profile" in message for message in warnings)
+    assert TensorManagerStateHandler.load_from_file(profile_file).stats[0].duration == pytest.approx(2.5)
 
 
 def test_incomplete_report_preserves_previous_profile(profile_module, monkeypatch, tmp_path) -> None:

@@ -21,6 +21,7 @@ from flextensor.contrib.vllm.v2.profile_identity import (
 )
 from flextensor.contrib.vllm.v2.profile_identity import resolve_profile_identity as resolve_profile_identity
 from flextensor.state_handler import TensorManagerState, TensorManagerStateHandler
+from flextensor.utils import ProfileNotDurableError
 
 LOGGER = init_logger("vllm.flextensor.v2.inference_profile")
 TIMING_BATCH_ENV_VAR = "FT_VLLM_TIMING_BATCH"
@@ -165,6 +166,9 @@ def save_refreshed_profile(
         )
         profile_file = identity.directory(config.profile_storage_dir) / PROFILE_FILENAME
         TensorManagerStateHandler.save_to_file(profile_file, refreshed)
+    except ProfileNotDurableError as exc:
+        LOGGER.warning("refreshed profile saved path=%s, but it may not survive a power loss: %s", exc.filename, exc)
+        return
     except Exception as exc:
         LOGGER.warning("profile refresh save failed; keeping the previous profile: %s", exc)
         return

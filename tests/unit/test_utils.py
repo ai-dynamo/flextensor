@@ -3,8 +3,12 @@
 
 """Unit tests for utils module."""
 
+import errno
 import json
 import logging
+import os
+import stat
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,6 +19,7 @@ import torch
 from flextensor import utils
 from flextensor.utils import (
     PartitionedPatterns,
+    ProfileNotDurableError,
     _compile_segment_regex,
     any_path_matches_pattern,
     atomic_write_json,
@@ -230,6 +235,149 @@ class TestAtomicWriteJson:
 
         assert "Failed to clean up temp file" in caplog.text
         assert "Permission denied" in caplog.text
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    @pytest.mark.parametrize(("umask", "expected_mode"), [(0o022, 0o644), (0o027, 0o640), (0o077, 0o600)])
+    def test_file_mode_follows_umask(self, tmp_path: Path, umask: int, expected_mode: int):
+        """New files get the mode of a plain open(), not tempfile's fixed 0o600."""
+        file_path = tmp_path / "test.json"
+
+        previous_umask = os.umask(umask)
+        try:
+            atomic_write_json(file_path, {"key": "value"})
+        finally:
+            os.umask(previous_umask)
+
+        assert stat.S_IMODE(file_path.stat().st_mode) == expected_mode
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+    def test_replacing_private_file_applies_umask_mode(self, tmp_path: Path):
+        """Saving over a 0o600 file written by an older version makes it readable again."""
+        file_path = tmp_path / "test.json"
+        file_path.write_text("{}", encoding="utf-8")
+        file_path.chmod(0o600)
+
+        previous_umask = os.umask(0o022)
+        try:
+            atomic_write_json(file_path, {"version": 2})
+        finally:
+            os.umask(previous_umask)
+
+        assert stat.S_IMODE(file_path.stat().st_mode) == 0o644
+        assert json.loads(file_path.read_text(encoding="utf-8")) == {"version": 2}
+
+    def test_syncs_file_before_rename_and_directory_after(self, tmp_path: Path):
+        """The data reaches disk before the rename publishes it, and the rename itself is synced."""
+        file_path = tmp_path / "test.json"
+        events: list[str] = []
+        real_fsync = os.fsync
+        real_replace = Path.replace
+
+        def fsync(fd: int) -> None:
+            events.append("fsync-directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "fsync-file")
+            real_fsync(fd)
+
+        def replace(self: Path, target: Path) -> Path:
+            events.append("replace")
+            return real_replace(self, target)
+
+        with patch.object(os, "fsync", fsync), patch.object(Path, "replace", replace):
+            atomic_write_json(file_path, {"key": "value"})
+
+        expected = ["fsync-file", "replace"]
+        if hasattr(os, "O_DIRECTORY"):
+            expected.append("fsync-directory")
+        assert events == expected
+
+    @pytest.mark.parametrize("code", [errno.EINVAL, errno.ENOTSUP])
+    def test_unsupported_directory_sync_is_skipped(self, tmp_path: Path, caplog: pytest.LogCaptureFixture, code: int):
+        """Filesystems that reject directory fsync still get the file written."""
+        file_path = tmp_path / "test.json"
+        real_fsync = os.fsync
+
+        def fsync(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(code, os.strerror(code))
+            real_fsync(fd)
+
+        with patch.object(os, "fsync", fsync), caplog.at_level(logging.DEBUG, logger="flextensor.utils"):
+            atomic_write_json(file_path, {"key": "value"})
+
+        assert json.loads(file_path.read_text(encoding="utf-8")) == {"key": "value"}
+        if hasattr(os, "O_DIRECTORY"):
+            assert "Skipped directory fsync" in caplog.text
+
+    @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="directory fsync is POSIX-only")
+    def test_directory_sync_io_error_is_raised(self, tmp_path: Path):
+        """A real I/O error is not reported as a durable save; the renamed file is already in place."""
+        file_path = tmp_path / "test.json"
+        real_fsync = os.fsync
+
+        def fsync(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "Input/output error")
+            real_fsync(fd)
+
+        with patch.object(os, "fsync", fsync), pytest.raises(ProfileNotDurableError) as raised:
+            atomic_write_json(file_path, {"key": "value"})
+
+        assert isinstance(raised.value, OSError)
+        assert raised.value.errno == errno.EIO
+        assert raised.value.filename == str(file_path)
+        assert json.loads(file_path.read_text(encoding="utf-8")) == {"key": "value"}
+        assert not list(tmp_path.glob(".test.json.*.tmp"))
+
+    @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="directory fsync is POSIX-only")
+    @pytest.mark.parametrize("code", [errno.EIO, errno.EMFILE, errno.EACCES])
+    def test_directory_open_error_is_raised(self, tmp_path: Path, code: int):
+        """A directory that cannot be opened for the sync is not reported as a durable save."""
+        file_path = tmp_path / "test.json"
+        real_open = os.open
+
+        def open_(path: str | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
+            if flags & os.O_DIRECTORY:
+                raise OSError(code, os.strerror(code), str(path))
+            return real_open(path, flags, mode)
+
+        with patch.object(os, "open", open_), pytest.raises(ProfileNotDurableError) as raised:
+            atomic_write_json(file_path, {"key": "value"})
+
+        assert raised.value.errno == code
+        assert json.loads(file_path.read_text(encoding="utf-8")) == {"key": "value"}
+
+    @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="directory fsync is POSIX-only")
+    def test_new_directories_are_synced_into_their_parents(self, tmp_path: Path):
+        """A first save into new nested directories syncs each new entry, deepest first, then the target's."""
+        file_path = tmp_path / "worker_0" / "rank_0" / "test.json"
+        synced: list[Path] = []
+        real_open = os.open
+
+        def open_(path: str | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
+            if flags & os.O_DIRECTORY:
+                synced.append(Path(path))
+            return real_open(path, flags, mode)
+
+        with patch.object(os, "open", open_):
+            atomic_write_json(file_path, {"key": "value"})
+
+        assert synced == [tmp_path / "worker_0", tmp_path, tmp_path / "worker_0" / "rank_0"]
+
+    @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="directory fsync is POSIX-only")
+    def test_new_directory_sync_error_is_raised_before_writing(self, tmp_path: Path):
+        """A new directory that cannot be synced fails the save before any file is written."""
+        file_path = tmp_path / "new" / "test.json"
+        real_fsync = os.fsync
+
+        def fsync(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "Input/output error")
+            real_fsync(fd)
+
+        with patch.object(os, "fsync", fsync), pytest.raises(OSError, match="Input/output error") as raised:
+            atomic_write_json(file_path, {"key": "value"})
+
+        assert not isinstance(raised.value, ProfileNotDurableError)
+        assert list((tmp_path / "new").iterdir()) == []
 
 
 class TestCalculateTensorSize:

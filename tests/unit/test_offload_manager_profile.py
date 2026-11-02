@@ -12,6 +12,7 @@ Tests use pytest's tmp_path fixture to create temporary directories that are
 automatically cleaned up after each test.
 """
 
+import errno
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -420,6 +421,45 @@ class TestTensorManagerSaveProfile:
                 data = json.load(f)
             assert data["loader_type"] == "new_strategy"
             assert "old" not in data
+
+    def test_save_profile_syncs_new_directory_into_parent(self, tmp_path):
+        """A new profile directory is synced into its parent, so a power loss cannot drop it with profile.json."""
+        from flextensor import utils
+
+        with patch("flextensor.tensor_manager.TensorManager.__init__", lambda self: None):
+            tm = TensorManager.__new__(TensorManager)
+        tm.tensor_manager_state = MagicMock(spec=TensorManagerState)
+        tm.tensor_manager_state.to_dict.return_value = {"loader_type": "strategy"}
+        profile_dir = tmp_path / "profile"
+
+        with patch.object(utils, "_fsync_directory", wraps=utils._fsync_directory) as sync_directory:
+            tm.save_profile(str(profile_dir))
+
+        assert [call.args[0] for call in sync_directory.call_args_list] == [tmp_path, profile_dir]
+        assert (profile_dir / "profile.json").exists()
+
+    def test_save_profile_reports_replaced_profile_as_not_durable(self, tmp_path):
+        """A failed directory sync after the replace raises ProfileNotDurableError; profile.json holds the new data."""
+        from flextensor import utils
+
+        with patch("flextensor.tensor_manager.TensorManager.__init__", lambda self: None):
+            tm = TensorManager.__new__(TensorManager)
+        tm.tensor_manager_state = MagicMock(spec=TensorManagerState)
+        tm.tensor_manager_state.to_dict.return_value = {"loader_type": "new"}
+        profile_dir = tmp_path / "profile"
+        profile_dir.mkdir()
+        (profile_dir / "profile.json").write_text('{"loader_type": "old"}')
+
+        def fail_sync(_directory):
+            raise OSError(errno.EIO, "Input/output error")
+
+        with (
+            patch.object(utils, "_fsync_directory", fail_sync),
+            pytest.raises(flextensor.ProfileNotDurableError, match="Input/output error"),
+        ):
+            tm.save_profile(str(profile_dir))
+
+        assert json.loads((profile_dir / "profile.json").read_text())["loader_type"] == "new"
 
 
 class TestTensorManagerLoadProfile:

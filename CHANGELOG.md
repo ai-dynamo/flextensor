@@ -31,6 +31,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - Drop "v2" from vLLM worker logs and errors, since it is the only worker: for example,
   `FlexTensor vLLM integration v2 state takeover complete` is now `FlexTensor vLLM state takeover complete`. Update
   scripts that match the old text.
+- `save_profile` now raises if the profile directory, or the parent of a directory it creates, cannot be opened or
+  synced, for example without read permission; filesystems without directory sync are skipped. If `profile.json` was
+  already replaced, it raises `ProfileNotDurableError`, an `OSError`: the new profile may not survive a power loss.
 
 ### Removed
 
@@ -70,6 +73,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   when weights outside `include_patterns` stay on GPU.
 - Release independent memory pools even if profile teardown fails. Stop cleanup on transfer synchronization failures
   to retain ownership of pinned storage still in use.
+- Save `profile.json` with plain-file permissions (`0o666` masked by the umask, typically `0o644`) instead of `0o600`,
+  so another user can load it; saving over an existing profile fixes its mode.
+  Sync the profile and its directory entries to disk before the save returns.
 
 
 ## [0.5.0] — 2026-10-12

@@ -135,7 +135,8 @@ limit. `FT_PROFILE_STORAGE_DIR` defaults to `None`, which disables persistence; 
 On restart, the worker adopts only compatible saved timing statistics from `profile.json` and ignores
 its stale strategy. A fresh model scan, the current model/config, and current GPU budget remain
 authoritative when it computes a new strategy conservatively. It warns and falls back to conservative
-statistics when the saved profile is missing, invalid, or incompatible; incomplete timing collection
+statistics when the saved profile is missing, invalid, or incompatible. Profiles are saved with
+umask-based permissions (typically `0o644`), so other users can reuse them; incomplete timing collection
 leaves an existing file unchanged. The active server never replans or recaptures; refreshed timings
 affect strategy computation only on the next bootstrap. Delete `profile.json` or use another storage
 directory when switching between decode and prefill measurements.

@@ -83,6 +83,7 @@ from flextensor.strategy import (
 )
 from flextensor.tensor_manager import TensorManager
 from flextensor.types import GPUMemoryUsage
+from flextensor.utils import ProfileNotDurableError
 
 __all__ = [  # noqa: RUF022
     # Simplified API (recommended)
@@ -91,6 +92,7 @@ __all__ = [  # noqa: RUF022
     "OffloadConfig",
     "OffloadManager",
     "PinnedMemoryMode",
+    "ProfileNotDurableError",
     "SharedOffloadSession",
     "ShmCoordinatorError",
     "ShmCreatorDiedError",

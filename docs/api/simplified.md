@@ -39,6 +39,11 @@ These wrap the [`OffloadManager`](offload-manager.md) singleton for common use c
     options:
       show_root_full_path: false
 
+::: flextensor.utils.ProfileNotDurableError
+    options:
+      show_root_full_path: false
+      members: []
+
 ::: flextensor.offload_manager.load_profile
     options:
       show_root_full_path: false

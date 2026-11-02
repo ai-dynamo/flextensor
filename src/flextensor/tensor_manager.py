@@ -2216,12 +2216,15 @@ class TensorManager:
         """Save current profile to directory.
 
         Args:
-            profile_directory: Directory to save profile to
+            profile_directory: Directory to save profile to; created if missing.
+
+        Raises:
+            ProfileNotDurableError: If ``profile.json`` was replaced but syncing
+                its directory failed; the new profile is in place.
+            OSError: If the save fails before ``profile.json`` is replaced; the
+                previous file is unchanged.
         """
-        profile_path = Path(profile_directory)
-        profile_path.mkdir(parents=True, exist_ok=True)
-        profile_file = profile_path / "profile.json"
-        self._save_state_to_file(profile_file)
+        self._save_state_to_file(Path(profile_directory) / "profile.json")
 
     def load_state(self, profile_directory: str) -> TensorManagerState:
         """Load profile state from directory without restoring.
