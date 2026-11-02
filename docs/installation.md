@@ -30,7 +30,7 @@ Clone the repository and install with:
 
 ```bash
 git clone https://github.com/ai-dynamo/flextensor.git
-cd flex-tensor
+cd flextensor
 pip install .
 ```
 
