@@ -27,12 +27,10 @@ from torch import nn
 
 from flextensor import OffloadConfig, get_offload_manager
 from flextensor.offload_manager import OffloadPhase
-from flextensor.tensor_processors import create_model_with_shared_tensors
 from tests.integration._compile_helpers import (
     make_offload_config,
     make_simple_model,
     run_offload_lifecycle,
-    set_seed,
     tensor_checksum,
 )
 
@@ -634,85 +632,6 @@ class TestCompileDuringProfile:
             assert len(set(checksums)) == 1, f"Inconsistent results: {checksums}"
         finally:
             om.release()
-
-
-class TestCreateModelWithSharedTensorsOnCompiledModel:
-    """Test ``create_model_with_shared_tensors`` with ``OptimizedModule``.
-
-    Direct copying of ``OptimizedModule`` fails (custom ``__setattr__``/
-    ``__getattr__`` proxy to ``_orig_mod`` which doesn't exist on a
-    ``__new__``-constructed instance).  The viable path is to unwrap
-    ``_orig_mod`` first, then copy the plain model.
-    """
-
-    @pytest.mark.xfail(
-        strict=True,
-        raises=RecursionError,
-        reason=(
-            "OptimizedModule.__setattr__ proxies to _orig_mod which doesn't exist "
-            "on a __new__-constructed instance — RecursionError is expected"
-        ),
-    )
-    def test_copy_compiled_model_without_unwrap_fails(self, device: torch.device) -> None:
-        """Copying a compiled model directly must fail with RecursionError."""
-        model, _x = _create_model_and_input(device, on_cpu=False)
-        compiled = torch.compile(model, backend="inductor")
-        create_model_with_shared_tensors(compiled)
-
-    def test_copy_unwrapped_compiled_model_is_callable(self, device: torch.device) -> None:
-        """Unwrapping _orig_mod before copying produces a callable model."""
-        set_seed(SEED)
-        model, x = _create_model_and_input(device, on_cpu=False)
-
-        with torch.no_grad():
-            ref = model(x)
-
-        compiled = torch.compile(model, backend="inductor")
-        unwrapped = compiled._orig_mod
-        copy = create_model_with_shared_tensors(unwrapped)
-
-        with torch.no_grad():
-            res = copy(x)
-
-        assert res.shape == ref.shape, f"Shape mismatch: {res.shape} vs {ref.shape}"
-
-    def test_copy_unwrapped_shares_parameters(self, device: torch.device) -> None:
-        """Parameters in the unwrapped copy must share storage with the original."""
-        model, _x = _create_model_and_input(device, on_cpu=False)
-        compiled = torch.compile(model, backend="inductor")
-        unwrapped = compiled._orig_mod
-        copy = create_model_with_shared_tensors(unwrapped)
-
-        orig_params = dict(unwrapped.named_parameters())
-        copy_params = dict(copy.named_parameters())
-
-        assert set(orig_params.keys()) == set(copy_params.keys()), (
-            f"Parameter names differ: {set(orig_params.keys())} vs {set(copy_params.keys())}"
-        )
-
-        for name in orig_params:
-            assert orig_params[name].data_ptr() == copy_params[name].data_ptr(), (
-                f"Parameter '{name}' does not share storage"
-            )
-
-    def test_copy_unwrapped_numerical_correctness(self, device: torch.device) -> None:
-        """Unwrapped copy must produce the same output as the original model."""
-        set_seed(SEED)
-        model, x = _create_model_and_input(device, on_cpu=False)
-        compiled = torch.compile(model, backend="inductor")
-
-        with torch.no_grad():
-            res_orig = model(x)
-
-        unwrapped = compiled._orig_mod
-        copy = create_model_with_shared_tensors(unwrapped)
-
-        with torch.no_grad():
-            res_copy = copy(x)
-
-        checksum_orig = tensor_checksum(res_orig)
-        checksum_copy = tensor_checksum(res_copy)
-        assert checksum_orig == checksum_copy, f"Unwrapped copy mismatch: {checksum_orig} vs {checksum_copy}"
 
 
 class TestCompileWrappedProxy:

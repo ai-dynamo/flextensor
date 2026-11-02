@@ -23,8 +23,10 @@ from flextensor.model_state_capture import (
     inspect_tensor_storage,
 )
 from flextensor.state_transition import ModelPlacementState, StateTransitionPlan, StorageMigration
+from flextensor.tensor_discovery import get_non_offloaded_tensor_ids
 from flextensor.tensor_processors import (
     DisableRequiresGradTensorProcessor,
+    MoveUnmappedTensorsToGPUProcessor,
     compute_reachable_tensor_map,
     preprocess_model,
 )
@@ -1300,10 +1302,24 @@ class TensorManagerStateHandler:
                 raise RuntimeError("State-adoption validation requires a captured live model state")
             self._validate_adopted_placement(current, state, live_tensors)
 
+        non_offloaded_ids: set[int] = set()
+        if state.loader_type == "strategy" and state.gpu_tensors_names:
+            reachable_tensors = compute_reachable_tensor_map(model)
+            non_offloaded_ids = get_non_offloaded_tensor_ids(
+                model, reachable_tensors, tm.include_patterns, tm.exclude_patterns
+            )
+
         # Put model in the same state as the discovery path: disable grad, params/buffers on GPU,
         # pinned memory for strategy loader, and traced_tensors populated for inference traps.
         if preprocess_model_state:
             if not tm.use_trace_tensor:  # TODO: add support for trace tensor
+                if non_offloaded_ids:
+                    # Match discovery: only out-of-pattern weights belong to the
+                    # model on GPU. In-pattern residents remain loader preloads.
+                    retained_sources = {
+                        tid: tensor for tid, tensor in reachable_tensors.items() if tid not in non_offloaded_ids
+                    }
+                    MoveUnmappedTensorsToGPUProcessor(tm.device_gpu, retained_sources).apply(model)
                 preprocess_model(
                     model,
                     tm,
@@ -1398,7 +1414,14 @@ class TensorManagerStateHandler:
         for name in state.view_tensors_names:
             offload_keys.add(name)
 
-        # Restore tensors_map to only the tensors in the profile (load_strategy + view_tensors).
+        if state.loader_type == "strategy":
+            offload_keys.update(
+                name
+                for name in state.gpu_tensors_names
+                if name in live_tensors and id(live_tensors[name]) not in non_offloaded_ids
+            )
+
+        # Keep in-pattern resident sources so loader shutdown releases their GPU copies.
         tensors_map = {}
         if isinstance(model, torch.nn.Module):
             for name, tensor in model.named_parameters():

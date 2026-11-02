@@ -172,8 +172,16 @@ At the end of the profiling phase, FlexTensor has collected:
 | `tensor_layer_loader` | Configured loader with parameter-to-trap mapping |
 
 **Model state after profiling**:
-- Model tensors still reside on **CPU memory**
-- In direct mode: model may have been copied with shared tensor references for profiling
+- Offloaded source weights remain in **CPU memory**; active forwards use temporary GPU
+  materializations or views
+- With `profile_mode="getter"`: your model's modules have been extended **in place** —
+  each module's `__class__` is a FlexTensor-generated subclass whose properties intercept
+  parameter and buffer reads. No copy of the model is made
+- With the default `profile_mode="view"`: the model is patched in place too, onto
+  profile-block views (a `dict` model is shallow-copied). With `transfer_mode="strategy"`,
+  its modules are class-swapped at the transition to inference; block transfer modes
+  install inference block views directly and never class-swap this path
+- See [Model ownership](#model-ownership) below for the exact per-mode lifecycle
 - `layer_statistics_collector` contains averaged per-trap timing across all profiling iterations
 - System is ready to compute the optimal offloading strategy
 
@@ -403,6 +411,55 @@ Understanding the state machine explains some behaviors that might otherwise see
 **Parameter-to-trap mapping is fixed after discovery.** The discovery phase builds a complete map of which parameters belong to which traps. Any module added to the model after `offload()` is called will not be part of this map and will not be offloaded. The system does not re-run discovery when the model changes.
 
 **Phase transitions are irreversible within a run.** Once FlexTensor enters inference phase, it does not return to discovery or profiling. To re-profile (for example, after changing the model), call `release()` and then `offload()` again.
+
+### Model ownership
+
+**`offload()` takes exclusive ownership of the model you hand it, for the whole offload lifecycle.** FlexTensor mutates that object in place rather than working on a copy. While offload is active:
+
+- Do not treat the passed-in model as an independent, pristine copy of your weights. It is not a backup — offloaded weights live in FlexTensor's loader, and block transfer modes consume the original CPU weights outright.
+- Do not run the model outside FlexTensor-managed forwards, and do not use it concurrently from another thread or component that assumes unmanaged PyTorch semantics.
+
+When direct mode needs property getters, modules' exact types change because extension swaps each `__class__` for a generated subclass. How long those subclasses last depends on the combination:
+
+| `transfer_mode` | `profile_mode` | Generated subclasses present | Source weights after inference starts |
+|---|---|---|---|
+| `strategy` | `getter` | From profiling until `release()` | Preserved |
+| `strategy` | `view` (default) | From the transition to inference until `release()` | Preserved |
+| `allocation_block_transfer` (default), `raw_block_transfer` | `getter` | Profiling only — stripped before block views are installed | Consumed by the destructive loader |
+| `allocation_block_transfer` (default), `raw_block_transfer` | `view` | Never — profiling and inference both use data views | Consumed by the destructive loader |
+
+The indirect `profile_mode="torch_function"` path never installs generated subclasses.
+
+The subclasses are never present during discovery. Getter mode installs them at the
+transition to profiling; view mode with the strategy loader waits until inference.
+
+While the generated subclasses are installed, `type(module)` no longer matches the original class and the model as a whole is not picklable (`torch.save(model)` on the module itself). `isinstance` checks and `state_dict()` are unaffected.
+
+`OffloadManager.release()` restores the original classes and returns block-backed tensor data to CPU storage before tearing down the loader. Regular CPU block storage is handed to the model without an additional full copy; shared-memory blocks are copied before unmapping. This does not restore the original storage identity or device placement. Cleanup failures retain manager ownership and raise; failed transfer synchronization prevents releasing pins that outstanding transfers may still use.
+
+`TensorManager.shutdown()` also restores classes installed through that manager. Callers of the standalone `prepare_model()` / `extend_nn_module()` helpers should call `restore_model()` themselves; until restoration, the extended model keeps its manager alive.
+
+If a third-party operation has subclassed an extended module, release preserves that
+subclass and removes the generated base from its inheritance chain. Removing a PyTorch
+parametrization afterwards restores the original module type. If Python rejects the
+base change, or a third party has modified the generated base, release instead removes
+FlexTensor's descriptors and manager references in place. In that fallback, an inert
+base remains in the MRO, so exact-type checks and whole-model pickling can still fail.
+
+Apply **and remove** pruning and weight parametrizations before `offload()` or after
+`release()`. This includes `remove_parametrizations()` and `remove_weight_norm()`;
+removing a parametrization during offload is unsupported even if it was installed
+before `offload()`.
+Live-slot getters support replacement and deregistration, but this is not a general
+guarantee for transforming weights during offload. Preloaded getters return Tensors,
+so pruning can fail when it needs a Parameter, and `parametrizations.weight_norm` can
+register untraced GPU buffers instead of parameters. Reading a streamed weight outside
+its trap can permanently move it to GPU, reducing offload coverage.
+
+When restoring a strategy profile, only weights outside the offload patterns are
+moved in place to GPU before CPU sources are pinned. They bypass loader tracking
+and the untimed-tensor rescue path. In-pattern weights kept resident by the strategy
+remain loader preloads with CPU sources; `release()` frees their GPU copies.
 
 **Profile persistence can skip discovery and profiling.** By saving the offloading profile after the first run (using `save_profile()`), subsequent runs can load the saved state (using `load_profile()`) and skip the discovery and profiling phases entirely. The loaded state contains the parameter-to-trap mappings, timing statistics, and computed strategy, allowing the system to proceed directly to inference-ready configuration. See `OffloadConfig.profile_storage_dir` for configuration.
 

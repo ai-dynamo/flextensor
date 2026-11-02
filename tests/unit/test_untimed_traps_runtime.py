@@ -13,7 +13,7 @@ runtime, but the safety nets live in different places:
 
 * **Strategy loader (``loader_type='strategy'``).** The fall-through to
   CPU was reproduced (it would have flowed through
-  :func:`flextensor.tensor_manager._make_tensor_getter` and
+  :func:`flextensor.model_extension._make_tensor_getter` and
   :meth:`flextensor.trap_tensor_mode.TrapInfer.__torch_function__`), but
   the loader now closes that gap itself via
   :func:`flextensor.loaders._compute_untimed_traced_preload`: any
@@ -57,9 +57,9 @@ from flextensor.loaders import (
     UntimedTrapRescuer,
     _compute_untimed_traced_preload,
 )
+from flextensor.model_extension import _make_tensor_getter
 from flextensor.tensor_manager import (
     TensorManager,
-    _make_tensor_getter,
     compute_layer_statistics,
 )
 from flextensor.tensor_processors import (
@@ -67,6 +67,18 @@ from flextensor.tensor_processors import (
     compute_reachable_tensor_ids,
 )
 from flextensor.trap_tensor_mode import TrapInfer
+
+
+def _module_holding(tensor: torch.Tensor) -> nn.Module:
+    """Minimal module exposing ``tensor`` as its ``weight`` parameter slot.
+
+    The property getters read from the live ``_parameters`` entry, so they need a
+    real module rather than a mock to resolve against.
+    """
+    module = nn.Module()
+    module._parameters["weight"] = tensor  # type: ignore[assignment]
+    return module
+
 
 # ---------------------------------------------------------------------------
 # CUDA mocking helpers — let TensorStrategyLoader.__init__ run on a CPU box.
@@ -760,14 +772,15 @@ class TestStrategyLoaderUntimedRescue:
         untimed_cpu = torch.zeros(8, dtype=torch.float32)
         assert untimed_cpu.device.type == "cpu", "fixture sanity"
 
-        tm = MagicMock()
-        tm.is_traced_by_id.return_value = True
+        tm = TensorManager.__new__(TensorManager)
+        tm.is_traced_by_id = MagicMock(return_value=True)
         tm.tensor_layer_loader = MagicMock()
         tm.tensor_layer_loader.get.return_value = None
         tm.device_gpu = None  # unconfigured manager — exercises the fall-through branch
+        tm._replan_failed_reason = None
 
-        getter = _make_tensor_getter(untimed_cpu, tm, missing_fields=[])
-        result = getter(MagicMock())
+        getter, *_accessors = _make_tensor_getter("weight", "_parameters", tm)
+        result = getter(_module_holding(untimed_cpu))
 
         assert result is untimed_cpu, "the patched module property still returns the original (CPU) tensor"
         assert result.device.type == "cpu", "and that tensor is on CPU — what flows into the next forward op"
@@ -1193,8 +1206,8 @@ class TestCrossModuleReferenceIsPinnedAtPreprocess:
         pinned_weight = root.inner.weight
         spy = MagicMock(wraps=pinned_weight.to)
         with patch.object(pinned_weight, "to", spy):
-            getter = _make_tensor_getter(pinned_weight, tm, missing_fields=[])
-            result = getter(MagicMock())
+            getter, *_accessors = _make_tensor_getter("weight", "_parameters", tm)
+            result = getter(root.inner)
 
         assert result is pinned_weight
         spy.assert_not_called()
@@ -1227,34 +1240,20 @@ def _wire_taint_state(tm: MagicMock) -> None:
     tm.is_current_trap_tainted.side_effect = _is
 
 
-def _fake_tensor_manager_for_getter(device_gpu: torch.device) -> MagicMock:
-    """Build a manager stub exposing only the surface ``_make_tensor_getter`` reads.
-
-    The real getter does not need the full ``TensorManager``; it only touches
-    ``device_gpu``, ``is_traced_by_id``, ``tensor_layer_loader.get``,
-    ``observed_cross_refs``, ``traced_tensors``, and ``mark_current_trap_tainted``.
-    Mocking keeps the test focused on the fallback branch without dragging in
-    CUDA streams or loaders.
-
-    ``traced_tensors`` is a real ``set`` rather than a ``MagicMock`` so the
-    fallback's ``discard(tensor_id)`` cleanup — which prunes the id from the
-    offload-scheduling pool the moment it self-heals — is observable in tests.
-
-    ``is_traced_by_id`` consults that same set rather than returning a constant
-    ``True``. Pinning it ``True`` unconditionally made the ``discard`` untestable:
-    the second-access test passed on the device check alone, so deleting the
-    ``discard`` left every test green.
-    """
-    tm = MagicMock()
+def _fake_tensor_manager_for_getter(device_gpu: torch.device) -> TensorManager:
+    """Use real loader dispatch and taint state without allocating CUDA resources."""
+    tm = TensorManager.__new__(TensorManager)
     tm.device_gpu = device_gpu
+    tm.tensor_layer_loader = MagicMock()
     tm.tensor_layer_loader.get.return_value = None
     tm.observed_cross_refs = set()
     tm.traced_tensors = set()
-    tm.is_traced_by_id.side_effect = lambda tensor_id: tensor_id in tm.traced_tensors
-    # A real Mapping: the cross-layer warning resolves ids through
-    # ``format_tensor_id_hint``, whose ``id_to_name`` is beartype-checked.
+    tm._replan_failed_reason = None
     tm.tensor_id_to_name_map = {}
-    _wire_taint_state(tm)
+    tm._active_trap_tainted = False
+    tm.trap_nesting_guard = TrapNestingGuard()
+    tm.trap_nesting_guard.acquire("profile")
+    tm.mark_current_trap_tainted = MagicMock(wraps=tm.mark_current_trap_tainted)
     return tm
 
 
@@ -1276,8 +1275,8 @@ class TestSelfHealingCrossModuleFallback:
         tm.traced_tensors.add(id(tensor_ref))
         assert tensor_ref.device.type == "cpu"
 
-        getter = _make_tensor_getter(tensor_ref, tm, missing_fields=[])
-        result = getter(MagicMock())
+        getter, *_accessors = _make_tensor_getter("weight", "_parameters", tm)
+        result = getter(_module_holding(tensor_ref))
 
         assert result is tensor_ref, (
             "fallback must return the same Python object (downstream nn.Module "
@@ -1300,16 +1299,19 @@ class TestSelfHealingCrossModuleFallback:
         device_gpu = torch.device("cuda:0")
         tm = _fake_tensor_manager_for_getter(device_gpu)
         tensor_ref = nn.Parameter(torch.randn(4, 4, dtype=torch.float32))
+        tm.traced_tensors.add(id(tensor_ref))
 
-        getter = _make_tensor_getter(tensor_ref, tm, missing_fields=[])
-        getter(MagicMock())
+        getter, *_accessors = _make_tensor_getter("weight", "_parameters", tm)
+        getter(_module_holding(tensor_ref))
+        assert tensor_ref.device == device_gpu
+        assert tm.is_current_trap_tainted()
 
         tm.reset_current_trap_taint()  # simulate next trap entry
         tm.mark_current_trap_tainted.reset_mock()
 
         spy = MagicMock(wraps=tensor_ref.data.to)
         with patch.object(tensor_ref.data, "to", spy):
-            getter(MagicMock())
+            getter(_module_holding(tensor_ref))
 
         spy.assert_not_called()
         tm.mark_current_trap_tainted.assert_not_called()
@@ -1325,8 +1327,8 @@ class TestSelfHealingCrossModuleFallback:
         tm = _fake_tensor_manager_for_getter(MagicMock())
         tensor_ref = nn.Parameter(torch.zeros(2, 2))
 
-        getter = _make_tensor_getter(tensor_ref, tm, missing_fields=[])
-        result = getter(MagicMock())
+        getter, *_accessors = _make_tensor_getter("weight", "_parameters", tm)
+        result = getter(_module_holding(tensor_ref))
 
         assert result is tensor_ref
         assert tensor_ref.device.type == "cpu"
@@ -1733,13 +1735,13 @@ class TestCrossLayerAccessIsReported:
     promotion's own behaviour is covered by the CUDA-gated tests above.
     """
 
-    def _manager(self, name: str = "lm_head.weight") -> MagicMock:
+    def _manager(self, name: str = "lm_head.weight") -> TensorManager:
         tm = _fake_tensor_manager_for_getter(torch.device("cuda:0"))
         tm.tensor_id_to_name_map = {}
         self._name = name
         return tm
 
-    def _stub_tensor(self, tm: MagicMock) -> MagicMock:
+    def _stub_tensor(self, tm: TensorManager) -> MagicMock:
         """A tensor stub on a device that differs from ``tm.device_gpu``."""
         tensor_ref = MagicMock()
         tensor_ref.device = torch.device("cpu")
@@ -1751,10 +1753,10 @@ class TestCrossLayerAccessIsReported:
     def test_first_access_logs_a_warning_naming_the_tensor(self, caplog) -> None:
         tm = self._manager()
         tensor_ref = self._stub_tensor(tm)
-        getter = _make_tensor_getter(tensor_ref, tm, missing_fields=[])
+        getter, *_accessors = _make_tensor_getter("weight", "_parameters", tm)
 
         with caplog.at_level(logging.WARNING, logger="flextensor.tensor_manager"):
-            getter(MagicMock())
+            getter(_module_holding(tensor_ref))
 
         assert "Cross-layer tensor access" in caplog.text
         assert "lm_head.weight" in caplog.text, "the warning must name the tensor, not just its id"
@@ -1764,12 +1766,12 @@ class TestCrossLayerAccessIsReported:
         """Dedup via ``observed_cross_refs`` — one log per tensor, not per read."""
         tm = self._manager()
         tensor_ref = self._stub_tensor(tm)
-        getter = _make_tensor_getter(tensor_ref, tm, missing_fields=[])
+        getter, *_accessors = _make_tensor_getter("weight", "_parameters", tm)
 
         with caplog.at_level(logging.WARNING, logger="flextensor.tensor_manager"):
-            getter(MagicMock())
+            getter(_module_holding(tensor_ref))
             caplog.clear()
-            getter(MagicMock())
+            getter(_module_holding(tensor_ref))
 
         assert "Cross-layer tensor access" not in caplog.text
 
@@ -1782,10 +1784,10 @@ class TestCrossLayerAccessIsReported:
         tm = self._manager()
         tensor_ref = self._stub_tensor(tm)
         tensor_ref.data.to.side_effect = torch.cuda.OutOfMemoryError("CUDA out of memory")
-        getter = _make_tensor_getter(tensor_ref, tm, missing_fields=[])
+        getter, *_accessors = _make_tensor_getter("weight", "_parameters", tm)
 
         with pytest.raises(torch.cuda.OutOfMemoryError) as excinfo:
-            getter(MagicMock())
+            getter(_module_holding(tensor_ref))
 
         message = str(excinfo.value)
         assert "lm_head.weight" in message, "must name the tensor that could not be promoted"

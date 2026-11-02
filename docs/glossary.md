@@ -43,6 +43,45 @@ documentation prose, "module" refers to what gets executed (the `forward`
 call), while "trap" refers to the FlexTensor wrapper around that execution
 (loading weights, timing, releasing memory).
 
+### Plain Tensor Attribute
+
+A tensor stored directly on a module, such as `module.scale`, without registration
+as a parameter or buffer. It differs from an [inner tensor field](#inner-tensor-field),
+which belongs to another tensor. View profiling can replace either kind of attribute
+with a block view, so teardown must restore these bindings as well as parameter data.
+
+### In-place Module Extension
+
+Preparing the caller's existing modules for offload without copying their structure.
+Getter paths temporarily assign generated subclasses with properties for parameter
+and buffer slots; module identity stays the same, but the exact Python class changes.
+This is separate from [forward patching](#forward-patching-auto-trap), which wraps
+module execution in traps.
+
+See: [Model ownership](explanation/phases.md#model-ownership)
+
+### Tensor Getter
+
+A property installed on an extended module that reads the current parameter or
+buffer slot and asks the active loader for a materialized tensor when that tensor
+is traced. It follows slot replacements instead of retaining the initial parameter.
+A getter needs a compatible loader; profile getters must be removed before switching
+to block-transfer inference, which accesses tensor views directly.
+
+### Module Class Restoration
+
+Removing FlexTensor's generated getters and restoring the module's class behavior.
+Manager cleanup removes only extensions it owns and preserves subclasses
+added by third parties. This does not restore tensor storage or device placement;
+that is a separate [tensor data restoration](#tensor-data-restoration) step.
+
+### Tensor Data Restoration
+
+Restoring tensor values and bindings before releasing loader-owned storage.
+For view profiling, this includes parameter `.data`, buffers, plain tensor attributes,
+and container entries that refer to profile views. Normal `release()` preserves
+managed tensor values, but does not promise their original storage identity or device.
+
 ### Layer
 
 A layer in the model architecture — for example, a transformer layer
@@ -176,6 +215,14 @@ Second active phase. Runs for `profiling_iters` iterations. Measures per-trap
 execution timing using CUDA events. The collected statistics feed into strategy
 computation. "Profiling" is the process; the [offload profile](#offload-profile)
 is the artifact it produces.
+
+### View Profiling
+
+The `profile_mode="view"` profiling path. Module tensors reference views into a GPU
+block with a shared prefix and a rotating region loaded for each trap. A view in the
+rotating region is valid for its active trap, not a permanent copy of that tensor's
+values. Teardown restores the model's tensor bindings before discarding the profile
+block. This profiling mode is distinct from the inference [transfer mode](#transfer-mode).
 
 ### Inference Phase
 

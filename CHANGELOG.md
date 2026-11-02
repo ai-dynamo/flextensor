@@ -25,6 +25,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Changed
 
+- **Breaking:** Extend modules in place during `offload()`. Until `release()`, use managed forwards and avoid exact-type
+  checks and whole-model pickling. Apply or remove pruning and parametrizations before offload or after release;
+  see [the lifecycle contract](docs/explanation/phases.md).
 - Drop "v2" from vLLM worker logs and errors, since it is the only worker: for example,
   `FlexTensor vLLM integration v2 state takeover complete` is now `FlexTensor vLLM state takeover complete`. Update
   scripts that match the old text.
@@ -57,6 +60,17 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - Fix overstated host-to-device transfer times measured during profiling for small and medium tensors, which made
   offload plans treat these weights as slower to load than they are. Profiles saved before upgrading keep the old
   times; regenerate them to plan with the corrected ones.
+- Drop retained source-weight snapshots after a failed first inference-loader build, so a later compiled replan
+  cannot rebuild weights from a stale snapshot.
+- Retry incomplete loader cleanup during `release()` instead of leaking pinned host memory. Report missing release
+  hooks as unreleased resources.
+- Report the underlying compiled-replan failure during parameter access and `get_gpu_memory_usage()`, instead of
+  an `AttributeError` or "before inference mode is initialized". Include the original exception and traceback in logs.
+- Fix strategy-profile restore failing with `Expected all tensors to be on the same device`
+  when weights outside `include_patterns` stay on GPU.
+- Release independent memory pools even if profile teardown fails. Stop cleanup on transfer synchronization failures
+  to retain ownership of pinned storage still in use.
+
 
 ## [0.5.0] — 2026-10-12
 

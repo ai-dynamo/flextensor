@@ -9,17 +9,21 @@ releases the previous (non-destructive) loader. These tests exercise that
 orchestration without a GPU or a real model by stubbing the build/repoint steps.
 """
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
-from flextensor.collectors import LayerStatistics
+from flextensor.collectors import IterativeLayerStatisticsCollector, LayerStatistics
+from flextensor.loaders import TransferStreamSynchronizationError
 from flextensor.tensor_manager import TensorManager
 
 
 def _make_manager(durations: dict[str, float]) -> tuple[TensorManager, MagicMock, MagicMock]:
     tm = TensorManager.__new__(TensorManager)
+    tm.loader_type = "allocation_block_transfer"
+    tm._replan_failed_reason = None
+    tm._orphaned_loaders = []
     tm.stats = [LayerStatistics(label=label, tensors=[], duration=7.0) for label in durations]
     old_loader = MagicMock()
     tm.tensor_layer_loader = old_loader
@@ -124,6 +128,9 @@ def test_replan_restores_original_weights_before_rebuild() -> None:
     destructive rebuild copies it, otherwise the rebuilt blocks get stale bytes.
     """
     tm = TensorManager.__new__(TensorManager)
+    tm.loader_type = "allocation_block_transfer"
+    tm._replan_failed_reason = None
+    tm._orphaned_loaders = []
     tm.stats = [LayerStatistics(label="model.layers.0", tensors=[], duration=7.0)]
     tm.tensor_layer_loader = MagicMock()
 
@@ -171,8 +178,59 @@ def test_replan_raises_after_loader_release_when_build_fails() -> None:
         tm.replan_from_compiled_durations({"model.layers.0": 3.9}, object())
 
     old_loader.shutdown.assert_called_once()
+    # stats and snapshot preserved so original weights are still reachable.
     assert tm._replan_source_data == snapshot
     assert [stat.duration for stat in tm.stats] == [stat.duration for stat in original_stats]
+    # model reference must be cleared by the finally block even after failure.
+    assert tm.model is None
+
+
+def test_replan_proceeds_when_loader_shutdown_raises(caplog: pytest.LogCaptureFixture) -> None:
+    """CPU block release failure must not abort the re-plan."""
+    tm, build, old_loader = _make_manager({"model.layers.0": 3.9})
+    old_loader.shutdown.side_effect = RuntimeError("driver gone")
+
+    with caplog.at_level("WARNING", logger="flextensor.tensor_manager"):
+        assert tm.replan_from_compiled_durations({"model.layers.0": 3.9}, object()) is True
+    # Rebuild still ran despite shutdown failure.
+    build.assert_called_once_with(release_tensor_memory=True)
+    # GPU block release still attempted after CPU failure.
+    old_loader.allocation_controller.release_gpu_blocks.assert_called_once()
+    # Partial-release warning names the CPU side so operators know which pool leaked.
+    warning = next((r.getMessage() for r in caplog.records if r.levelname == "WARNING"), "")
+    assert "pinned CPU blocks may be retained" in warning
+    assert "GPU blocks" not in warning
+    # The loader stays referenced so shutdown() can retry, instead of leaking with no handle.
+    # The original GPU-block expectation rides along so the retry can't report the leak as fixed.
+    assert tm._orphaned_loaders == [(old_loader, True)]
+
+
+def test_replan_proceeds_when_gpu_release_raises(caplog: pytest.LogCaptureFixture) -> None:
+    """GPU block release failure must not abort the re-plan."""
+    tm, build, old_loader = _make_manager({"model.layers.0": 3.9})
+    old_loader.allocation_controller.release_gpu_blocks.side_effect = RuntimeError("CUDA error")
+
+    with caplog.at_level("WARNING", logger="flextensor.tensor_manager"):
+        assert tm.replan_from_compiled_durations({"model.layers.0": 3.9}, object()) is True
+    build.assert_called_once_with(release_tensor_memory=True)
+    warning = next((r.getMessage() for r in caplog.records if r.levelname == "WARNING"), "")
+    assert "GPU blocks may be retained" in warning
+    assert "pinned CPU blocks" not in warning
+    assert tm._orphaned_loaders == [(old_loader, True)]
+
+
+def test_replan_nulls_loader_ref_before_old_shutdown() -> None:
+    """``tensor_layer_loader`` must be nulled before the old loader's shutdown runs.
+
+    Guards against a regression where teardown code inspecting ``tensor_layer_loader``
+    during shutdown would touch an already-dying object.
+    """
+    tm, _build, old_loader = _make_manager({"model.layers.0": 3.9})
+    observed: list[object] = []
+    old_loader.shutdown.side_effect = lambda: observed.append(tm.tensor_layer_loader)
+
+    assert tm.replan_from_compiled_durations({"model.layers.0": 3.9}, object()) is True
+    assert observed == [None]
 
 
 def test_shared_replan_rejected_before_weights_or_loader_change() -> None:
@@ -249,3 +307,220 @@ def test_clear_replan_state_drops_arm_and_snapshot() -> None:
 
     assert tm._first_loader_non_destructive is False
     assert tm._replan_source_data == {}
+
+
+# ---------------------------------------------------------------------------
+# Failed-build arms: the one-shot flag must be consumed on failure too.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_failed_loader_build_consumes_arm_and_drops_stale_snapshot(
+    caplog: pytest.LogCaptureFixture, fresh: bool
+) -> None:
+    """A raising build must not leave the non-destructive arm set for a retry.
+
+    A stale arm would build a second non-destructive loader with no matching
+    snapshot; a stale snapshot would let a later re-plan rebuild from weights that
+    no longer match the model. Both are dropped, and the failure propagates.
+    """
+    tm, create = _make_load_mode_manager(armed=True)
+    prepare = tm.prepare_infer_load_mode
+    if fresh:
+        tm.model = torch.nn.Linear(2, 2)
+        tm.observed_cross_refs = set()
+        tm.tensor_layer_loader = None
+        tm._profile_block_controller = None
+        tm.layer_statistics_collector = IterativeLayerStatisticsCollector()
+        tm._compute_strategy_and_build_loader = create
+        prepare = tm.prepare_infer_mode
+    tm._replan_source_data = {0: torch.empty(0)}  # left over from an earlier cycle
+    create.side_effect = RuntimeError("allocation failed")
+
+    with (
+        patch.object(tm, "_benchmark_tensor_statistics", return_value={}),
+        patch.object(tm, "_get_memory_transfer_stats", return_value={}),
+        caplog.at_level("WARNING", logger="flextensor.tensor_manager"),
+        pytest.raises(RuntimeError, match="allocation failed"),
+    ):
+        prepare()
+
+    assert tm._first_loader_non_destructive is False
+    assert tm._replan_source_data == {}
+    warning = next((r.getMessage() for r in caplog.records if r.levelname == "WARNING"), "")
+    assert "consumed by a failed loader build" in warning
+    assert "decline to rebuild" in warning
+
+
+def test_failed_loader_build_stays_quiet_when_arm_was_never_set() -> None:
+    """The unarmed path is the common case; it must not emit the replan warning."""
+    tm, create = _make_load_mode_manager(armed=False)
+    create.side_effect = RuntimeError("allocation failed")
+
+    with pytest.raises(RuntimeError, match="allocation failed"):
+        tm.prepare_infer_load_mode()
+
+    assert tm._first_loader_non_destructive is False
+    assert tm._replan_source_data == {}
+
+
+# ---------------------------------------------------------------------------
+# Loader release accounting
+# ---------------------------------------------------------------------------
+
+
+def test_release_loader_blocks_reports_absent_hooks_as_not_released() -> None:
+    """A loader with no release hooks leaks exactly like one whose hooks raise.
+
+    Tracking only exceptions would report full success for a loader that was
+    never given the chance to free anything.
+    """
+    tm = TensorManager.__new__(TensorManager)
+
+    class _NoHooks:
+        allocation_controller = None
+
+    problems = tm._release_loader_blocks(_NoHooks(), expect_gpu_blocks=True)
+
+    assert any("no shutdown()" in p for p in problems)
+    assert any("no allocation_controller.release_gpu_blocks()" in p for p in problems)
+    # A loader type that owns no GPU blocks must not be reported for the GPU side.
+    assert not any("release_gpu_blocks" in p for p in tm._release_loader_blocks(_NoHooks(), expect_gpu_blocks=False))
+
+
+def test_release_loader_blocks_reports_none_loader_as_fully_released() -> None:
+    tm = TensorManager.__new__(TensorManager)
+
+    assert tm._release_loader_blocks(None, expect_gpu_blocks=True) == []
+
+
+def test_shutdown_retries_loaders_that_only_partially_released(caplog: pytest.LogCaptureFixture) -> None:
+    """Re-plan hands failed loaders to shutdown() instead of dropping the last handle.
+
+    Without the retained reference the only handle to a partially-released loader
+    dies with the re-plan stack frame, and its pinned host blocks leak for the
+    process lifetime with nothing left to free them.
+    """
+    tm = TensorManager.__new__(TensorManager)
+    tm._in_place_original_classes = {}
+    tm.tensor_layer_loader = None
+    tm.host_pinner = MagicMock()
+    tm._teardown_profile_block_controller = MagicMock()  # type: ignore[method-assign]
+    recovers = MagicMock()
+    still_broken = MagicMock()
+    still_broken.shutdown.side_effect = RuntimeError("still busy")
+    tm._orphaned_loaders = [(recovers, False), (still_broken, False)]
+
+    with caplog.at_level("WARNING", logger="flextensor.tensor_manager"):
+        tm.shutdown()
+
+    recovers.shutdown.assert_called_once()
+    still_broken.shutdown.assert_called_once()
+    # shutdown() is the last chance, so a second failure is reported and dropped
+    # rather than retried forever.
+    assert tm._orphaned_loaders == []
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("leak until process exit" in w for w in warnings)
+    assert len(warnings) == 1, "the loader that recovered must not be reported"
+
+
+def test_gpu_memory_usage_reports_failed_replan_as_the_cause() -> None:
+    """After a failed re-plan the error must say why.
+
+    Otherwise operators get "before inference mode is initialized", which is
+    actively misleading — inference *was* initialized, then torn down.
+    """
+    tm = TensorManager.__new__(TensorManager)
+    # Loader construction can fail after assigning a partially initialized loader.
+    tm.tensor_layer_loader = MagicMock()
+    tm._replan_failed_reason = "OutOfMemoryError: CUDA out of memory"
+
+    with pytest.raises(RuntimeError, match=r"re-plan that then failed.*CUDA out of memory"):
+        tm.get_gpu_memory_usage()
+
+
+def test_shutdown_releases_every_pool_even_if_profile_teardown_raises(caplog: pytest.LogCaptureFixture) -> None:
+    """One failing teardown step must not skip the others.
+
+    ``_teardown_profile_block_controller`` is known to raise (see
+    ``test_teardown_profile_block_controller_propagates``). Sharing a single ``try`` with
+    the loader shutdown and the orphan retry meant that one exception silently leaked the
+    live loader's pinned blocks *and* every retained orphan.
+    """
+    tm = TensorManager.__new__(TensorManager)
+    tm._in_place_original_classes = {}
+    live_loader = MagicMock()
+    tm.tensor_layer_loader = live_loader
+    tm.host_pinner = MagicMock()
+    orphan = MagicMock()
+    tm._orphaned_loaders = [(orphan, False)]
+    tm._teardown_profile_block_controller = MagicMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("teardown failed")
+    )
+
+    with (
+        caplog.at_level("WARNING", logger="flextensor.tensor_manager"),
+        pytest.raises(RuntimeError, match="teardown failed"),
+    ):
+        tm.shutdown()
+
+    live_loader.shutdown.assert_called_once()
+    orphan.shutdown.assert_called_once()
+    tm.host_pinner.release_all.assert_called_once()
+    assert tm._orphaned_loaders == []
+
+
+@pytest.mark.parametrize("failure_stage", ["profile", "loader", "orphan"])
+def test_shutdown_sync_failure_preserves_pins_and_pending_loaders(failure_stage: str) -> None:
+    tm = TensorManager.__new__(TensorManager)
+    tm._in_place_original_classes = {}
+    tm.tensor_layer_loader = MagicMock()
+    tm.host_pinner = MagicMock()
+    tm._teardown_profile_block_controller = MagicMock()
+    orphan = MagicMock()
+    tm._orphaned_loaders = [(orphan, True)]
+    failing_step = {
+        "profile": tm._teardown_profile_block_controller,
+        "loader": tm.tensor_layer_loader.shutdown,
+        "orphan": orphan.shutdown,
+    }[failure_stage]
+    failing_step.side_effect = TransferStreamSynchronizationError("transfer still running")
+
+    with pytest.raises(TransferStreamSynchronizationError, match="transfer still running"):
+        tm.shutdown()
+
+    tm.host_pinner.release_all.assert_not_called()
+    orphan.allocation_controller.release_gpu_blocks.assert_not_called()
+    assert tm._orphaned_loaders == [(orphan, True)]
+    if failure_stage == "profile":
+        tm.tensor_layer_loader.shutdown.assert_not_called()
+
+    failing_step.side_effect = None
+    tm.shutdown()
+    tm.host_pinner.release_all.assert_called_once()
+    assert tm._orphaned_loaders == []
+
+
+def test_replan_sync_failure_retains_loader_and_prevents_rebuild() -> None:
+    tm, build, old_loader = _make_manager({"layer": 1.0})
+    old_loader.shutdown.side_effect = TransferStreamSynchronizationError("transfer still running")
+
+    with pytest.raises(TransferStreamSynchronizationError, match="transfer still running"):
+        tm.replan_from_compiled_durations({"layer": 2.0}, model=object())
+
+    assert tm._orphaned_loaders == [(old_loader, True)]
+    assert "transfer still running" in tm.replan_failure_reason
+    old_loader.allocation_controller.release_gpu_blocks.assert_not_called()
+    build.assert_not_called()
+
+
+def test_clear_replan_state_also_clears_the_failure_sentinel() -> None:
+    """A new activation must not stay poisoned by the previous one's re-plan failure."""
+    tm = TensorManager.__new__(TensorManager)
+    tm._first_loader_non_destructive = True
+    tm._replan_source_data = {0: torch.empty(0)}
+    tm._replan_failed_reason = "OutOfMemoryError: boom"
+
+    tm.clear_replan_state()
+
+    assert tm.replan_failure_reason is None

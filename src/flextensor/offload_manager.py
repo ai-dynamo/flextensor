@@ -1166,23 +1166,19 @@ class OffloadManager:
         Args:
             module: The module to patch
             offload_name: Name for the offload block
-
-        Note:
-            Stores the original forward class method as module._ft_original_forward_func for restoration.
-            Uses the UNBOUND forward function from the class to avoid bound method issues when
-            models are copied during state transitions.
         """
 
         # Skip if already patched
         if hasattr(module, "_ft_original_forward_func"):
             return
 
-        # Get the UNBOUND forward function from the class, not a bound method.
-        # This is critical: bound methods capture `self`, which breaks when models are copied.
+        # Keep the original unbound: a bound method would capture this instance and make
+        # later restoration depend on that stale binding.
         original_forward_func = type(module).forward
         offload_manager = self
 
-        def patched_forward(self_module: nn.Module, *args: Any, **kwargs: Any) -> Any:
+        def patched_forward(self_module, *args, **kwargs):
+            # type: (Any, *Any, **Any) -> Any
             try:
                 # Bypass the public ``offload_block()`` so the user-facing
                 # ``skip_discovery`` guard does not block auto-trap usage, but
@@ -2128,8 +2124,31 @@ class OffloadManager:
         ``config.exclude_patterns``) to automatically manage tensor transfers.
         Supports wildcards in include/exclude patterns.
 
+        **Ownership.** This call takes exclusive ownership of ``model`` for the whole
+        offload lifecycle, mutating it in place rather than working on a copy. Until
+        :meth:`release`, callers must not treat ``model`` as an independent pristine
+        copy of their weights, and must not run it outside FlexTensor-managed forwards
+        or use it concurrently from components assuming unmanaged PyTorch semantics.
+
+        When direct mode needs property getters, extension swaps each module's
+        ``__class__`` for a FlexTensor-generated subclass. ``profile_mode='getter'``
+        installs them during profiling. With ``profile_mode='view'``, only
+        ``transfer_mode='strategy'`` needs them, starting at inference; block transfer
+        modes use data views throughout and never install them. While subclasses are
+        installed, ``type(module)`` no longer matches the original class and the whole
+        model is not picklable (``torch.save(model)`` on the module itself);
+        ``isinstance`` and ``state_dict()`` are unaffected. Strategy mode keeps them
+        until :meth:`release`; block transfer strips getter-profile subclasses before
+        installing inference views. :meth:`release` removes owned getters, preserving
+        any later third-party subclasses, and returns block-backed tensor data to CPU
+        storage before freeing the loader. Without later subclasses it restores the
+        original classes. It does not
+        roll back the original storage identity or device placement. See
+        ``docs/explanation/phases.md`` for the full contract.
+
         Args:
-            model: PyTorch model to patch
+            model: PyTorch model to patch. Mutated in place; ownership passes to
+                FlexTensor until :meth:`release`.
             config: OffloadConfig to use for offload. Set
                 ``config.external_compile=True`` (or ``FT_EXTERNAL_COMPILE=1`` via
                 :func:`~flextensor.config.load_config``)
@@ -2680,7 +2699,10 @@ class OffloadManager:
         preserve_model: bool = True,
         _shared_offload_owner_token: object | None = None,
     ) -> None:
-        """Release this manager and its TensorManager resources.
+        """Restore forwards/classes and release manager resources.
+
+        Cleanup failures retain manager ownership and raise. Original storage
+        identity and device placement are not restored.
 
         Args:
             preserve_model: Restore loader-managed tensor values before
@@ -2922,8 +2944,11 @@ def offload(
 ) -> nn.Module:
     """Offload modules using the specified offload manager.
 
+    Takes exclusive ownership of ``model`` until :func:`release`; see
+    :meth:`OffloadManager.offload` for the full ownership contract.
+
     Args:
-        model: PyTorch model to patch.
+        model: PyTorch model to patch. Mutated in place.
         config: OffloadConfig to use for offload.
         name: Name for the offload manager. Defaults to DEFAULT_MANAGER_NAME.
         compile_fn: Optional per-unit compiler. Passing it activates the

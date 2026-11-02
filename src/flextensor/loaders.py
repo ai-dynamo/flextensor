@@ -440,7 +440,7 @@ class UntimedTrapRescuer:
     cache miss.
 
     Complements the runtime cross-module fallback in
-    :func:`flextensor.tensor_manager._make_tensor_getter`, which stays as
+    :func:`flextensor.model_extension._make_tensor_getter`, which stays as
     the safety net for positional-argument reads (e.g. vLLM
     ``logits_processor(lm_head, …)``) that the static handoff cannot see.
     ``UntimedTrapRescuer`` only covers ids the strategy has *no* row for;

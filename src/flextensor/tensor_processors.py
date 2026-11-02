@@ -367,7 +367,15 @@ def _unwrap_compiled_module(module: object) -> object:
     Broken wrappers (missing ``_orig_mod``, or a cycle) raise rather than being
     processed unsafely.
     """
+    seen: set[int] = set()
     while is_torch_compiled_module(module):
+        mid = id(module)
+        if mid in seen:
+            raise RuntimeError(
+                "FlexTensor: torch.compile OptimizedModule._orig_mod chain contains a cycle; "
+                "refusing to process to avoid an infinite loop."
+            )
+        seen.add(mid)
         modules = getattr(module, "_modules", None)
         if not isinstance(modules, dict) or "_orig_mod" not in modules:
             raise RuntimeError(
@@ -1052,76 +1060,3 @@ def preprocess_model(
 
     for tensor_id, _tensor in tensor_manager.tensors_map.items():
         tensor_manager.traced_tensors.add(tensor_id)
-
-
-# clone_model_with_shared_weights
-def create_model_with_shared_tensors(source_model: torch.nn.Module) -> torch.nn.Module:
-    """
-    Create a model copy with shared tensors.
-
-    This approach builds the new model incrementally without deep copying.
-    """
-    # Get the model class
-    model_class = source_model.__class__
-
-    # Create new instance without calling __init__
-    new_model = model_class.__new__(model_class)
-
-    # Copy plain attributes. Parameters/modules are handled by the recursive
-    # copy below; plain tensor attributes are operational state and should
-    # remain shared with the source model.
-    for name, value in source_model.__dict__.items():
-        if not isinstance(value, torch.nn.Parameter | torch.nn.Module):
-            setattr(new_model, name, value)
-
-    # Initialize the module properly
-    torch.nn.Module.__init__(new_model)
-
-    # Copy modules recursively with shared tensors
-    _copy_modules_with_shared_tensors(source_model, new_model)
-
-    return new_model
-
-
-def _copy_modules_with_shared_tensors(source_module: torch.nn.Module, target_module: torch.nn.Module) -> None:
-    """Recursively copy modules with shared tensors."""
-
-    # Copy plain attributes, rebinding bound methods to target module.
-    # Parameters/modules are handled separately below; unregistered runtime
-    # tensor attributes must be preserved.
-    # Skip _modules as it should be managed separately (child modules are handled below)
-
-    skipped_attrs = {"_modules", "_parameters", "_buffers"}  # PyTorch internal dicts
-    for name, value in source_module.__dict__.items():
-        if name in skipped_attrs:
-            # These are managed by PyTorch's __setattr__ when we set children/params/buffers
-            continue
-        if not isinstance(value, torch.nn.Parameter | torch.nn.Module):
-            # Rebind bound methods that are bound to the source module
-            if isinstance(value, types.MethodType) and value.__self__ is source_module:
-                value = types.MethodType(value.__func__, target_module)
-            setattr(target_module, name, value)
-
-    # Copy parameters (including None parameters)
-    # NOTE: We must use _parameters.items() instead of named_parameters() because
-    # named_parameters() skips None values. This is critical for modules like vLLM's
-    # QKVParallelLinear that register bias=None via register_parameter("bias", None).
-    for name, param in source_module._parameters.items():  # noqa: SLF001
-        target_module.register_parameter(name, param)
-
-    # Copy buffers (including None buffers)
-    # NOTE: We must use _buffers.items() instead of named_buffers() because
-    # named_buffers() skips None values.
-    for name, buffer in source_module._buffers.items():  # noqa: SLF001
-        target_module.register_buffer(name, buffer)
-
-    # Copy child modules recursively
-    for name, child_module in source_module.named_children():
-        if isinstance(child_module, torch.nn.Module):
-            # Create new child module
-            new_child = child_module.__class__.__new__(child_module.__class__)
-            torch.nn.Module.__init__(new_child)
-            setattr(target_module, name, new_child)
-
-            # Recursively copy with shared tensors
-            _copy_modules_with_shared_tensors(child_module, new_child)

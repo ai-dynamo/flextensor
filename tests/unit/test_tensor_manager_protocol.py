@@ -166,6 +166,61 @@ def test_prepare_final_model_in_place_preserves_identity_and_shutdown_restores_c
     assert all(type(module) is classes_before[id(module)] for module in model.modules())
 
 
+def test_old_manager_shutdown_preserves_new_owner_classes() -> None:
+    first = _make_tensor_manager(loader_type="strategy")
+    second = _make_tensor_manager(loader_type="strategy")
+    model = _SharedModuleModel()
+    original_classes = {id(module): type(module) for module in model.modules()}
+    first.prepare_final_model(model, in_place=True)
+    second.prepare_final_model(model, in_place=True)
+    new_classes = {id(module): type(module) for module in model.modules()}
+
+    first.shutdown()
+
+    assert all(type(module) is new_classes[id(module)] for module in model.modules())
+    second.shutdown()
+    assert all(type(module) is original_classes[id(module)] for module in model.modules())
+
+
+def test_shutdown_after_inherited_extension_handoff_preserves_new_owner() -> None:
+    first = _make_tensor_manager(loader_type="strategy")
+    second = _make_tensor_manager(loader_type="strategy")
+    model = torch.nn.Linear(2, 2)
+    first.prepare_final_model(model)
+    torch.nn.utils.parametrizations.weight_norm(model)
+    parametrized_class = type(model)
+    second.prepare_final_model(model)
+    second_class = type(model)
+
+    first.shutdown()
+    assert type(model) is second_class
+    assert type(model).__dict__["_flextensor_manager_ref"]() is second
+    second.shutdown()
+
+    assert type(model) is parametrized_class
+    assert all("_flextensor_manager_ref" not in cls.__dict__ for cls in type(model).__mro__)
+    assert model.bias is model._parameters["bias"]
+
+
+def test_failed_handoff_cleanup_preserves_previous_owner_classes() -> None:
+    first = _make_tensor_manager(loader_type="strategy")
+    second = _make_tensor_manager(loader_type="strategy")
+    model = _SharedModuleModel()
+    first.prepare_final_model(model, in_place=True)
+    previous_classes = {id(module): type(module) for module in model.modules()}
+    model.bad = _RejectClassRestoreModel()
+    model.bad.reject_class_restore = True
+
+    with pytest.raises(RuntimeError, match="class restoration failed"):
+        second.prepare_final_model(model, in_place=True)
+    second.shutdown()
+
+    assert all(
+        type(module) is previous_classes[id(module)] for module in model.modules() if id(module) in previous_classes
+    )
+    first.shutdown()
+
+
 def test_shutdown_restores_in_place_classes_even_when_loader_shutdown_fails() -> None:
     manager = _make_tensor_manager(loader_type="strategy")
     model = _SharedModuleModel()

@@ -19,6 +19,7 @@ from flextensor.profile_block_controller import (
     _SlotMeta,
     _tensor_byte_view,
 )
+from flextensor.tensor_processors import TensorReplacementProcessor
 from flextensor.utils import is_dense_layout
 
 
@@ -258,6 +259,42 @@ class TestProfileBlockControllerData:
 
 
 class TestProfileBlockControllerTeardown:
+    def test_teardown_restores_plain_attributes_buffers_and_container_aliases(self) -> None:
+        root = torch.nn.Module()
+        originals = [torch.full((8,), value) for value in (1.0, 2.0)]
+        for index, tensor in enumerate(originals):
+            layer = torch.nn.Module()
+            layer.scale = tensor
+            layer.register_buffer("scale_buffer", tensor)
+            layer.metadata = {"scale": tensor}
+            layer.scales = {tensor}
+            root.add_module(str(index), layer)
+        tensors_map = {id(tensor): tensor for tensor in originals}
+        stats = [
+            IterativeLayerStatistics(label=str(index), tensor_ids=[id(tensor)])
+            for index, tensor in enumerate(originals)
+        ]
+
+        for _ in range(2):
+            ctrl = ProfileBlockController(stats, tensors_map, _device())
+            views = ctrl.get_tensor_id_to_view_mapping()
+            TensorReplacementProcessor(views).apply(root)
+            for index, layer in enumerate(root.children()):
+                ctrl.enter(str(index))
+                torch.testing.assert_close(layer.scale.cpu(), originals[index])
+            ctrl.teardown(root, tensors_map)
+            assert ctrl.get_gpu_memory_bytes() == 0
+            for layer, original in zip(root.children(), originals, strict=True):
+                assert layer.scale is original
+                assert layer.scale_buffer is original
+                assert layer.metadata["scale"] is original
+                assert layer.scales == {original}
+            # No caller reference may retain the rotating storage.
+            for view in views.values():
+                view.zero_()
+            for tensor, value in zip(originals, (1.0, 2.0), strict=True):
+                torch.testing.assert_close(tensor, torch.full_like(tensor, value))
+
     def test_teardown_drops_views_and_blocks(self) -> None:
         stats, tensors_map, named = _build_two_label_setup()
 

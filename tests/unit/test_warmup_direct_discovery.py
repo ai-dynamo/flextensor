@@ -15,7 +15,8 @@ from flextensor import loaders
 from flextensor.collectors import IterativeLayerStatistics
 from flextensor.helpers import TrapNestingGuard
 from flextensor.loaders import TensorLayerLoader, WarmupDirectTensorLoader, _RawTensorDataBinder
-from flextensor.tensor_manager import TensorManager, extend_nn_module
+from flextensor.model_extension import extend_nn_module
+from flextensor.tensor_manager import TensorManager
 from flextensor.trap_tensor_mode import WarmupTrap, WarmupTrapDirect
 
 
@@ -45,6 +46,7 @@ class _TensorManagerStub(TensorManager):
         self.traced_ids = traced_ids
         self.trap_nesting_guard = TrapNestingGuard()
         self.module_tracker = None
+        self._replan_failed_reason = None
         self.recorded: list[tuple[str, set[int]]] = []
 
     def is_traced_by_id(self, tensor_id: int) -> bool:
@@ -440,7 +442,11 @@ def test_tensor_layer_loader_materializes_cross_layer_parameter_access_on_cuda()
     finally:
         loader.exit("reader")
 
-    assert peer.weight.data_ptr() == original_data_ptr
+    # The source parameter itself is never repointed or leaked: materialization only
+    # ever produced a separate GPU tensor. Read through ``_parameters`` because ``peer``
+    # is now extended in place, so ``peer.weight`` would route through the property and
+    # trip the cross-layer promotion fallback (covered by TestCrossLayerAccessIsReported).
+    assert peer._parameters["weight"].data_ptr() == original_data_ptr
     assert loader.cpu_to_gpu_map == {}
 
 
@@ -525,7 +531,9 @@ def test_warmup_direct_trap_records_cross_layer_parameter_access() -> None:
         materialized = reader()
         assert materialized.data_ptr() != original_data_ptr
 
-    assert peer.weight.data_ptr() == original_data_ptr
+    # As above: the source weight is untouched, read via ``_parameters`` to bypass
+    # the property that in-place extension installed on ``peer``.
+    assert peer._parameters["weight"].data_ptr() == original_data_ptr
     assert tensor_manager.recorded == [("reader", {peer_weight_id})]
 
 

@@ -1783,7 +1783,7 @@ class TestDetectCrossModuleReads:
 
         This is the genuine attribute-stored cross-reference shape (e.g. a
         shared expert reachable through two routers). The runtime fallback
-        in :func:`flextensor.tensor_manager._make_tensor_getter` handles the
+        in :func:`flextensor.model_extension._make_tensor_getter` handles the
         complementary call-site shape that this detector cannot see.
         """
 

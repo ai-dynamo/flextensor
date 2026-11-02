@@ -21,6 +21,7 @@ import torch
 
 from flextensor.collectors import IterativeLayerStatistics  # noqa: TC001 (beartype needs runtime symbol)
 from flextensor.host_pinning import HostPinner, PinnedMemoryMode, make_host_pinner
+from flextensor.tensor_processors import TensorReplacementProcessor
 from flextensor.utils import _DEFAULT_PACKED_TENSOR_ALIGNMENT_BYTES as _DEFAULT_SLOT_ALIGNMENT_BYTES
 from flextensor.utils import is_dense_layout
 
@@ -427,12 +428,14 @@ class ProfileBlockController:
         model: torch.nn.Module | dict[str, object] | None,
         tensors_map: Mapping[int, torch.Tensor],
     ) -> None:
-        """Rewrite ``dict`` entries that alias block views back to their originals.
+        """Rebind block views in module attributes and dict entries to their originals.
 
-        Without this a returned profile dict would keep pinning the block past
-        ``shutdown()`` (nn.Module params restore in place via ``.data`` instead).
+        Parameters restore in place via ``.data``, but plain tensor attributes,
+        buffers and container entries are replaced wholesale during patching.
+        Traverse with the same processor so those bindings cannot retain views
+        into the rotating block after profiling ends.
         """
-        if not isinstance(model, dict):
+        if model is None:
             return
         view_to_original: dict[int, torch.Tensor] = {}
         for tid, view in self._tensor_id_to_view_map.items():
@@ -441,10 +444,7 @@ class ProfileBlockController:
                 original = self.tensors_map.get(tid)
             if original is not None:
                 view_to_original[id(view)] = original
-        for key, value in list(model.items()):
-            original = view_to_original.get(id(value))
-            if original is not None:
-                model[key] = original
+        TensorReplacementProcessor(view_to_original).apply(model)
 
     @staticmethod
     def _restore_or_blank(

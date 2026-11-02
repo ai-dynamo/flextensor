@@ -9,8 +9,14 @@ import pytest
 import torch
 
 from flextensor.benchmark_tensor_mode import BenchmarkReplace, NoOpBenchmark, PreloadToDevice, TensorBenchmarkMode
-from flextensor.collectors import IterativeLayerStatistics, LayerStatistics, TensorStatistics
+from flextensor.collectors import (
+    IterativeLayerStatistics,
+    IterativeLayerStatisticsCollector,
+    LayerStatistics,
+    TensorStatistics,
+)
 from flextensor.host_pinning import HostPinner
+from flextensor.model_extension import prepare_model
 from flextensor.profile_block_controller import ProfileBlockController
 from flextensor.strategy import BlockStrategyData, KnapsackStrategy, StrategyResult
 from flextensor.tensor import TraceTensor
@@ -744,12 +750,11 @@ class TestTeardownProfileBlockControllerClearsRefs:
 class TestPrepareProfileDirectModeModelDictDispatch:
     """View-mode + dict-shaped models (vLLM-style flows).
 
-    ``prepare_profile_direct_mode_model`` branches on ``isinstance(model, dict)``
-    to choose between ``copy.copy(model)`` and ``create_model_with_shared_tensors``.
-    Now that ``profile_mode='view'`` is the default, dict-using callers exercise
-    this branch in the hot path; the integration test only covers ``nn.Module``,
-    so this unit pins that the dict input is *copied* (not aliased) and routed
-    through the view-profile-model construction.
+    Dict entries are replaced wholesale (not via ``.data``), so teardown must
+    rewrite them back. A shallow copy decouples the profile dict from
+    ``self.model``, which ``prepare_view_model`` overwrites during inference.
+    This unit pins that a copy (not the original) is passed to the
+    view-profile-model construction for dict inputs.
     """
 
     def test_view_mode_with_dict_model_routes_through_view_path(self) -> None:
@@ -760,13 +765,100 @@ class TestPrepareProfileDirectModeModelDictDispatch:
         original = {"weight": torch.zeros(4, 4)}
         result = tm.prepare_profile_direct_mode_model(original)
 
-        # Routed through the view path with a *copy* of the input dict.
+        # A shallow copy is passed so the profile dict stays decoupled from self.model.
         tm._prepare_view_profile_model.assert_called_once()
         passed_model = tm._prepare_view_profile_model.call_args.args[0]
         assert isinstance(passed_model, dict)
         assert passed_model is not original
-        assert passed_model == original
+        assert passed_model == original, "a copy, not an empty or rebuilt dict"
         assert result is prepared_dict
+
+
+class TestGetterProfileStrippedBeforeBlockViewInference:
+    """Getter-mode profiling must not leave property getters on the inference model.
+
+    ``profile_mode='getter'`` extends the caller's own modules in place. Under a
+    block transfer mode the inference model is prepared by ``prepare_view_model``,
+    which repoints ``param.data`` onto block views — but a class-level ``property``
+    is a data descriptor and shadows that, and the block loaders expose no ``get()``
+    for the getters to call. Left in place, the first inference forward would fail.
+    """
+
+    @pytest.mark.parametrize("loader_type", ["allocation_block_transfer", "raw_block_transfer"])
+    def test_failed_inference_build_restores_caller_modules(self, loader_type: str) -> None:
+        tm = _make_tm(profile_mode="getter", loader_type=loader_type)
+        model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+        original_classes = {module: type(module) for module in model.modules()}
+        weight = model[0].weight
+        tm.model = model
+        tm.traced_tensors.add(id(weight))
+        tm.tensor_layer_loader = MagicMock()
+        tm.tensor_layer_loader.get.return_value = weight
+        tm.prepare_profile_direct_mode_model(model)
+        assert type(model[0]) is not torch.nn.Linear
+
+        def fail_build() -> None:
+            tm.tensor_layer_loader = MagicMock(spec=[])
+            raise RuntimeError("inference allocation failed")
+
+        tm.prepare_infer_mode = fail_build
+        with pytest.raises(RuntimeError, match="inference allocation failed"):
+            tm.initialize_inference()
+
+        assert model[0].weight is weight
+        assert all(type(module) is cls for module, cls in original_classes.items())
+
+    def test_failed_profile_build_restores_caller_modules_and_allows_retry(self) -> None:
+        tm = _make_tm(profile_mode="getter", device_gpu=torch.device("cpu"))
+        model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+        original_classes = {module: type(module) for module in model.modules()}
+        weight = model[0].weight
+        x = torch.ones(1, 2)
+        expected = model(x)
+        tm.model = model
+        tm.traced_tensors.add(id(weight))
+        tm._move_non_offloaded_tensors_to_gpu = MagicMock()
+        tm.tensor_layer_loader = MagicMock()
+        tm.tensor_layer_loader.get.return_value = weight
+        tm.prepare_profile_direct_mode = MagicMock(side_effect=RuntimeError("profile allocation failed"))
+
+        with pytest.raises(RuntimeError, match="profile allocation failed"):
+            tm.initialize_profile()
+
+        assert model[0].weight is weight
+        assert all(type(module) is cls for module, cls in original_classes.items())
+        torch.testing.assert_close(model(x), expected)
+        tm.prepare_profile_direct_mode.side_effect = None
+        assert tm.initialize_profile() is model
+        torch.testing.assert_close(model(x), expected)
+        tm.shutdown()
+        assert all(type(module) is cls for module, cls in original_classes.items())
+
+    def test_prepare_final_model_restores_classes_for_block_loaders(self) -> None:
+        tm = _make_tm(profile_mode="getter", loader_type="allocation_block_transfer")
+        tm.prepare_view_model = MagicMock(side_effect=lambda model: model)
+
+        class _Block(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(2))
+
+        class _Model(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.block = _Block()
+
+        model = _Model()
+        prepare_model(model, tm)
+        assert type(model.block) is not _Block, "precondition: profile extended the model"
+
+        result = tm.prepare_final_model(model)
+
+        assert result is model
+        assert type(model) is _Model
+        assert type(model.block) is _Block
+        assert "weight" not in type(model.block).__dict__
+        tm.prepare_view_model.assert_called_once_with(model)
 
 
 class TestAutoEnableRearrangeTransfers:
@@ -942,3 +1034,29 @@ class TestPrepareWarmupModeResetsLayerStats:
         tm._layer_stats_computed = True
         tm.prepare_warmup_mode()
         assert tm._layer_stats_computed is False
+
+
+@pytest.mark.parametrize("loader_type", ["strategy", "allocation_block_transfer", "raw_block_transfer"])
+def test_getter_profile_discovers_untraced_weights_with_qualified_class_pattern(loader_type: str) -> None:
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    tm = TensorManager(
+        device_gpu="cpu",
+        tensor_manager_load_strategy=KnapsackStrategy(),
+        pinned_memory=False,
+        loader_type=loader_type,
+        profile_mode="getter",
+        include_patterns=["class:torch.nn.modules.linear.Linear"],
+    )
+    tm.set_model(model)
+    tm.tensors_map = {id(parameter): parameter for parameter in model.parameters()}
+    tm.layer_statistics_collector = IterativeLayerStatisticsCollector()
+    # Discovery observed only weight; static discovery must still add bias.
+    tm.layer_statistics_collector.add_tensors("0", {id(model[0].weight)})
+    tm.layer_statistics_collector.add_duration("0", 1.0)
+    try:
+        tm.prepare_profile_direct_mode_model(model)
+        stats = tm._compute_profile_layer_stats()
+        assert len(stats) == 1
+        assert stats[0].tensor_ids == {id(parameter) for parameter in model.parameters()}
+    finally:
+        tm.shutdown()

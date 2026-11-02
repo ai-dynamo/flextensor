@@ -26,7 +26,6 @@ from flextensor.tensor_processors import (
     TensorProcessor,
     compute_reachable_tensor_ids,
     compute_reachable_tensor_map,
-    create_model_with_shared_tensors,
     preserve_parameter_type,
 )
 
@@ -779,146 +778,6 @@ class TestMoveUnmappedTensorsToGPUProcessor:
             assert result.output_dim == 0
 
 
-class TestCreateModelWithSharedTensors:
-    """Test cases for create_model_with_shared_tensors to ensure proper module copying."""
-
-    def test_none_parameter_is_preserved(self):
-        """Test that parameters registered with None value are preserved.
-
-        This reproduces a bug where vLLM's QKVParallelLinear fails because
-        bias=None parameters are not copied by create_model_with_shared_tensors.
-        The issue is that named_parameters() skips None parameters, so they
-        are not copied to the new model.
-
-        Bug: AttributeError: 'QKVParallelLinear' object has no attribute 'bias'
-        """
-
-        class LinearWithOptionalBias(nn.Module):
-            """Simulates vLLM's linear layers that register bias as None when not used."""
-
-            def __init__(self, in_features: int, out_features: int, bias: bool = False):
-                super().__init__()
-                self.weight = nn.Parameter(torch.randn(out_features, in_features))
-                # This is how vLLM registers bias=None - using register_parameter
-                if bias:
-                    self.bias = nn.Parameter(torch.zeros(out_features))
-                else:
-                    self.register_parameter("bias", None)
-                self.skip_bias_add = True  # vLLM-style attribute
-
-            def forward(self, x):
-                # This pattern mirrors vLLM's linear.py:561 that fails when bias is missing
-                bias = self.bias if not self.skip_bias_add else None
-                return torch.nn.functional.linear(x, self.weight, bias)
-
-        # Create module with bias=None (as vLLM does)
-        original = LinearWithOptionalBias(10, 20, bias=False)
-
-        # Verify original has bias attribute (as None)
-        assert hasattr(original, "bias"), "Original module should have bias attribute"
-        assert original.bias is None, "Original bias should be None"
-        assert "bias" in original._parameters, "bias should be in _parameters"
-
-        # Create a copy using the function under test
-        copied = create_model_with_shared_tensors(original)
-
-        # This assertion will FAIL with the current bug:
-        # The copied model should have the 'bias' attribute
-        assert hasattr(copied, "bias"), "Copied module should have bias attribute"
-        assert "bias" in copied._parameters, "bias should be in copied _parameters"
-        assert copied.bias is None, "Copied bias should be None"
-
-        # Additional verification: forward should work without AttributeError
-        x = torch.randn(5, 10)
-        try:
-            _ = copied(x)
-        except AttributeError as e:
-            raise AssertionError(f"Forward pass failed due to missing attribute: {e}") from e
-
-    def test_none_buffer_is_preserved(self):
-        """Test that buffers registered with None value are preserved."""
-
-        class ModuleWithOptionalBuffer(nn.Module):
-            """Module that registers a buffer as None."""
-
-            def __init__(self, use_buffer: bool = False):
-                super().__init__()
-                self.weight = nn.Parameter(torch.randn(10, 10))
-                if use_buffer:
-                    self.register_buffer("optional_buffer", torch.zeros(10))
-                else:
-                    self.register_buffer("optional_buffer", None)
-
-        # Create module with buffer=None
-        original = ModuleWithOptionalBuffer(use_buffer=False)
-
-        # Verify original has buffer attribute (as None)
-        assert hasattr(original, "optional_buffer"), "Original should have optional_buffer attribute"
-        assert original.optional_buffer is None, "Original buffer should be None"
-        assert "optional_buffer" in original._buffers, "optional_buffer should be in _buffers"
-
-        # Create a copy
-        copied = create_model_with_shared_tensors(original)
-
-        # Verify copied has buffer attribute (as None)
-        assert hasattr(copied, "optional_buffer"), "Copied should have optional_buffer attribute"
-        assert "optional_buffer" in copied._buffers, "optional_buffer should be in copied _buffers"
-        assert copied.optional_buffer is None, "Copied buffer should be None"
-
-    def test_nested_module_with_none_parameters(self):
-        """Test that None parameters are preserved in nested modules."""
-
-        class InnerLinear(nn.Module):
-            def __init__(self, in_features: int, out_features: int, bias: bool = False):
-                super().__init__()
-                self.weight = nn.Parameter(torch.randn(out_features, in_features))
-                if bias:
-                    self.bias = nn.Parameter(torch.zeros(out_features))
-                else:
-                    self.register_parameter("bias", None)
-
-        class OuterModule(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear1 = InnerLinear(10, 20, bias=False)
-                self.linear2 = InnerLinear(20, 10, bias=True)
-
-        original = OuterModule()
-
-        # Verify original structure
-        assert original.linear1.bias is None
-        assert original.linear2.bias is not None
-        assert "bias" in original.linear1._parameters
-        assert "bias" in original.linear2._parameters
-
-        # Create a copy
-        copied = create_model_with_shared_tensors(original)
-
-        # Verify both modules have their bias attributes preserved
-        assert hasattr(copied.linear1, "bias"), "Copied linear1 should have bias attribute"
-        assert "bias" in copied.linear1._parameters, "bias should be in linear1._parameters"
-        assert copied.linear1.bias is None, "Copied linear1 bias should be None"
-
-        assert hasattr(copied.linear2, "bias"), "Copied linear2 should have bias attribute"
-        assert copied.linear2.bias is not None, "Copied linear2 bias should not be None"
-
-    def test_unregistered_tensor_attribute_is_preserved(self) -> None:
-        """Unregistered tensor attributes must survive copy."""
-
-        class LinearWithWorkspace(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.weight = nn.Parameter(torch.randn(4, 4))
-                self.workspace = torch.empty(8)
-
-        original = nn.Sequential(LinearWithWorkspace())
-
-        copied = create_model_with_shared_tensors(original)
-
-        assert hasattr(copied[0], "workspace")
-        assert copied[0].workspace is original[0].workspace
-
-
 class FrozenDict(collections.OrderedDict):
     """Minimal FrozenDict for testing — mirrors diffusers' FrozenDict behaviour.
 
@@ -1223,6 +1082,25 @@ class TestUnwrapCompiledModule:
         broken = BrokenOptimizedModule()
         with pytest.raises(RuntimeError, match="missing _orig_mod"):
             tp._unwrap_compiled_module(broken)
+
+    def test_unwrap_raises_on_cyclic_orig_mod_chain(self, monkeypatch):
+        import flextensor.tensor_processors as tp
+
+        class FakeOptimizedModule(nn.Module):
+            def __init__(self):
+                super().__init__()
+
+        monkeypatch.setattr(
+            tp,
+            "is_torch_compiled_module",
+            lambda module: isinstance(module, FakeOptimizedModule),
+        )
+        a = FakeOptimizedModule()
+        b = FakeOptimizedModule()
+        a._modules["_orig_mod"] = b
+        b._modules["_orig_mod"] = a
+        with pytest.raises(RuntimeError, match="cycle"):
+            tp._unwrap_compiled_module(a)
 
     def test_apply_on_compiled_preserves_direct_parameters(self):
         class Block(nn.Module):

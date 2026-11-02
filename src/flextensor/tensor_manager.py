@@ -52,6 +52,16 @@ from flextensor.memory_transfer_benchmark import (
     extract_memory_transfers_from_layer_stats,
     format_memory_transfer_table,
 )
+
+# Compatibility exports; noqa keeps unused-import fixes from removing them.
+from flextensor.model_extension import (  # noqa: F401
+    _extension_class,
+    _materialize_traced_tensor,
+    extend_nn_module,
+    prepare_model,
+    restore_model,
+    restore_nn_module,
+)
 from flextensor.model_state_capture import capture_model_state
 from flextensor.offload_timing import (
     OFFLOAD_TIMING_LOG_EVERY,
@@ -104,7 +114,6 @@ from flextensor.tensor_processors import (
     MoveUnmappedTensorsToGPUProcessor,
     TensorReplacementProcessor,
     compute_reachable_tensor_ids,
-    create_model_with_shared_tensors,
     preprocess_model,
 )
 from flextensor.trap_tensor_mode import (
@@ -122,6 +131,9 @@ from flextensor.utils import get_tensor_data, set_tensor_data
 _PROFILE_MODES: tuple[str, ...] = get_args(ProfileMode)
 
 if TYPE_CHECKING:
+    from collections.abc import ItemsView  # noqa: F401 - used in a static-only type comment
+
+    from flextensor.model_extension import TensorFieldCache  # noqa: F401 - used in a static-only type comment
     from flextensor.offload_manager import TensorManagerProtocol as _TensorManagerProtocol
 
 logger = logging.getLogger(__name__)
@@ -173,188 +185,31 @@ def _compute_resource_release_strategy(
 
 
 class ModelDict:
-    def __init__(
-        self, tensor_manager: "TensorManager | None" = None, model: Mapping[str, object] | None = None
-    ) -> None:
-        self.key_to_id_map: dict[str, int] = {}
-        self.tensor_manager = tensor_manager
+    """Resolve live dict entries through the tensor loader."""
+
+    def __init__(self, tensor_manager=None, model=None):
+        # type: (TensorManager | None, Mapping[str, object] | None) -> None
+        self.tensor_manager = cast("TensorManager", tensor_manager)
         self.model = cast("Mapping[str, object]", model)
+        self._missing_fields_by_id = {}  # type: TensorFieldCache
 
-        for key, tensor in self.model.items():
-            tensor_id = id(tensor)
-            self.key_to_id_map[key] = tensor_id
-
-    def __getitem__(self, key: str) -> object:
-        tensor_id = self.key_to_id_map[key]
-
+    def __getitem__(self, key):
+        # type: (str) -> object
         tensor = self.model[key]
+        # Follow replaced entries instead of serving the previous tensor.
+        tensor_id = id(tensor)
 
-        tensor_manager = cast("TensorManager", self.tensor_manager)
-        if tensor_manager.is_traced_by_id(tensor_id):
-            new_tensor = tensor_manager.tensor_layer_loader.get(tensor_id)
+        if self.tensor_manager.is_traced_by_id(tensor_id):
+            new_tensor = _materialize_traced_tensor(
+                cast("torch.Tensor", tensor), tensor_id, self.tensor_manager, key, self._missing_fields_by_id
+            )
             if new_tensor is not None:
                 tensor = new_tensor
         return tensor
 
-    def items(self) -> Any:
+    def items(self):
+        # type: () -> ItemsView[str, object]
         return self.model.items()
-
-
-def _rebind_bound_methods(module_copy: torch.nn.Module, original_module: torch.nn.Module) -> None:
-    """Rebind any bound methods in __dict__ that are still bound to the original module."""
-    for name, value in list(module_copy.__dict__.items()):
-        if isinstance(value, types.MethodType) and value.__self__ is original_module:
-            rebound_method = types.MethodType(value.__func__, module_copy)
-            module_copy.__dict__[name] = rebound_method
-
-
-def _apply_missing_field(
-    tensor_ref: torch.Tensor,
-    new_tensor: torch.Tensor,
-    missing_field: str,
-    tensor_manager: "TensorManager",
-) -> None:
-    """Apply a missing field from tensor_ref to new_tensor, handling device placement."""
-    field = getattr(tensor_ref, missing_field)
-    if isinstance(field, torch.Tensor):
-        field_id = id(field)
-        new_tensor_field = tensor_manager.tensor_layer_loader.get(field_id)
-        if new_tensor_field is None:
-            # Inner field not loaded yet, move it to the same device as parent tensor
-            new_tensor_field = field.to(device=new_tensor.device) if field.device != new_tensor.device else field
-        setattr(new_tensor, missing_field, new_tensor_field)
-    else:
-        setattr(new_tensor, missing_field, field)
-
-
-def _make_tensor_getter(
-    tensor_ref: Any,
-    tensor_manager: Any,
-    missing_fields: list[str],
-) -> Any:
-    """Create a property getter for a tensor that handles offloading."""
-    tensor_id = id(tensor_ref)
-
-    def getter(_self: Any) -> Any:
-        tensor = tensor_ref
-        if tensor_manager.is_traced_by_id(tensor_id):
-            new_tensor = tensor_manager.tensor_layer_loader.get(tensor_id)
-            if new_tensor is not None:
-                tensor = new_tensor
-                for missing_field in missing_fields:
-                    _apply_missing_field(tensor_ref, new_tensor, missing_field, tensor_manager)
-            elif isinstance(tensor_manager.device_gpu, torch.device) and tensor_ref.device != tensor_manager.device_gpu:
-                # Cross-layer access fallback: mutate ``.data`` so the
-                # branch doesn't re-fire and taint the active trap's
-                # duration sample. ``prepare_infer_mode`` drains
-                # ``observed_cross_refs`` from layer_stats so the strategy
-                # loader skips this id.
-                #
-                # Report on first observation only: during INFERENCE (and on
-                # the restored-profile path) ``_report_cross_layer_access``
-                # never runs, so without this the promotion is invisible --
-                # each one permanently pins a CPU master weight to GPU.
-                first_observation = tensor_id not in tensor_manager.observed_cross_refs
-                if first_observation:
-                    logger.warning(
-                        "Cross-layer tensor access: %s was read outside its owning layer and is now "
-                        "permanently GPU-resident (offload coverage reduced by %.2f MiB). "
-                        "Check include_patterns, or seed the dependency so the tensor is traced.",
-                        format_tensor_id_hint({tensor_id}, tensor_manager.tensor_id_to_name_map),
-                        tensor_ref.nbytes / (1024 * 1024),
-                    )
-                try:
-                    tensor_ref.data = tensor_ref.data.to(device=tensor_manager.device_gpu)
-                except torch.cuda.OutOfMemoryError as e:
-                    raise torch.cuda.OutOfMemoryError(
-                        f"Out of GPU memory promoting cross-layer tensor "
-                        f"{format_tensor_id_hint({tensor_id}, tensor_manager.tensor_id_to_name_map)} "
-                        f"({tensor_ref.nbytes / (1024 * 1024):.2f} MiB) to {tensor_manager.device_gpu}. "
-                        f"This tensor is read outside its owning layer, so it cannot stay offloaded. "
-                        f"Lower max_gpu_mem_fraction or exclude it via exclude_patterns."
-                    ) from e
-                tensor_manager.observed_cross_refs.add(tensor_id)
-                tensor_manager.traced_tensors.discard(tensor_id)
-                tensor_manager.mark_current_trap_tainted()
-                tensor = tensor_ref
-        return tensor
-
-    return getter
-
-
-def extend_nn_module(
-    module: torch.nn.Module,
-    tensor_manager: Any,
-    *,
-    in_place: bool = False,
-) -> torch.nn.Module:
-    """
-    Extend an nn.Module with property getters and setters for all parameters and tensors.
-    Similar to extend_with_temperature_properties but for PyTorch modules.
-    """
-    module_copy = module if in_place else copy.copy(module)
-    if in_place:
-        tensor_manager._in_place_original_classes.setdefault(module, type(module))  # noqa: SLF001
-    else:
-        _rebind_bound_methods(module_copy, module)
-
-    # Create a new class dynamically for this module
-    module_class = type(module_copy.__class__.__name__, (module_copy.__class__,), {})
-
-    # Get all parameters and buffers
-    all_params = dict(module_copy.named_parameters(recurse=False))
-    all_buffers = dict(module_copy.named_buffers(recurse=False))
-    all_tensors = {**all_params, **all_buffers}
-
-    # Create property getters and setters for each tensor
-    for name, tensor in all_tensors.items():
-        # Compute missing fields (custom attributes not in base torch.Tensor)
-        ref_tensor_fields = set(dir(tensor))
-        new_tensor_fields = set(dir(torch.Tensor))
-        missing_fields = [f for f in (ref_tensor_fields - new_tensor_fields) if not f.startswith("_")]
-
-        getter_func = _make_tensor_getter(tensor, tensor_manager, missing_fields)
-        setattr(module_class, name, property(getter_func))
-
-    # Change the module's class
-    module_copy.__class__ = module_class
-
-    return module_copy
-
-
-def prepare_model(
-    model: torch.nn.Module,
-    tensor_manager: Any,
-    *,
-    in_place: bool = False,
-) -> torch.nn.Module:
-    """
-    Recursively prepare a model by extending all its modules with tensor management capabilities.
-    This function traverses the model hierarchy and applies extend_nn_module to each module.
-    """
-
-    visited: set[int] = set()
-
-    def _prepare_module(module: torch.nn.Module) -> torch.nn.Module:
-        if in_place:
-            module_id = id(module)
-            if module_id in visited:
-                return module
-            visited.add(module_id)
-
-        # Extend the current module
-        extended_module = extend_nn_module(module, tensor_manager, in_place=in_place)
-        # Recursively process all child modules
-        for name, child_module in extended_module.named_children():
-            if isinstance(child_module, torch.nn.Module):
-                prepared_child = _prepare_module(child_module)
-                if not in_place:
-                    # Replace the child module with its extended version
-                    setattr(extended_module, name, prepared_child)
-
-        return extended_module
-
-    return _prepare_module(model)
 
 
 def compute_layer_statistics(
@@ -606,6 +461,10 @@ class TensorManager:
         # corrupt the model.
         self._first_loader_non_destructive: bool = False
         self._replan_source_data: dict[int, torch.Tensor] = {}
+        # Preserve failed-replan diagnostics after the inference loader is released.
+        self._replan_failed_reason: str | None = None
+        # Retain partially released loaders for a shutdown retry.
+        self._orphaned_loaders: list[tuple[Any, bool]] = []
         # Retained so teardown can restore dict-container entries patched with views.
         self._profile_view_model: Any = None
         self.memory_transfer_stats: dict[int, float] | None = None
@@ -633,6 +492,34 @@ class TensorManager:
         # Populated when the inference strategy / loader is built.
         self.stats: list[LayerStatistics] = []
 
+    @property
+    def tensor_layer_loader(self):
+        # type: () -> Any
+        """Active loader; assignments refresh the getter dispatch used on weight reads."""
+        # Keep runtime type-check wrappers off loader reads in traps.
+        return self._active_tensor_loader
+
+    @tensor_layer_loader.setter
+    def tensor_layer_loader(self, loader: Any) -> None:
+        self._tensor_loader_get = None
+        self._active_tensor_loader = loader
+        self._tensor_loader_get = (
+            getattr(loader, "get", None) if self.__dict__.get("_tensor_access_failure") is None else None
+        )
+
+    @property
+    def _replan_failed_reason(self) -> str | None:
+        """Failure that disables cached getter dispatch, even if a loader remains installed."""
+        return self.__dict__.get("_tensor_access_failure")
+
+    @_replan_failed_reason.setter
+    def _replan_failed_reason(self, failure: str | None) -> None:
+        self._tensor_loader_get = None
+        self._tensor_access_failure = failure
+        self._tensor_loader_get = (
+            getattr(self.__dict__.get("_active_tensor_loader"), "get", None) if failure is None else None
+        )
+
     def arm_non_destructive_first_loader(self) -> None:
         """Keep source weights intact on the first inference loader build.
 
@@ -659,11 +546,18 @@ class TensorManager:
         """Drop replan arming and any retained source-weight snapshot.
 
         Called when compiled activation is torn down or restarted so a later
-        eager/view re-offload cannot keep an obsolete model-sized host copy or
-        build another non-destructive loader from a stale flag.
+        eager/view re-offload cannot keep an obsolete model-sized host copy,
+        build another non-destructive loader from a stale flag, or stay poisoned
+        by a previous activation's re-plan failure.
         """
         self._first_loader_non_destructive = False
         self._replan_source_data = {}
+        self._replan_failed_reason = None
+
+    @property
+    def replan_failure_reason(self) -> str | None:
+        """Why the manager is unusable after a failed re-plan, or ``None`` if healthy."""
+        return self._replan_failed_reason
 
     def _validate_profile_mode_combination(self) -> None:
         """Reject impossible direct-mode / loader-type / trace combinations."""
@@ -754,7 +648,8 @@ class TensorManager:
                 offloaded parents (shared expert / multi-router shapes);
                 the vLLM ``logits_processor(lm_head, …)`` positional-arg
                 shape is *not* detected there and is instead handled at
-                runtime by the ``_make_tensor_getter`` fallback.
+                runtime by the :func:`flextensor.model_extension._make_tensor_getter`
+                fallback.
         """
         if self._non_offloaded_tensors_moved:
             return
@@ -906,10 +801,11 @@ class TensorManager:
                 self.prepare_profile_direct_mode()
             except BaseException:
                 # Suppress teardown errors so the original failure propagates.
-                try:
-                    self._teardown_profile_block_controller()
-                except Exception:
-                    logger.exception("Profile-setup cleanup failed; preserving the original error.")
+                for cleanup in (self._teardown_profile_block_controller, self._restore_owned_module_classes):
+                    try:
+                        cleanup()
+                    except Exception:
+                        logger.exception("Profile-setup cleanup failed; preserving the original error.")
                 raise
         else:
             self.prepare_profile_mode()
@@ -923,6 +819,8 @@ class TensorManager:
             # manager must run a fresh discovery/profile cycle.
             self._state_restored_from_profile = False
         else:
+            # Profiling getters must not outlive their loader, including a failed build.
+            self._restore_owned_module_classes()
             self.prepare_infer_mode()
             final_model = self.prepare_final_model(self.model)  # patch model
             self.model = None
@@ -1072,19 +970,18 @@ class TensorManager:
         """Return the profile-phase model for ``profile_mode`` in {``view``, ``getter``}.
 
         Must be called before :meth:`prepare_profile_direct_mode`. View mode
-        patches a copy with block-views and stages the controller into
-        ``self.tensor_layer_loader``; getter mode wraps in property getters.
-        No-op for ``torch_function``.
+        patches the model with block-views — in place for ``nn.Module``, on a
+        shallow copy for ``dict``-shaped models — and stages the controller into
+        ``self.tensor_layer_loader``; getter mode extends modules in place with
+        property getters. No-op for ``torch_function``.
         """
         if self._profile_uses_views:
-            # Patch a copy regardless of ``loader_type``: the view controller is
-            # a self-contained profile-only loader, torn down before inference.
-            profile_model = copy.copy(model) if isinstance(model, dict) else create_model_with_shared_tensors(model)
-            return self._prepare_view_profile_model(profile_model)
-        if self.loader_type in {"allocation_block_transfer", "raw_block_transfer"}:
-            profile_model = copy.copy(model) if isinstance(model, dict) else create_model_with_shared_tensors(model)
-            return self.prepare_model(profile_model)
-        if self.direct_enabled:
+            # Dict entries alias views directly, not through ``.data``, so teardown rewrites
+            # the container it was handed; copying keeps self.model out of that.
+            if isinstance(model, dict):
+                model = copy.copy(model)
+            return self._prepare_view_profile_model(model)
+        if self.loader_type in {"allocation_block_transfer", "raw_block_transfer"} or self.direct_enabled:
             return self.prepare_model(model)
         return model
 
@@ -1339,18 +1236,32 @@ class TensorManager:
             )
         self._log_inference_diagnostics(block_data)
 
-        # Match prepare_infer_mode: destructive by default; keep sources when a
-        # post-compile replan may rebuild the loader from compiled timings.
-        release_tensor_memory = not self._first_loader_non_destructive
-        self._create_loader(
-            loader_data,
-            prepare_state=False,
-            release_tensor_memory=release_tensor_memory,
+        self._build_first_inference_loader(
+            lambda release: self._create_loader(loader_data, prepare_state=False, release_tensor_memory=release)
         )
-        if self._first_loader_non_destructive:
-            # Snapshot before prepare_final_model repoints params onto rolling views.
-            self._replan_source_data = {tid: self.tensors_map[tid].data for tid in self.tensors_map}
-            # One-shot: later rebuilds / re-offloads must not inherit this arm.
+
+    def _build_first_inference_loader(self, build: Callable[[bool], None]) -> None:
+        """Consume the one-shot replan arm and retain source weights only after a successful build."""
+        release_tensor_memory = not self._first_loader_non_destructive
+        try:
+            build(release_tensor_memory)
+            if self._first_loader_non_destructive:
+                # Snapshot before prepare_final_model repoints params onto rolling views.
+                self._replan_source_data = {tid: self.tensors_map[tid].data for tid in self.tensors_map}
+        except Exception:
+            if self._first_loader_non_destructive:
+                # Also drop an earlier cycle's snapshot: replan's guard keys off this being
+                # non-empty and would rebuild from weights that no longer match the model.
+                self._replan_source_data = {}
+                logger.warning(
+                    "FlexTensor: non-destructive first-loader arm consumed by a failed loader build or "
+                    "source-weight snapshot; any subsequent build runs destructively, and a compiled "
+                    "re-plan will decline to rebuild rather than use stale source weights."
+                )
+            raise
+        finally:
+            # One-shot regardless of success or failure: a stale armed flag on
+            # retry would build another non-destructive loader from inconsistent state.
             self._first_loader_non_destructive = False
 
     def _setup_strategy_loader(self, data: LoaderInputData, *, prepare_state: bool = True) -> None:
@@ -1751,20 +1662,11 @@ class TensorManager:
         self.stats = compute_layer_statistics(self.layer_stats, self.tensor_statistics_map)
         self.memory_transfer_stats = self._get_memory_transfer_stats()
 
-        # Default: destructive first build. Re-plan arms ``_first_loader_non_destructive``
-        # so weights stay intact for the post-compile rebuild.
-        release_tensor_memory = not self._first_loader_non_destructive
-        self._compute_strategy_and_build_loader(
-            release_tensor_memory=release_tensor_memory,
-            duration_analyzer=duration_analyzer,
+        self._build_first_inference_loader(
+            lambda release: self._compute_strategy_and_build_loader(
+                release_tensor_memory=release, duration_analyzer=duration_analyzer
+            )
         )
-
-        if self._first_loader_non_destructive:
-            # Snapshot original ``.data`` before ``prepare_final_model`` repoints
-            # params onto loader-1's rolling views.
-            self._replan_source_data = {tid: self.tensors_map[tid].data for tid in self.tensors_map}
-            # One-shot: later rebuilds / re-offloads must not inherit this arm.
-            self._first_loader_non_destructive = False
 
     def _compute_strategy_and_build_loader(
         self,
@@ -1956,7 +1858,8 @@ class TensorManager:
         if not self._replan_source_data:
             logger.warning(
                 "FlexTensor re-plan: original-weight snapshot is missing "
-                "(_first_loader_non_destructive was not armed before the first build); "
+                "(_first_loader_non_destructive was not armed before the first build, or the "
+                "snapshot was dropped after a failed loader build); "
                 "refusing to rebuild to avoid corrupting weights. Keeping eager-profile strategy."
             )
             return False
@@ -1982,7 +1885,23 @@ class TensorManager:
         # Release loader-1 before rebuild; restore already detached ``param.data``.
         # Frees GPU blocks early so peak memory stays ~1x during re-plan.
         old_loader = self.tensor_layer_loader
-        self._release_loader_blocks(old_loader)
+        # A failed rebuild must not leave a released loader installed.
+        self.tensor_layer_loader = None
+        expect_gpu_blocks = self.loader_type in {"allocation_block_transfer", "raw_block_transfer"}
+        try:
+            problems = self._release_loader_blocks(old_loader, expect_gpu_blocks=expect_gpu_blocks)
+        except TransferStreamSynchronizationError as error:
+            self._orphaned_loaders.append((old_loader, expect_gpu_blocks))
+            self._replan_failed_reason = f"{type(error).__name__}: {error}"
+            raise
+        if problems:
+            # Keep partially released blocks reachable for shutdown retry.
+            self._orphaned_loaders.append((old_loader, expect_gpu_blocks))
+            logger.warning(
+                "FlexTensor re-plan: previous loader was not fully released (%s); "
+                "GPU memory pressure may cause OOM during rebuild. Retained for retry at shutdown().",
+                "; ".join(problems),
+            )
 
         # Recompute strategy + build the destructive inference loader from the
         # (now-restored) source weights. ``self.model`` is temporarily set so the
@@ -1995,10 +1914,15 @@ class TensorManager:
             self.prepare_final_model(model)
         except Exception as exc:
             self.stats = saved_stats
+            # Retain source weights: prepare_final_model may have partially installed dead views.
+            self._replan_failed_reason = f"{type(exc).__name__}: {exc}"
+            # Log the traceback: this crosses vLLM/Ray boundaries that drop __cause__.
+            logger.exception("FlexTensor re-plan: rebuild failed after releasing the inference loader.")
             raise RuntimeError(
-                "FlexTensor compiled-offload: replan failed after releasing the inference loader. "
-                "Inference is unsafe. Restart the process; free GPU memory and retry, or use "
-                "compiled view-profile (compile_fn + profile_mode='view') instead of replan."
+                f"FlexTensor compiled-offload: replan failed after releasing the inference loader "
+                f"(underlying error: {type(exc).__name__}: {exc}). Inference is unsafe. Restart the process; "
+                "free GPU memory and retry, or use compiled view-profile "
+                "(compile_fn + profile_mode='view') instead of replan."
             ) from exc
         finally:
             self.model = None
@@ -2012,20 +1936,51 @@ class TensorManager:
             torch.cuda.empty_cache()
         return True
 
-    def _release_loader_blocks(self, loader: Any) -> None:
-        """Release a loader's pinned CPU blocks and GPU allocations.
+    def _release_orphaned_loaders(self) -> None:
+        """Retry releasing loaders whose re-plan teardown only partially succeeded.
 
-        Re-plan helper: frees loader-1 before rebuild. Best-effort — failures
-        are logged, never raised.
+        Best-effort: a loader that fails again is dropped, since shutdown() is the
+        last chance to free it and there is nothing further to retry against.
         """
-        if loader is None:
+        if not self._orphaned_loaders:
             return
+        pending, self._orphaned_loaders = self._orphaned_loaders, []
+        for index, (loader, expect_gpu_blocks) in enumerate(pending):
+            # Missing block-release hooks must still count as failures on retry.
+            try:
+                problems = self._release_loader_blocks(loader, expect_gpu_blocks=expect_gpu_blocks)
+            except TransferStreamSynchronizationError:
+                self._orphaned_loaders.extend(pending[index:])
+                raise
+            if problems:
+                logger.warning(
+                    "FlexTensor shutdown: retained loader %s still not fully released (%s); "
+                    "its blocks leak until process exit.",
+                    type(loader).__name__,
+                    "; ".join(problems),
+                )
+
+    def _release_loader_blocks(self, loader: Any, *, expect_gpu_blocks: bool) -> list[str]:
+        """Release CPU/GPU blocks; return failures, including missing required hooks.
+
+        ``expect_gpu_blocks`` requires a GPU release hook. Synchronization errors propagate."""
+        if loader is None:
+            return []
+
+        problems = []
+
         shutdown = getattr(loader, "shutdown", None)
         if callable(shutdown):
             try:
                 shutdown()
+            except TransferStreamSynchronizationError:
+                raise
             except Exception:  # best-effort cleanup must not abort inference
                 logger.exception("FlexTensor re-plan: error releasing the previous loader's CPU blocks.")
+                problems.append("shutdown() raised, so pinned CPU blocks may be retained")
+        else:
+            problems.append("loader exposes no shutdown(), so pinned CPU blocks were never released")
+
         controller = getattr(loader, "allocation_controller", None)
         release_gpu_blocks = getattr(controller, "release_gpu_blocks", None)
         if callable(release_gpu_blocks):
@@ -2033,8 +1988,18 @@ class TensorManager:
                 release_gpu_blocks()
             except Exception:  # best-effort cleanup must not abort inference
                 logger.exception("FlexTensor re-plan: error releasing the previous loader's GPU blocks.")
+                problems.append("release_gpu_blocks() raised, so GPU blocks may be retained")
+        elif expect_gpu_blocks:
+            problems.append(
+                "loader exposes no allocation_controller.release_gpu_blocks(), so GPU blocks were never released"
+            )
+
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            try:
+                torch.cuda.empty_cache()
+            except Exception:  # a sticky CUDA error must not abort the rest of teardown
+                logger.exception("FlexTensor re-plan: empty_cache() failed after releasing the loader.")
+        return problems
 
     def prepare_tensor_manager_state(
         self,
@@ -2414,8 +2379,9 @@ class TensorManager:
     def mark_current_trap_tainted(self) -> None:
         """Mark the active trap window as corrupted; its duration sample will be dropped.
 
-        Called by :func:`_make_tensor_getter` when a cross-module reference
-        forces an inline CPU->GPU copy. No-op when no trap is active (see
+        Called by :func:`flextensor.model_extension._promote_cross_layer_tensor` when a
+        cross-module reference forces an inline CPU->GPU copy. No-op when no trap is
+        active (see
         :meth:`_is_trap_active`) — getter calls outside a trap window must
         not poison a future trap's duration sample.
         """
@@ -2487,19 +2453,15 @@ class TensorManager:
                 discarded_data = torch.empty(0, dtype=current_data.dtype, device=current_data.device)
                 set_tensor_data(tensor, discarded_data)
 
-    def shutdown(self, *, preserve_model: bool = True) -> None:  # noqa: C901
-        """Release TensorManager resources.
-
-        Args:
-            preserve_model: Restore loader-managed tensor values before
-                releasing their backing blocks. When ``False``, detach those
-                tensors without copying their values; the model is unusable
-                afterward and must be discarded.
-        """
+    def _restore_owned_module_classes(self) -> None:
+        """Remove this manager's getters, keeping failed restorations available for retry."""
         class_restore_error: Exception | None = None
-        for module, original_class in reversed(list(self._in_place_original_classes.items())):
+        for module in reversed(list(self._in_place_original_classes)):
             try:
-                module.__class__ = original_class
+                extension = _extension_class(module)
+                owner_ref = extension.__dict__["_flextensor_manager_ref"] if extension is not None else None
+                if owner_ref is not None and owner_ref() is self:
+                    restore_nn_module(module)
             except Exception as error:
                 if class_restore_error is None:
                     class_restore_error = error
@@ -2508,21 +2470,37 @@ class TensorManager:
         if class_restore_error is not None:
             raise class_restore_error
 
+    def shutdown(self, *, preserve_model: bool = True) -> None:
+        """Release TensorManager resources.
+
+        Args:
+            preserve_model: Restore loader-managed tensor values before
+                releasing their backing blocks. When ``False``, detach those
+                tensors without copying their values; the model is unusable
+                afterward and must be discarded.
+        """
+        self._restore_owned_module_classes()
+
         if preserve_model:
             self._restore_block_loader_tensor_data()
         else:
             self._discard_block_loader_tensor_data()
         teardown_error: Exception | None = None
-        try:
-            # If a view-mode profile is still in flight, restore ``.data`` first
-            # so model parameters don't end up aliasing freed GPU storage.
-            self._teardown_profile_block_controller()
-            if self.tensor_layer_loader is not None:
-                self.tensor_layer_loader.shutdown()
-        except TransferStreamSynchronizationError:
-            raise
-        except Exception as error:
-            teardown_error = error
+        cleanup_steps = [
+            self._teardown_profile_block_controller,
+            # Profile teardown can clear this reference; resolve it afterwards.
+            lambda: self.tensor_layer_loader.shutdown() if self.tensor_layer_loader is not None else None,
+            self._release_orphaned_loaders,
+        ]
+        for cleanup in cleanup_steps:
+            try:
+                cleanup()
+            except TransferStreamSynchronizationError:
+                # Outstanding transfers may still read pinned storage.
+                raise
+            except Exception as error:
+                if teardown_error is None:
+                    teardown_error = error
         try:
             self.host_pinner.release_all()
         except Exception:
@@ -2546,8 +2524,8 @@ class TensorManager:
                 See `GPUMemoryUsage` for field details.
 
         Raises:
-            RuntimeError: If called before inference mode is initialized
-                (tensor_layer_loader is None)
+            RuntimeError: If called before inference mode is initialized or after a
+                failed compiled re-plan.
 
         Examples:
             >>> tensor_manager.initialize_inference()
@@ -2556,6 +2534,13 @@ class TensorManager:
             >>> print(f"Unmapped tensors: {usage.unmapped_tensors_mb:.2f} MB")
             >>> print(f"Total: {usage.total_mb:.2f} MB")
         """
+        if self._replan_failed_reason is not None:
+            msg = (
+                "Cannot get GPU memory usage: the inference loader was released for a compiled "
+                f"strategy re-plan that then failed ({self._replan_failed_reason}). "
+                "This manager is unusable; restart the process."
+            )
+            raise RuntimeError(msg)
         if self.tensor_layer_loader is None:
             msg = "Cannot get GPU memory usage before inference mode is initialized"
             raise RuntimeError(msg)
@@ -2726,6 +2711,9 @@ class TensorManager:
 
     def prepare_final_model(self, model: Any, *, in_place: bool = False) -> Any:
         if self.loader_type in {"allocation_block_transfer", "raw_block_transfer"}:
+            # Remove the profile getter descriptors before installing block views: block
+            # loaders expose no ``get()``, so a surviving getter hard-fails on first read.
+            restore_model(model)
             return self.prepare_view_model(model)
         if self.direct_enabled:
             return self.prepare_model(model, in_place=in_place)
@@ -2737,5 +2725,12 @@ class TensorManager:
             if isinstance(model, dict):
                 new_model = ModelDict(self, model)
             elif isinstance(model, torch.nn.Module):
-                new_model = prepare_model(model, self, in_place=in_place)
+                try:
+                    new_model = prepare_model(model, self)
+                finally:
+                    # Track only our classes, including failed rollback remnants.
+                    for module in model.modules():
+                        extension = _extension_class(module)
+                        if extension is not None and extension.__dict__["_flextensor_manager_ref"]() is self:
+                            self._in_place_original_classes[module] = extension.__dict__["_flextensor_base_class"]
         return new_model

@@ -157,8 +157,11 @@ python "$SCRIPT_DIR/summarize_results.py" "$RESULTS_DIR"
 
 # Pytest-style integration tests (not driven by run_single_test.py).
 echo ""
-echo "Running pytest integration tests..."
+echo "Running pytest-style integration tests..."
 PYTEST_ARGS=(-v -rA -s --tb=short --maxfail=3 --durations=10)
 [ -n "${PYTEST_MARKER:-}" ] && PYTEST_ARGS+=(-m "$PYTEST_MARKER")
-timeout "${TIMEOUT:-1800}" python3 -m pytest "$SCRIPT_DIR/test_profile_view_mode_integration.py" \
-  "$SCRIPT_DIR/test_default_device_integration.py" "${PYTEST_ARGS[@]}"
+timeout "${TIMEOUT:-1800}" python3 -m pytest \
+  "$SCRIPT_DIR/test_profile_view_mode_integration.py" \
+  "$SCRIPT_DIR/test_default_device_integration.py" \
+  "$SCRIPT_DIR/test_model_object_contract_integration.py" \
+  "${PYTEST_ARGS[@]}"

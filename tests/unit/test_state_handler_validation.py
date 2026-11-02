@@ -529,6 +529,50 @@ class TestRestoreStateWithValidation:
         assert "valid.view" not in restored_state.view_tensors_names
 
 
+@pytest.mark.parametrize("as_dict", [False, True])
+@pytest.mark.parametrize("timed", [False, True])
+@pytest.mark.parametrize("all_resident", [False, True])
+@pytest.mark.parametrize("exclude_residents", [False, True])
+def test_restore_strategy_tracks_in_pattern_residents(as_dict, timed, all_resident, exclude_residents):
+    """Only out-of-pattern residents bypass loader ownership, even without timings."""
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    if as_dict:
+        model = dict(model.named_parameters())
+    parameters = model if as_dict else dict(model.named_parameters())
+    names = list(parameters)
+    state = create_mock_state(names, model=model)
+    resident_names = names if all_resident else names[:1]
+    state.gpu_tensors_names = resident_names
+    for strategy in (state.load_strategy, state.release_strategy):
+        strategy["layer_0"] = [stat for stat in strategy["layer_0"] if stat.name not in resident_names]
+    if not timed:
+        state.stats[0] = state.stats[0].model_copy(
+            update={"tensors": [stat for stat in state.stats[0].tensors if stat.name not in resident_names]}
+        )
+
+    tm = MagicMock()
+    tm.loader_type = "strategy"
+    tm.include_patterns = ["*"]
+    tm.exclude_patterns = resident_names if exclude_residents else []
+    tm.use_trace_tensor = False
+    tm.device_gpu = torch.device("cpu")
+    tm.host_pinner = HostPinner()
+    tm.should_pin_in_preprocess.return_value = False
+    tm.move_top_level_buffers_to_gpu = False
+    tm.traced_tensors = set()
+    TensorManagerStateHandler(tm).restore_state(model, state)
+
+    for name in names:
+        tensor = parameters[name]
+        if exclude_residents and name in resident_names:
+            assert id(tensor) not in tm.tensors_map
+            assert id(tensor) not in tm.traced_tensors
+        else:
+            assert tm.tensors_map.get(id(tensor)) is tensor
+            assert id(tensor) in tm.traced_tensors
+    assert tm.tensor_manager_state.gpu_tensors_names == resident_names
+
+
 class TestRestoreStateForwardsHostPinner:
     """restore_state must forward the manager's HostPinner into preprocess_model.
 

@@ -24,6 +24,7 @@ Hooks are essential for:
 - Advanced training techniques
 """
 
+import copy
 import warnings
 from unittest.mock import MagicMock, patch
 
@@ -31,14 +32,16 @@ import pytest
 import torch
 from torch import nn
 
+from flextensor.model_extension import prepare_model, restore_model
 from flextensor.offload_manager import OffloadConfig, OffloadManager, OffloadPhase
-from flextensor.tensor_processors import create_model_with_shared_tensors
 
 
 @pytest.mark.parametrize("registrations", [1, 2])
 def test_ring_completion_survives_swaps_and_removal(registrations):
     original = nn.ModuleList([nn.Identity(), nn.Identity()])
-    profile = create_model_with_shared_tensors(original)
+    tensor_manager = MagicMock()
+    profile = prepare_model(original, tensor_manager)
+    assert profile is original
     manager = OffloadManager("ring-hook-regression")
     manager._model = profile
     calls = []
@@ -48,8 +51,11 @@ def test_ring_completion_survives_swaps_and_removal(registrations):
 
     handles = [profile[-1].register_forward_hook(completed) for _ in range(registrations)]
     try:
-        for root in (original, profile, original):
-            manager._swap_to_new_model(root, OffloadPhase.INFERENCE)
+        for phase in (OffloadPhase.PROFILING, OffloadPhase.INFERENCE):
+            root = (
+                prepare_model(original, tensor_manager) if phase is OffloadPhase.PROFILING else restore_model(original)
+            )
+            manager._swap_to_new_model(root, phase)
             calls.clear()
             root[-1](torch.ones(1))
             assert len(calls) == registrations
@@ -63,25 +69,30 @@ def test_ring_completion_survives_swaps_and_removal(registrations):
         for handle in handles:
             handle.remove()
         manager.release()
+        restore_model(original)
 
 
-@pytest.mark.parametrize("register_on_copy", [True, False])
-def test_late_backward_hook_survives_swaps_and_removal(register_on_copy):
+@pytest.mark.parametrize("register_before_extension", [True, False])
+def test_late_backward_hook_survives_swaps_and_removal(register_before_extension):
     original = nn.ModuleList([nn.Identity()])
-    profile = create_model_with_shared_tensors(original)
+    tensor_manager = MagicMock()
     manager = OffloadManager("late-backward-hook-regression")
-    manager._model = profile
+    manager._model = original
     calls = []
 
     def double_gradient(module, grad_input, _grad_output):
         calls.append(module)
         return (grad_input[0] * 2,)
 
-    registered = profile if register_on_copy else original
-    handle = registered[0].register_full_backward_hook(double_gradient)
+    if not register_before_extension:
+        prepare_model(original, tensor_manager)
+    handle = original[0].register_full_backward_hook(double_gradient)
     try:
-        for root in (original, profile, original):
-            manager._swap_to_new_model(root, OffloadPhase.INFERENCE)
+        for phase in (OffloadPhase.PROFILING, OffloadPhase.INFERENCE):
+            root = (
+                prepare_model(original, tensor_manager) if phase is OffloadPhase.PROFILING else restore_model(original)
+            )
+            manager._swap_to_new_model(root, phase)
             calls.clear()
             x = torch.ones(1, requires_grad=True)
             root[0](x).sum().backward()
@@ -89,7 +100,8 @@ def test_late_backward_hook_survives_swaps_and_removal(register_on_copy):
             torch.testing.assert_close(x.grad, torch.full_like(x, 2))
         handle.remove()
         calls.clear()
-        for root in (original, profile):
+        for extended in (True, False):
+            root = prepare_model(original, tensor_manager) if extended else restore_model(original)
             x = torch.ones(1, requires_grad=True)
             root[0](x).sum().backward()
             torch.testing.assert_close(x.grad, torch.ones_like(x))
@@ -97,6 +109,7 @@ def test_late_backward_hook_survives_swaps_and_removal(register_on_copy):
     finally:
         handle.remove()
         manager.release()
+        restore_model(original)
 
 
 @pytest.mark.parametrize("shared", [True, False])
@@ -111,7 +124,7 @@ def test_late_backward_hook_survives_swaps_and_removal(register_on_copy):
 def test_hook_registry_transfer_preserves_registration(shared, register, registry):
     original = nn.ModuleList([nn.Identity()])
     handle = getattr(original[0], register)(lambda *_args: None)
-    target = create_model_with_shared_tensors(original) if shared else nn.ModuleList([nn.Identity()])
+    target = nn.ModuleList([copy.copy(original[0])]) if shared else nn.ModuleList([nn.Identity()])
     manager = OffloadManager("registry-regression")
     try:
         manager._transfer_hooks(original, target)
@@ -142,7 +155,7 @@ def test_copied_hooks_preserve_kwargs_and_always_call(shared):
 
     pre = original[0].register_forward_pre_hook(before, with_kwargs=True)
     post = original[0].register_forward_hook(after, with_kwargs=True, always_call=True)
-    target = create_model_with_shared_tensors(original) if shared else nn.ModuleList([Raising()])
+    target = nn.ModuleList([copy.copy(original[0])]) if shared else nn.ModuleList([Raising()])
     manager = OffloadManager("kwargs-regression")
     try:
         manager._transfer_hooks(original, target)
