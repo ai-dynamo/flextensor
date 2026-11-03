@@ -497,7 +497,8 @@ def test_build_state_benchmarks_transfers_for_every_profile_mode(
     monkeypatch.setattr(
         bootstrap_module,
         "benchmark_memory_transfers",
-        lambda layer_stats, actual_device: benchmark_calls.append((layer_stats, actual_device)) or benchmark_result,
+        lambda layer_stats, actual_device, **kwargs: benchmark_calls.append((layer_stats, actual_device, kwargs))
+        or benchmark_result,
         raising=False,
     )
     monkeypatch.setattr(
@@ -512,7 +513,7 @@ def test_build_state_benchmarks_transfers_for_every_profile_mode(
     )
 
     expected_layer_stats = merged.layer_stats if profile_mode == "accepted" else scan.layer_stats
-    assert benchmark_calls == [(expected_layer_stats, device)]
+    assert benchmark_calls == [(expected_layer_stats, device, {"host_pinner": None})]
     assert build_calls[0][1].get("memory_stats") is benchmark_result
 
 

@@ -308,8 +308,18 @@ A pre-allocated GPU memory region used by block-based transfer modes
 controlled by `OffloadConfig.num_blocks` and `min_blocks`.
 
 !!! note "Block vs offload_block()"
-    "Block" in the transfer context means a GPU memory region. `offload_block()`
-    is an unrelated API — it is a context manager for [manual traps](#manual-trap).
+    "Block" alone in the transfer context means a GPU memory region; its CPU
+    counterpart is a [host block](#host-block). `offload_block()` is an unrelated
+    API — it is a context manager for [manual traps](#manual-trap).
+
+### Host Block
+
+A pinned CPU memory region that packs offloaded weights for block-based transfer
+modes, so they reach a [memory block](#memory-block) in large contiguous copies.
+With `pinned_memory_mode="host_register"`, a host block of one huge page or more
+starts on a huge-page boundary and uses transparent huge pages, which speeds up
+host-to-device copies on many hosts, most where the IOMMU translates DMA
+addresses. With SHM, host blocks live in the shared segment instead.
 
 ### Transfer Window
 
@@ -320,7 +330,8 @@ module executes on GPU. [Gap traps](#gap-trap) extend transfer windows.
 
 Page-locked CPU memory that enables asynchronous, non-blocking CPU-to-GPU
 transfers via DMA (Direct Memory Access). Controlled by
-`OffloadConfig.pinned_memory`.
+`OffloadConfig.pinned_memory`; `OffloadConfig.pinned_memory_mode` chooses how
+the memory is pinned.
 
 ---
 

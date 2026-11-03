@@ -1585,7 +1585,7 @@ class TensorManager:
             (KnapsackStrategy, GreedyStrategy, NthLayerStrategy, UniqueBlockResidentStrategy, AllLayersStrategy),
         ):
             return extract_memory_transfers_from_layer_stats(self.stats)
-        return benchmark_memory_transfers(self.stats, self.device_gpu)
+        return benchmark_memory_transfers(self.stats, self.device_gpu, host_pinner=self.host_pinner)
 
     def get_memory_transfer_stats(self) -> dict[int, float] | None:
         """Get the memory transfer statistics computed during profiling.

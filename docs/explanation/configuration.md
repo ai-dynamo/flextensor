@@ -239,7 +239,7 @@ config = OffloadConfig(pinned_memory=False)
 `pinned_memory_mode` controls *how* the pinning is done:
 
 - `"torch"` (default) — `tensor.pin_memory()`. Copies the tensor into a fresh pinned allocation from PyTorch's caching pinned allocator, which rounds the allocation up to the next power of two and can substantially inflate host memory usage.
-- `"host_register"` — `cudaHostRegister`. Pins the existing allocation in place; no copy, no power-of-two rounding. Requires CUDA; on a CUDA host with a broken `cudart` binding, falls back to `"torch"` with a warning. On a CPU-only host, `pinned_memory=True` raises `RuntimeError` at `OffloadManager`/`TensorManager` construction — set `pinned_memory=False` for CPU-only deployments. Use this when host RAM is the bottleneck.
+- `"host_register"` — `cudaHostRegister`. Pins the existing allocation in place; no copy, no power-of-two rounding. Requires CUDA; on a CUDA host with a broken `cudart` binding, falls back to `"torch"` with a warning. On a CPU-only host, `pinned_memory=True` raises `RuntimeError` at `OffloadManager`/`TensorManager` construction — set `pinned_memory=False` for CPU-only deployments. [Host blocks](../glossary.md#host-block) of one huge page or more start on a huge-page boundary and use transparent huge pages, which speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses. If they land on small pages, FlexTensor logs a warning that names `/sys/kernel/mm/transparent_hugepage/enabled`. Use this mode when host RAM or host-to-device bandwidth is the bottleneck.
 
 ```python
 config = OffloadConfig(pinned_memory=True, pinned_memory_mode="host_register")

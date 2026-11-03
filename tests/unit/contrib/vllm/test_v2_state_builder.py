@@ -67,7 +67,7 @@ def test_build_state_merges_only_profile_compute_durations_onto_fresh_tensor_ids
     monkeypatch.setattr(
         bootstrap_module,
         "benchmark_memory_transfers",
-        lambda _stats, _device: current_memory_stats,
+        lambda _stats, _device, **_kwargs: current_memory_stats,
     )
     old_offloader, old_model = _state_offloader(bootstrap_module, monkeypatch)
     _set_cuda_snapshot(monkeypatch, bootstrap_module, available=100, total=200)

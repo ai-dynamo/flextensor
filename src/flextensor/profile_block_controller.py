@@ -246,9 +246,9 @@ class ProfileBlockController:
             cpu = torch.empty(0, dtype=torch.uint8, device="cpu")
             gpu = torch.empty(0, dtype=torch.uint8, device=device_gpu)
         else:
-            cpu = torch.zeros(self._block_size, dtype=torch.uint8, device="cpu")
+            # Same host block allocation as inference blocks, so profiled H2D copies match inference bandwidth.
+            cpu = self._pinner.allocate(self._block_size, zeroed=True)
             gpu = torch.zeros(self._block_size, dtype=torch.uint8, device=device_gpu)
-        cpu = self._pinner.pin(cpu)
         return cpu, gpu
 
     def _build_view_map(self, block: torch.Tensor) -> dict[int, torch.Tensor]:

@@ -51,7 +51,7 @@ def bootstrap_module(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
     try:
         module = importlib.import_module("flextensor.contrib.vllm.v2.offloader")
-        monkeypatch.setattr(module, "benchmark_memory_transfers", lambda _stats, _device: {8: 0.1})
+        monkeypatch.setattr(module, "benchmark_memory_transfers", lambda _stats, _device, **_kwargs: {8: 0.1})
         module._test_initialized_logger_names = initialized_logger_names
         yield module
     finally:

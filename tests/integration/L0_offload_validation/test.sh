@@ -164,4 +164,5 @@ timeout "${TIMEOUT:-1800}" python3 -m pytest \
   "$SCRIPT_DIR/test_profile_view_mode_integration.py" \
   "$SCRIPT_DIR/test_default_device_integration.py" \
   "$SCRIPT_DIR/test_model_object_contract_integration.py" \
+  "$SCRIPT_DIR/test_host_block_pinning_integration.py" \
   "${PYTEST_ARGS[@]}"

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -905,6 +906,111 @@ class TestHostPinner:
         broken.untyped_storage.side_effect = RuntimeError("no storage")
 
         assert pinner.is_pinned(broken) is False
+
+
+def _is_mapped(addr: int) -> bool:
+    with Path("/proc/self/maps").open() as f:
+        return any(int(lo, 16) <= addr < int(hi, 16) for lo, hi in (line.split()[0].split("-") for line in f))
+
+
+def _thp_mode() -> str:
+    try:
+        return Path("/sys/kernel/mm/transparent_hugepage/enabled").read_text().split("[")[1].split("]")[0]
+    except (OSError, IndexError):
+        return "never"
+
+
+def _thp_fault_fallbacks() -> int:
+    for line in Path("/proc/vmstat").read_text().splitlines():
+        name, value = line.split()
+        if name == "thp_fault_fallback":
+            return int(value)
+    return 0
+
+
+_HUGE_PAGE = host_pinning._huge_page_bytes()  # noqa: SLF001
+_needs_thp = pytest.mark.skipif(_HUGE_PAGE == 0, reason="kernel has no transparent huge page support")
+
+
+class TestHostPinnerAllocate:
+    """Pinned block allocation through :meth:`HostPinner.allocate`."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_backing_check(self, monkeypatch):
+        monkeypatch.setattr(host_pinning, "_huge_page_backing_checked", False)
+
+    @_needs_thp
+    def test_host_register_registers_huge_page_aligned_zeroed_block(self, fake_cudart):
+        nbytes = 3 * _HUGE_PAGE + 4096 + 7
+        pinner = HostPinner(HostPinRegistry())
+
+        block = pinner.allocate(nbytes)
+
+        assert block.dtype == torch.uint8
+        assert block.numel() == nbytes
+        assert block.data_ptr() % _HUGE_PAGE == 0
+        assert fake_cudart.register_calls == [(block.data_ptr(), nbytes, 1)]
+        assert pinner.is_pinned(block)
+        assert int(block.count_nonzero()) == 0
+
+    @_needs_thp
+    @pytest.mark.skipif(_thp_mode() == "never", reason="transparent huge pages disabled on this host")
+    def test_host_register_block_lands_on_huge_pages(self, fake_cudart):
+        fallbacks = _thp_fault_fallbacks()
+        block = HostPinner(HostPinRegistry()).allocate(4 * _HUGE_PAGE)
+        block.fill_(1)  # the fake cudart does not fault pages in as cudaHostRegister does
+
+        start = block.data_ptr()
+        if _thp_fault_fallbacks() > fallbacks:
+            pytest.skip("kernel fell back to small pages, e.g. on fragmented memory")
+        assert host_pinning._anon_huge_page_bytes(start, start + block.numel()) >= 2 * _HUGE_PAGE  # noqa: SLF001
+
+    @_needs_thp
+    def test_release_unmaps_huge_page_block(self, fake_cudart):
+        pinner = HostPinner(HostPinRegistry())
+        block = pinner.allocate(2 * _HUGE_PAGE)
+        start = block.data_ptr()
+        del block
+
+        assert _is_mapped(start)  # the registry keeps the block alive until release
+        pinner.release_all()
+        assert not _is_mapped(start)
+
+    @_needs_thp
+    def test_warns_once_naming_thp_setting_when_block_is_on_small_pages(self, fake_cudart, monkeypatch, caplog):
+        monkeypatch.setattr(host_pinning, "_anon_huge_page_bytes", lambda _start, _end: 0)
+        pinner = HostPinner(HostPinRegistry())
+
+        with caplog.at_level("WARNING", logger=host_pinning.__name__):
+            pinner.allocate(_HUGE_PAGE)
+            pinner.allocate(_HUGE_PAGE)
+
+        warnings = [r for r in caplog.records if "transparent_hugepage/enabled" in r.getMessage()]
+        assert len(warnings) == 1
+
+    @pytest.mark.parametrize("zeroed", [True, False])
+    def test_host_register_block_below_huge_page_is_pinned_in_place(self, fake_cudart, zeroed):
+        pinner = HostPinner(HostPinRegistry())
+
+        block = pinner.allocate(4096, zeroed=zeroed)
+
+        assert block.numel() == 4096
+        assert fake_cudart.register_calls == [(block.untyped_storage().data_ptr(), 4096, 1)]
+        if zeroed:
+            assert int(block.count_nonzero()) == 0
+
+    def test_torch_mode_pins_with_pin_memory(self, monkeypatch):
+        pinned = torch.zeros(_HUGE_PAGE or 4096, dtype=torch.uint8)
+        monkeypatch.setattr(torch.Tensor, "pin_memory", lambda _self: pinned)
+
+        assert HostPinner().allocate(pinned.numel(), zeroed=True) is pinned
+
+    def test_noop_pinner_returns_unpinned_zeroed_block(self, fake_cudart):
+        block = NoOpHostPinner().allocate(4096, zeroed=True)
+
+        assert block.numel() == 4096
+        assert int(block.count_nonzero()) == 0
+        assert fake_cudart.register_calls == []
 
 
 class TestMakeHostPinner:

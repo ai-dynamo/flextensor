@@ -168,11 +168,9 @@ class AllocationBlock:
             return torch.frombuffer(shm_block.buf, dtype=torch.uint8)
 
         # Use regular memory
-        # Create tensor on specified device first
-        tensor = torch.empty(nbytes, dtype=torch.uint8, device=device)
         if pin_memory and device == "cpu":
-            tensor = self.host_pinner.pin(tensor)
-        return tensor
+            return self.host_pinner.allocate(nbytes)
+        return torch.empty(nbytes, dtype=torch.uint8, device=device)
 
     def _prepare_views(self) -> None:
         block = self._require_block()

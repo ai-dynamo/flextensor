@@ -17,6 +17,7 @@ import flextensor
 from flextensor.config import OffloadConfig
 from flextensor.contrib.vllm.v2 import model_scan, state_builder
 from flextensor.contrib.vllm.v2.errors import VllmFlexTensorV2Error
+from flextensor.host_pinning import make_host_pinner
 from flextensor.memory_transfer_benchmark import benchmark_memory_transfers
 from flextensor.offload_manager import OffloadManager
 from flextensor.state_handler import TensorManagerState
@@ -283,7 +284,9 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
             except (ValueError, VllmFlexTensorV2Error) as exc:
                 self.profile_rejection_reason = str(exc)
                 LOGGER.warning("saved profile is incompatible; using conservative statistics: %s", exc)
-        memory_stats = benchmark_memory_transfers(scan_result.layer_stats, resolved_device)
+        host_register = config.pinned_memory and config.pinned_memory_mode == "host_register"
+        host_pinner = make_host_pinner(True, "host_register") if host_register else None
+        memory_stats = benchmark_memory_transfers(scan_result.layer_stats, resolved_device, host_pinner=host_pinner)
         self._state_built = True
         self._live_units.clear()
         return state_builder.build_conservative_state(

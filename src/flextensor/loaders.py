@@ -940,8 +940,7 @@ class RawBlockController:
 
             # Allocate CPU block for this layer.
             total_size = label_to_size_map[label]
-            block = torch.zeros(total_size, dtype=torch.uint8, device=self.device_cpu)
-            block = self.host_pinner.pin(block)
+            block = self.host_pinner.allocate(total_size, zeroed=True)
             self.block_map_cpu[label] = block
             self.block_map_cpu_sizes[label] = block.size(0)
 

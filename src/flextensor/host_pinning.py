@@ -9,8 +9,12 @@ allocator and ``cudaHostRegister`` in-place registration. Construct via
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import logging
+import mmap
 import threading
+from pathlib import Path
 from typing import Any, Final, Literal
 
 import torch
@@ -166,6 +170,74 @@ def _warn_unregister_failed(ptr: int, detail: str, *, exc_info: bool = False) ->
         detail,
         exc_info=exc_info,
     )
+
+
+_THP_SYSFS: Final[Path] = Path("/sys/kernel/mm/transparent_hugepage")
+
+# Set once the first huge-page block has been checked, so the check (a /proc/self/smaps scan) runs once per process.
+_huge_page_backing_checked = False
+
+
+@functools.cache
+def _huge_page_bytes() -> int:
+    """Return the transparent huge page size, or 0 when the kernel has no THP support (e.g. non-Linux)."""
+    try:
+        return int((_THP_SYSFS / "hpage_pmd_size").read_text())
+    except (OSError, ValueError):
+        return 0
+
+
+def _huge_page_buffer(nbytes: int, huge_page_bytes: int) -> torch.Tensor:
+    """Map ``nbytes`` of zeroed host memory that starts on a huge-page boundary.
+
+    DMA from 4 KiB-page host memory runs below PCIe line rate on many hosts, most where the IOMMU translates DMA
+    addresses; huge pages fix it only when the registered range also starts on a huge-page boundary. The range is
+    advised for transparent huge pages, which fault in on first touch (``cudaHostRegister`` touches every page). The
+    returned tensor keeps the mapping alive; its storage starts at the aligned address, so pinning the storage
+    registers exactly the aligned range.
+    """
+    mapping = mmap.mmap(-1, nbytes + huge_page_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    offset = -ctypes.addressof(ctypes.c_char.from_buffer(mapping)) % huge_page_bytes
+    huge_bytes = nbytes // huge_page_bytes * huge_page_bytes
+    if huge_bytes:
+        mapping.madvise(mmap.MADV_HUGEPAGE, offset, huge_bytes)
+    return torch.frombuffer(memoryview(mapping)[offset : offset + nbytes], dtype=torch.uint8)
+
+
+def _anon_huge_page_bytes(start: int, end: int) -> int:
+    """Return how many bytes of the mappings overlapping ``[start, end)`` sit on transparent huge pages."""
+    total, in_range = 0, False
+    with Path("/proc/self/smaps").open() as f:
+        for line in f:
+            field = line.split(maxsplit=2)
+            if ":" not in field[0]:
+                lo, hi = (int(x, 16) for x in field[0].split("-"))
+                in_range = lo < end and hi > start
+            elif in_range and field[0] == "AnonHugePages:":
+                total += int(field[1]) * 1024
+    return total
+
+
+def _check_huge_page_backing(tensor: torch.Tensor, huge_page_bytes: int) -> None:
+    """Warn once per process when a pinned huge-page block landed on small pages."""
+    global _huge_page_backing_checked
+    if _huge_page_backing_checked:
+        return
+    _huge_page_backing_checked = True
+    start = tensor.data_ptr()
+    expected = tensor.numel() // huge_page_bytes * huge_page_bytes
+    try:
+        actual = _anon_huge_page_bytes(start, start + tensor.numel())
+    except OSError:
+        return
+    if actual * 2 < expected:
+        logger.warning(
+            "Pinned host blocks are on small pages (%d of %d bytes on huge pages), so host-to-device copies may run "
+            "well below PCIe bandwidth. Set %s/enabled to 'madvise' or 'always' to use huge pages.",
+            actual,
+            expected,
+            _THP_SYSFS,
+        )
 
 
 class HostPinRegistry:
@@ -398,6 +470,26 @@ class HostPinner:
             self._registry.pin_in_place(tensor)
             return tensor
         return tensor.pin_memory()
+
+    def allocate(self, nbytes: int, *, zeroed: bool = False) -> torch.Tensor:
+        """Return a new pinned ``uint8`` CPU tensor of ``nbytes`` bytes.
+
+        In host_register mode, a block of at least one huge page is mapped on a huge-page boundary and advised for
+        transparent huge pages before registration, which lifts host-to-device bandwidth on many hosts. Such a
+        block is always zeroed. Smaller blocks, and torch mode, allocate with PyTorch and pin via :meth:`pin`.
+
+        Args:
+            nbytes: Size of the block in bytes.
+            zeroed: Whether the block must start zero-filled; otherwise its contents are undefined.
+        """
+        huge_page_bytes = _huge_page_bytes()
+        if self._registry is not None and huge_page_bytes and nbytes >= huge_page_bytes:
+            block = _huge_page_buffer(nbytes, huge_page_bytes)
+            self._registry.pin_in_place(block)
+            _check_huge_page_backing(block, huge_page_bytes)
+            return block
+        block = torch.zeros(nbytes, dtype=torch.uint8) if zeroed else torch.empty(nbytes, dtype=torch.uint8)
+        return self.pin(block)
 
     @staticmethod
     def _should_skip_pin(tensor: torch.Tensor) -> bool:

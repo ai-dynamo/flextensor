@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from flextensor import host_pinning
 from flextensor.collectors import IterativeLayerStatistics
 from flextensor.profile_block_controller import (
     _DEFAULT_SLOT_ALIGNMENT_BYTES,
@@ -717,6 +718,52 @@ def test_cpu_staging_block_pageable_when_pinning_disabled() -> None:
 
     assert ctrl.block_size > 0
     assert ctrl._cpu_block.is_pinned() is False
+
+
+class _FakeCudart:
+    """Tracks registrations in place of torch.cuda.cudart(); returns cudaSuccess."""
+
+    def __init__(self) -> None:
+        self.registered: dict[int, int] = {}
+
+    def cudaHostRegister(self, ptr, size, flags):  # noqa: N802 — mirrors the CUDA API name
+        self.registered[int(ptr)] = int(size)
+        return 0
+
+    def cudaHostUnregister(self, ptr):  # noqa: N802 — mirrors the CUDA API name
+        self.registered.pop(int(ptr))
+        return 0
+
+
+@pytest.mark.skipif(host_pinning._huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001
+def test_host_register_staging_block_is_huge_page_aligned_and_released(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In host_register mode the staging block is a huge-page aligned host block, registered until teardown."""
+    fake = _FakeCudart()
+    monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: fake)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    huge_page = host_pinning._huge_page_bytes()  # noqa: SLF001
+    numel = huge_page // 4
+    torch.manual_seed(0)
+    named = {name: torch.randn(numel, dtype=torch.float32) for name in ("shared", "priv1", "priv2")}
+    tensors_map = {id(t): t for t in named.values()}
+    stats = [
+        IterativeLayerStatistics(label="L1", tensor_ids=[id(named["shared"]), id(named["priv1"])]),
+        IterativeLayerStatistics(label="L2", tensor_ids=[id(named["shared"]), id(named["priv2"])]),
+    ]
+
+    ctrl = ProfileBlockController(
+        stats, tensors_map, torch.device("cpu"), pinned_memory=True, pinned_memory_mode="host_register"
+    )
+    cpu_block = ctrl._cpu_block
+
+    assert cpu_block.data_ptr() % huge_page == 0
+    assert fake.registered == {cpu_block.data_ptr(): ctrl.block_size}
+    ctrl.enter("L2")
+    assert torch.equal(ctrl.get(id(named["priv2"])), named["priv2"])
+
+    ctrl.teardown(None, tensors_map)
+
+    assert fake.registered == {}
 
 
 @pytest.mark.parametrize("device_str", ["cpu", "cuda:0"])
