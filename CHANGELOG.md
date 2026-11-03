@@ -47,6 +47,7 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Fixed
 
+- Fix documentation, example, contribution and license links in the PyPI description and add project navigation links.
 - Fix wrong output from the vLLM worker after a start without FlexTensor used the same vLLM cache. After upgrading, the
   first FlexTensor start per cache compiles again; with a non-dict `additional_config`, every FlexTensor start compiles.
 - **Breaking:** Fix TP/PP vLLM workers overwriting each other's profiles: each topology and worker shard now has its own

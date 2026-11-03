@@ -42,6 +42,13 @@ dependencies = [
     "shared-memory-dict~=0.7.2",
 ]
 
+[project.urls]
+Homepage = "https://github.com/ai-dynamo/flextensor"
+Documentation = "https://ai-dynamo.github.io/flextensor/"
+Repository = "https://github.com/ai-dynamo/flextensor"
+Issues = "https://github.com/ai-dynamo/flextensor/issues"
+Changelog = "https://github.com/ai-dynamo/flextensor/blob/main/CHANGELOG.md"
+
 [dependency-groups]
 test = [
     "mutmut>=3.6.0",
