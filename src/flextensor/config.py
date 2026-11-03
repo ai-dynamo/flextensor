@@ -74,10 +74,15 @@ class OffloadConfig(BaseModel):
     - ``"torch"`` (default) — :meth:`torch.Tensor.pin_memory`: copies the
       tensor into a fresh pinned allocation.
     - ``"host_register"`` — ``cudaHostRegister``: pins the existing allocation
-      in place (no copy, lower peak host memory). Host blocks start on a
-      huge-page boundary and use transparent huge pages, which speeds up
-      host-to-device copies on many hosts, most where the IOMMU translates
-      DMA addresses. Requires a loadable CUDA runtime.
+      in place (no copy, lower peak host memory). Requires a loadable CUDA
+      runtime.
+
+    In both modes, host blocks of at least one huge page start on a
+    huge-page boundary, use transparent huge pages and are registered in
+    place, which speeds up host-to-device copies on many hosts, most where
+    the IOMMU translates DMA addresses.
+    Smaller blocks are pinned as described above, and so are all blocks in
+    ``"torch"`` mode on a host without a usable CUDA runtime.
 
     Has no effect when ``pinned_memory=False``.
     Can also be set via the ``FT_PINNED_MEMORY_MODE`` env var.

@@ -34,9 +34,10 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - `save_profile` now raises if the profile directory, or the parent of a directory it creates, cannot be opened or
   synced, for example without read permission; filesystems without directory sync are skipped. If `profile.json` was
   already replaced, it raises `ProfileNotDurableError`, an `OSError`: the new profile may not survive a power loss.
-- `pinned_memory_mode="host_register"` now puts host blocks on transparent huge pages that start on a huge-page
-  boundary, which speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses. A
-  warning names `/sys/kernel/mm/transparent_hugepage/enabled` when the blocks land on small pages.
+- Host blocks of one huge page or more now use transparent huge pages that start on a huge-page boundary, which
+  speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses. With the default
+  `pinned_memory_mode="torch"`, these blocks are also no longer rounded up to a power of two; smaller blocks are
+  pinned as before. A warning names `/sys/kernel/mm/transparent_hugepage/enabled` when blocks land on small pages.
 
 ### Removed
 
@@ -50,6 +51,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Fixed
 
+- Free the previous loader's pinned host blocks during a compiled strategy replan. With
+  `pinned_memory_mode="host_register"`, they stayed pinned until shutdown, so host memory held two copies of the
+  offloaded weights.
 - Fix documentation, example, contribution and license links in the PyPI description and add project navigation links.
 - Fix wrong output from the vLLM worker after a start without FlexTensor used the same vLLM cache. After upgrading, the
   first FlexTensor start per cache compiles again; with a non-dict `additional_config`, every FlexTensor start compiles.

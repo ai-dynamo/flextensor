@@ -428,15 +428,22 @@ class HostPinner:
     Construction
     ------------
     - ``HostPinner()`` — torch mode (no copy avoidance).
-    - ``HostPinner(HostPinRegistry())`` — host_register mode; the registry's
-      ``release_all`` must be invoked on shutdown.
+    - ``HostPinner(block_registry=HostPinRegistry())`` — torch mode whose
+      :meth:`allocate` registers huge-page blocks in that registry.
+    - ``HostPinner(HostPinRegistry())`` — host_register mode; the registry
+      serves both :meth:`pin` and :meth:`allocate`.
+
+    Call :meth:`release_all` on shutdown when a registry is attached.
 
     See :func:`is_available` for whether host_register mode is supported on the
     current platform.
     """
 
-    def __init__(self, registry: HostPinRegistry | None = None) -> None:
+    def __init__(
+        self, registry: HostPinRegistry | None = None, *, block_registry: HostPinRegistry | None = None
+    ) -> None:
         self._registry = registry
+        self._block_registry = registry if registry is not None else block_registry
 
     @property
     def registry(self) -> HostPinRegistry | None:
@@ -474,22 +481,31 @@ class HostPinner:
     def allocate(self, nbytes: int, *, zeroed: bool = False) -> torch.Tensor:
         """Return a new pinned ``uint8`` CPU tensor of ``nbytes`` bytes.
 
-        In host_register mode, a block of at least one huge page is mapped on a huge-page boundary and advised for
-        transparent huge pages before registration, which lifts host-to-device bandwidth on many hosts. Such a
-        block is always zeroed. Smaller blocks, and torch mode, allocate with PyTorch and pin via :meth:`pin`.
+        With a block registry (host_register mode, or torch mode on a host with a usable CUDA runtime), a block of
+        at least one huge page is mapped on a huge-page boundary and advised for transparent huge pages before
+        ``cudaHostRegister``, which lifts host-to-device bandwidth on many hosts. Such a block is always zeroed.
+        Smaller blocks, and pinners without a block registry, allocate with PyTorch and pin via :meth:`pin`.
 
         Args:
             nbytes: Size of the block in bytes.
             zeroed: Whether the block must start zero-filled; otherwise its contents are undefined.
         """
         huge_page_bytes = _huge_page_bytes()
-        if self._registry is not None and huge_page_bytes and nbytes >= huge_page_bytes:
+        if self._block_registry is not None and huge_page_bytes and nbytes >= huge_page_bytes:
             block = _huge_page_buffer(nbytes, huge_page_bytes)
-            self._registry.pin_in_place(block)
+            self._block_registry.pin_in_place(block)
             _check_huge_page_backing(block, huge_page_bytes)
             return block
         block = torch.zeros(nbytes, dtype=torch.uint8) if zeroed else torch.empty(nbytes, dtype=torch.uint8)
         return self.pin(block)
+
+    def release(self, block: torch.Tensor) -> None:
+        """Unregister a block returned by :meth:`allocate` before dropping it early.
+
+        No-op for blocks this pinner did not register, such as torch-mode copies from :meth:`pin`.
+        """
+        if self._block_registry is not None:
+            self._block_registry.release(block.untyped_storage().data_ptr())
 
     @staticmethod
     def _should_skip_pin(tensor: torch.Tensor) -> bool:
@@ -505,15 +521,16 @@ class HostPinner:
     def is_pinned(self, tensor: torch.Tensor) -> bool:
         """Whether ``tensor`` is currently pinned by this pinner.
 
-        Detects both PyTorch's pinned allocator (torch mode) and this
-        pinner's :class:`HostPinRegistry` (host_register mode). Returns
+        Detects both PyTorch's pinned allocator and this pinner's
+        :class:`HostPinRegistry` (host_register mode, and :meth:`allocate`
+        blocks in torch mode). Returns
         ``False`` for tensors with no usable storage pointer (e.g. meta,
         lazy, or fake tensors whose ``untyped_storage()`` raises); the
         underlying error is logged at DEBUG.
         """
         if tensor.is_pinned():
             return True
-        if self._registry is None:
+        if self._block_registry is None:
             return False
         try:
             ptr = tensor.untyped_storage().data_ptr()
@@ -523,15 +540,15 @@ class HostPinner:
                 exc_info=True,
             )
             return False
-        return self._registry.is_registered(ptr)
+        return self._block_registry.is_registered(ptr)
 
     def release_all(self) -> None:
-        """Release every registration owned by the bound registry.
+        """Release every registration owned by this pinner.
 
-        No-op in torch mode.
+        No-op when no registry is attached.
         """
-        if self._registry is not None:
-            self._registry.release_all()
+        if self._block_registry is not None:
+            self._block_registry.release_all()
 
 
 class NoOpHostPinner(HostPinner):
@@ -560,6 +577,10 @@ def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode) -> HostPinner:
     fresh :class:`HostPinRegistry` when cudart is usable; on a CUDA host
     where cudart is broken or missing, falls back to torch mode and
     surfaces a ``WARNING`` log naming the cause.
+
+    For ``mode="torch"``, :meth:`HostPinner.pin` copies through
+    :meth:`torch.Tensor.pin_memory`, while :meth:`HostPinner.allocate`
+    registers huge-page blocks in a fresh block registry when cudart is usable.
 
     Args:
         pinned_memory: Whether pinning is requested at all. ``False``
@@ -607,5 +628,7 @@ def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode) -> HostPinner:
             reason or "no specific cause detected by re-probe",
             exc_info=cause,
         )
+        return HostPinner()
 
-    return HostPinner()
+    # torch mode pins weights with pin_memory(); blocks from allocate() still use registered huge pages.
+    return HostPinner(block_registry=HostPinRegistry()) if is_available() else HostPinner()

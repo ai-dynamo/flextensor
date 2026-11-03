@@ -3,8 +3,10 @@
 
 """``RawBlockController`` source-weight release and GPU teardown for compiled re-plan."""
 
+import pytest
 import torch
 
+from flextensor import host_pinning
 from flextensor.collectors import TensorStatistics
 from flextensor.host_pinning import make_host_pinner
 from flextensor.loaders import RawBlockController
@@ -72,3 +74,25 @@ def test_release_gpu_blocks_drops_all_gpu_references() -> None:
     assert controller.gpu_block_view_map == {}
     assert controller.label_to_tensor_views_map == {}
     assert controller.tensor_id_to_view_map == {}
+
+
+@pytest.mark.skipif(host_pinning._huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001
+@pytest.mark.parametrize("mode", ["torch", "host_register"])
+def test_shutdown_unregisters_cpu_blocks(registering_cudart, mode: str) -> None:
+    """Re-plan drops a loader through shutdown(); its pinned CPU blocks must not stay registered."""
+    nbytes = host_pinning._huge_page_bytes()  # noqa: SLF001
+    label = "model.layers.0"
+    controller = RawBlockController(
+        label_to_size_map={label: nbytes},
+        block_sizes={0: nbytes},
+        device_gpu=torch.device("cpu"),
+        tensors_map={1: torch.ones(nbytes, dtype=torch.uint8)},
+        strategy_map={label: [_tensor_stats(tensor_id=1, size_bytes=nbytes)]},
+        label_to_block_id={label: 0},
+        host_pinner=make_host_pinner(True, mode),
+    )
+    assert len(registering_cudart.registered) == 1
+
+    controller.shutdown()
+
+    assert registering_cudart.registered == {}

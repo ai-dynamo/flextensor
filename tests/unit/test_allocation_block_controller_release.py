@@ -16,6 +16,7 @@ import weakref
 import pytest
 import torch
 
+from flextensor import host_pinning
 from flextensor.collectors import TensorStatistics
 from flextensor.host_pinning import make_host_pinner
 from flextensor.loaders import AllocationBlockController
@@ -176,3 +177,24 @@ def test_pool_stays_alive_until_failed_cleanup_is_retried(monkeypatch) -> None:
     monkeypatch.setattr(block, "release", release)
     controller.shutdown()
     assert pool.storage is None
+
+
+@pytest.mark.skipif(host_pinning._huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001
+@pytest.mark.parametrize("mode", ["torch", "host_register"])
+def test_shutdown_unregisters_cpu_blocks(registering_cudart, mode: str) -> None:
+    """Re-plan and abort_construction() drop the controller through shutdown(); no CPU block may stay registered."""
+    nbytes = host_pinning._huge_page_bytes()  # noqa: SLF001
+    label = "model.layers.0"
+    controller = AllocationBlockController(
+        allocation_ordered={0: [label]},
+        device_gpu=torch.device("cpu"),
+        tensors_map={1: torch.ones(nbytes, dtype=torch.uint8)},
+        strategy_map={label: [_tensor_stats(tensor_id=1, size_bytes=nbytes)]},
+        label_to_block_id={label: 0},
+        host_pinner=make_host_pinner(True, mode),
+    )
+    assert registering_cudart.registered
+
+    controller.shutdown()
+
+    assert registering_cudart.registered == {}

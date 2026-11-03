@@ -94,19 +94,12 @@ class _RecordingCudart:
         return _Ok()
 
 
-def test_raw_block_controller_shutdown_does_not_unregister_pins(monkeypatch):
-    """``RawBlockController.shutdown()`` is intentionally a no-op for pins —
-    the :class:`HostPinRegistry` lifecycle is owned by the
-    :class:`~flextensor.tensor_manager.TensorManager` and its
-    :class:`HostPinner`. The only legitimate unregister path is
-    :meth:`HostPinner.release_all`, driven by ``TensorManager.shutdown``;
-    controllers must not unregister.
+def test_raw_block_controller_shutdown_unregisters_each_pin_once(monkeypatch):
+    """``RawBlockController.shutdown()`` unregisters its CPU blocks through :meth:`HostPinner.release`.
 
-    A future "be tidy at shutdown" refactor that adds an unregister call to
-    the controller would either (a) free pinned storage while pages are
-    still ``cudaHostRegister``-locked at the kernel level (UAF), or (b)
-    cause a double-unregister when ``TensorManager.shutdown`` also fires.
-    Both are silent in CI today; this test pins the contract.
+    Compiled re-plan drops the previous loader mid-process, so its pins must go then. The registry unregisters
+    before dropping its reference (no storage freed while page-locked) and forgets the entry, so a later
+    :meth:`HostPinner.release_all` from ``TensorManager.shutdown`` does not unregister it again.
     """
     cudart = _RecordingCudart()
     monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: cudart)
@@ -134,39 +127,17 @@ def test_raw_block_controller_shutdown_does_not_unregister_pins(monkeypatch):
 
     controller.shutdown()
 
-    # Critical: shutdown must NOT have invoked cudaHostUnregister and
-    # must NOT have removed the entry from the registry.
-    assert cudart.unregister_calls == [], (
-        "RawBlockController.shutdown() invoked cudaHostUnregister — the controller "
-        "must defer all unregister calls to TensorManager.shutdown() to avoid "
-        "kernel-level UAF when pages are still page-locked."
-    )
-    assert len(pinner.registry) == 1, (
-        "RawBlockController.shutdown() removed an entry from the host_pin_registry — "
-        "this would free CPU storage while the kernel still holds the page locked."
-    )
-
-    # The legitimate path (TM.shutdown → host_pinner.release_all) still works.
-    pinner.release_all()
+    assert len(cudart.unregister_calls) == 1
     assert len(pinner.registry) == 0
+
+    pinner.release_all()
     assert len(cudart.unregister_calls) == 1
 
 
-def test_allocation_block_controller_shutdown_does_not_unregister_pins(monkeypatch):
-    """``AllocationBlockController.shutdown()`` walks each :class:`AllocationBlock`
-    and calls ``block.release()`` — but neither the controller nor the block
-    is allowed to invoke ``cudaHostUnregister``. The contract is identical
-    to :func:`test_raw_block_controller_shutdown_does_not_unregister_pins`,
-    just one composition layer up.
+def test_allocation_block_controller_shutdown_unregisters_each_pin_once(monkeypatch):
+    """``AllocationBlockController.shutdown()`` → ``AllocationBlock.release()`` unregisters each pin exactly once.
 
-    Validates the chain:
-
-    - ``AllocationBlockController.shutdown()`` →
-    - ``AllocationBlock.release()`` (per-block loop) →
-    - must NOT call ``cudaHostUnregister``.
-
-    A future refactor that adds an unregister call at either layer would
-    free CPU storage while pages are still kernel-locked.
+    Same contract as :func:`test_raw_block_controller_shutdown_unregisters_each_pin_once`, one composition layer up.
     """
     cudart = _RecordingCudart()
     monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: cudart)
@@ -201,19 +172,10 @@ def test_allocation_block_controller_shutdown_does_not_unregister_pins(monkeypat
 
     controller.shutdown()
 
-    assert cudart.unregister_calls == [], (
-        "AllocationBlockController.shutdown() invoked cudaHostUnregister via the "
-        "block-release loop — controllers must defer all unregister calls to "
-        "TensorManager.shutdown() to avoid kernel-level UAF."
-    )
-    assert len(pinner.registry) == 3, (
-        "AllocationBlockController.shutdown() removed entries from the "
-        "host_pin_registry — this would free CPU storage while the kernel "
-        "still holds the pages locked."
-    )
+    assert len(cudart.unregister_calls) == 3
+    assert len(pinner.registry) == 0
 
     pinner.release_all()
-    assert len(pinner.registry) == 0
     assert len(cudart.unregister_calls) == 3
 
 

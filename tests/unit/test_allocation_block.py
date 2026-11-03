@@ -289,21 +289,17 @@ class _RecordingCudart:
 
 
 class TestRegistryLifetimeAcrossBlockShutdown:
-    """``AllocationBlock.release()`` / ``AllocationManager.release()`` must NOT
-    call ``cudaHostUnregister``. The registry is global state owned by the
-    :class:`~flextensor.tensor_manager.TensorManager`; the only legitimate
-    unregister path is :meth:`HostPinner.release_all` (driven by
-    ``TensorManager.shutdown``).
+    """``AllocationBlock.release()`` / ``AllocationManager.release()`` unregister
+    their pins through :meth:`HostPinner.release`, exactly once.
 
-    Without this guard, a future "be tidy at shutdown" refactor that adds
-    a release call here would either:
+    Compiled re-plan drops the previous loader while the process keeps running,
+    so its pinned CPU blocks must be freed then, not at ``TensorManager.shutdown``.
+    Releasing through the registry keeps both hazards out:
 
-    - Free pinned storage while pages are still ``cudaHostRegister``-locked
-      (kernel-level use-after-free), OR
-    - Cause a double-unregister when ``TensorManager.shutdown`` also fires
-      (spurious ``cudaErrorHostMemoryNotRegistered`` from the kernel).
-
-    Both regress silently in CI today because no test asserts the contract.
+    - Pages are unregistered before the registry drops its reference, so no
+      storage is freed while still ``cudaHostRegister``-locked.
+    - The registry entry is removed, so a later :meth:`HostPinner.release_all`
+      does not unregister the block a second time.
     """
 
     def _make_pinner(self, monkeypatch):
@@ -312,7 +308,7 @@ class TestRegistryLifetimeAcrossBlockShutdown:
         registry = HostPinRegistry()
         return HostPinner(registry), registry, cudart
 
-    def test_block_release_does_not_unregister_pins(self, monkeypatch):
+    def test_block_release_unregisters_its_pin_once(self, monkeypatch):
         pinner, registry, cudart = self._make_pinner(monkeypatch)
         block = AllocationBlock(
             device="cpu",
@@ -320,55 +316,35 @@ class TestRegistryLifetimeAcrossBlockShutdown:
             pinned_memory=True,
             block_size=128,
         )
-
-        # The block's _make_base_block (driven by block_size) must have
-        # routed through host_pinner.pin → cudaHostRegister.
         assert len(cudart.register_calls) == 1, "test precondition: block construction must have pinned its base buffer"
-        assert len(registry) == 1
+        ptr = block.block.data_ptr()
 
         block.release()
 
-        # Critical: release() touched only block-local references; the
-        # registry must still hold the entry and the kernel must not have
-        # been told to unregister.
-        assert len(registry) == 1, (
-            "AllocationBlock.release() removed an entry from the host_pin_registry — "
-            "this would free CPU storage while the kernel still holds the page locked. "
-            "Only TensorManager.shutdown() may release pins."
-        )
-        assert cudart.unregister_calls == [], (
-            "AllocationBlock.release() invoked cudaHostUnregister — "
-            "the contract is that block release is a no-op for pins."
-        )
-
-        # And the legitimate path still works after the block is gone.
-        pinner.release_all()
         assert len(registry) == 0
-        assert len(cudart.unregister_calls) == 1
+        assert cudart.unregister_calls == [ptr]
 
-    def test_manager_release_does_not_unregister_pins(self, monkeypatch):
+        pinner.release_all()
+        assert cudart.unregister_calls == [ptr]
+
+    def test_manager_release_unregisters_each_pin_once(self, monkeypatch):
         pinner, registry, cudart = self._make_pinner(monkeypatch)
         manager = AllocationManager(host_pinner=pinner, pinned_memory=True)
         # AllocationManager.block() doesn't size eagerly; trigger the pinning
         # path explicitly per block so we have something for release() to walk.
+        ptrs = []
         for nbytes in (64, 96, 128):
             block = manager.block()
             block.block = block._make_base_block(nbytes, device="cpu", pin_memory=True)
-
-        assert len(cudart.register_calls) == 3
+            ptrs.append(block.block.data_ptr())
         assert len(registry) == 3
 
         manager.release()
 
-        # Same invariant as above, applied across the manager's loop.
-        assert len(registry) == 3, (
-            "AllocationManager.release() removed entries from the host_pin_registry — "
-            "the manager must defer all unregister calls to TensorManager.shutdown()."
-        )
-        assert cudart.unregister_calls == []
+        assert len(registry) == 0
+        assert sorted(cudart.unregister_calls) == sorted(ptrs)
 
         pinner.release_all()
-        assert len(registry) == 0
         assert len(cudart.unregister_calls) == 3
 
 

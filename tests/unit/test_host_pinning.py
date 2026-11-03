@@ -1005,6 +1005,44 @@ class TestHostPinnerAllocate:
 
         assert HostPinner().allocate(pinned.numel(), zeroed=True) is pinned
 
+    @_needs_thp
+    def test_torch_mode_registers_huge_page_blocks_but_copies_pinned_weights(self, fake_cudart, monkeypatch):
+        pinner = make_host_pinner(True, "torch")
+        copies = []
+        monkeypatch.setattr(torch.Tensor, "pin_memory", lambda t: copies.append(t) or t.clone())
+
+        block = pinner.allocate(2 * _HUGE_PAGE)
+        weight = torch.ones(16)
+        pinned_weight = pinner.pin(weight)
+
+        assert pinner.registry is None  # weights are still pinned by copy, not in place
+        assert block.data_ptr() % _HUGE_PAGE == 0
+        assert fake_cudart.register_calls == [(block.data_ptr(), 2 * _HUGE_PAGE, 1)]
+        assert pinner.is_pinned(block)
+        assert copies == [weight]
+        assert pinned_weight is not weight
+        pinner.release_all()
+        assert fake_cudart.unregister_calls == [block.data_ptr()]
+
+    @_needs_thp
+    @pytest.mark.parametrize("mode", ["torch", "host_register"])
+    def test_release_unregisters_one_block(self, fake_cudart, mode):
+        pinner = make_host_pinner(True, mode)
+        kept, dropped = pinner.allocate(_HUGE_PAGE), pinner.allocate(_HUGE_PAGE)
+
+        pinner.release(dropped)
+
+        assert fake_cudart.registered == {kept.data_ptr()}
+        assert not pinner.is_pinned(dropped)
+
+    def test_torch_mode_without_cudart_pins_blocks_by_copy(self, monkeypatch):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: None)
+        pinned = torch.zeros(_HUGE_PAGE or 4096, dtype=torch.uint8)
+        monkeypatch.setattr(torch.Tensor, "pin_memory", lambda _self: pinned)
+
+        assert make_host_pinner(True, "torch").allocate(pinned.numel()) is pinned
+
     def test_noop_pinner_returns_unpinned_zeroed_block(self, fake_cudart):
         block = NoOpHostPinner().allocate(4096, zeroed=True)
 

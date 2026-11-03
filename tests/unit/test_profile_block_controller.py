@@ -736,8 +736,9 @@ class _FakeCudart:
 
 
 @pytest.mark.skipif(host_pinning._huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001
-def test_host_register_staging_block_is_huge_page_aligned_and_released(monkeypatch: pytest.MonkeyPatch) -> None:
-    """In host_register mode the staging block is a huge-page aligned host block, registered until teardown."""
+@pytest.mark.parametrize("mode", ["torch", "host_register"])
+def test_staging_block_is_huge_page_aligned_and_released(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """In both pinning modes the staging block is a huge-page aligned host block, registered until teardown."""
     fake = _FakeCudart()
     monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: fake)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -751,9 +752,7 @@ def test_host_register_staging_block_is_huge_page_aligned_and_released(monkeypat
         IterativeLayerStatistics(label="L2", tensor_ids=[id(named["shared"]), id(named["priv2"])]),
     ]
 
-    ctrl = ProfileBlockController(
-        stats, tensors_map, torch.device("cpu"), pinned_memory=True, pinned_memory_mode="host_register"
-    )
+    ctrl = ProfileBlockController(stats, tensors_map, torch.device("cpu"), pinned_memory=True, pinned_memory_mode=mode)
     cpu_block = ctrl._cpu_block
 
     assert cpu_block.data_ptr() % huge_page == 0

@@ -117,6 +117,8 @@ class AllocationBlock:
 
     def release(self) -> None:
         """Release shared memory resources."""
+        if self.block is not None:
+            self.host_pinner.release(self.block)
         if self.shm_block is not None:
             if self.shm_block_name is None:
                 raise RuntimeError("Shared memory block has no name")

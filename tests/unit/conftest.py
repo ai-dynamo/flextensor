@@ -63,3 +63,31 @@ def mock_cuda_device_properties():
     fake_props.name = "Mock GPU"
     with patch("flextensor.utils.torch.cuda.get_device_properties", return_value=fake_props):
         yield
+
+
+class _RegisteringCudart:
+    """Stand-in for torch.cuda.cudart() that records live host registrations."""
+
+    def __init__(self) -> None:
+        self.registered: dict[int, int] = {}
+
+    def cudaHostRegister(self, ptr, size, flags):  # noqa: N802 — mirrors the CUDA API name
+        self.registered[int(ptr)] = int(size)
+        return 0
+
+    def cudaHostUnregister(self, ptr):  # noqa: N802 — mirrors the CUDA API name
+        self.registered.pop(int(ptr))
+        return 0
+
+
+@pytest.fixture
+def registering_cudart(monkeypatch):
+    """Install a fake cudart on a pretend CUDA host; ``.registered`` maps live registrations to their sizes."""
+    import torch
+
+    from flextensor import host_pinning
+
+    fake = _RegisteringCudart()
+    monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: fake)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    return fake

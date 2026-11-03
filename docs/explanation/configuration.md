@@ -239,7 +239,9 @@ config = OffloadConfig(pinned_memory=False)
 `pinned_memory_mode` controls *how* the pinning is done:
 
 - `"torch"` (default) — `tensor.pin_memory()`. Copies the tensor into a fresh pinned allocation from PyTorch's caching pinned allocator, which rounds the allocation up to the next power of two and can substantially inflate host memory usage.
-- `"host_register"` — `cudaHostRegister`. Pins the existing allocation in place; no copy, no power-of-two rounding. Requires CUDA; on a CUDA host with a broken `cudart` binding, falls back to `"torch"` with a warning. On a CPU-only host, `pinned_memory=True` raises `RuntimeError` at `OffloadManager`/`TensorManager` construction — set `pinned_memory=False` for CPU-only deployments. [Host blocks](../glossary.md#host-block) of one huge page or more start on a huge-page boundary and use transparent huge pages, which speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses. If they land on small pages, FlexTensor logs a warning that names `/sys/kernel/mm/transparent_hugepage/enabled`. Use this mode when host RAM or host-to-device bandwidth is the bottleneck.
+- `"host_register"` — `cudaHostRegister`. Pins the existing allocation in place; no copy, no power-of-two rounding. Requires CUDA; on a CUDA host with a broken `cudart` binding, falls back to `"torch"` with a warning. On a CPU-only host, `pinned_memory=True` raises `RuntimeError` at `OffloadManager`/`TensorManager` construction — set `pinned_memory=False` for CPU-only deployments. Use this mode when host RAM is the bottleneck.
+
+In both modes, FlexTensor allocates each [host block](../glossary.md#host-block) of one huge page or more itself: the block starts on a huge-page boundary, uses transparent huge pages, and is pinned in place with `cudaHostRegister`. This speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses, and these blocks are not rounded up to a power of two. Smaller blocks are pinned as described for each mode above, so in `"torch"` mode they are still rounded up to a power of two. If the larger blocks land on small pages, FlexTensor logs a warning that names `/sys/kernel/mm/transparent_hugepage/enabled`. In `"torch"` mode on a host without a usable `cudart`, blocks are pinned with `tensor.pin_memory()` instead.
 
 ```python
 config = OffloadConfig(pinned_memory=True, pinned_memory_mode="host_register")
@@ -256,7 +258,7 @@ FT_PINNED_MEMORY_MODE=torch            # PyTorch's pinned allocator (default)
     `pinned_memory_mode` only controls how the **non-SHM allocator path** pins host memory. When `shm_enabled=True` and `pinned_memory=True`, the SHM segment itself is registered in place via `cudaHostRegister` regardless of the mode you choose — POSIX shared-memory buffers can't be re-allocated through PyTorch's pinned allocator. This is why `OffloadConfig(shm_enabled=True, pinned_memory=True, pinned_memory_mode="torch")` already gives you in-place pinning for the SHM segment.
 
     SHM mappings and the non-SHM `"host_register"` path use `cudaHostRegisterPortable` through
-    `torch.cuda.cudart()`. The non-SHM `"torch"` path instead uses `tensor.pin_memory()` and copies
+    `torch.cuda.cudart()`. The non-SHM `"torch"` path pins weights outside blocks with `tensor.pin_memory()` and copies
     into a PyTorch-managed pinned allocation. CUDA host registration is process-local, so every
     process that attaches to an SHM segment registers its own mapping and unregisters it during
     teardown. CuPy is not required.

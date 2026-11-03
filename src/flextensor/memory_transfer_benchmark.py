@@ -12,7 +12,7 @@ import statistics
 import torch
 
 from .collectors import LayerStatistics, extract_memory_transfers_from_layer_stats  # noqa: F401
-from .host_pinning import HostPinner, HostPinRegistry
+from .host_pinning import HostPinner, NoOpHostPinner
 
 
 def _format_human_size(size_bytes: int) -> str:
@@ -83,8 +83,8 @@ def benchmark_memory_transfers(
             largest layer, and interpolation below the smallest point is
             extrapolation. A halved size less than 1.5x above it is replaced by
             it, so the two smallest points are always at least 1.5x apart.
-        host_pinner: Pinner that allocates the offload blocks. In host_register mode the source comes from it,
-            since its blocks copy faster than PyTorch's pinned memory; otherwise it is ignored.
+        host_pinner: Pinner that allocates the offload blocks. When ``pin_memory`` is set, the source is one of
+            its blocks, which can copy faster than PyTorch's pinned memory. Ignored for a no-op pinner.
 
     Returns:
         Dictionary mapping tensor size (bytes) to transfer time (ms).
@@ -127,7 +127,7 @@ def benchmark_memory_transfers(
     memory_transfers: dict[int, float] = {}
     if not tensor_sizes_bytes:
         return memory_transfers
-    source, registry = _source_buffer(tensor_sizes_bytes[0], tensor_dtype, pin_memory, host_pinner)
+    source = _source_buffer(tensor_sizes_bytes[0], tensor_dtype, pin_memory, host_pinner)
     destination: torch.Tensor | None = None
     try:
         destination = torch.empty_like(source, device=device_gpu)
@@ -137,8 +137,8 @@ def benchmark_memory_transfers(
                 destination[:num_elements], source[:num_elements]
             )
     finally:
-        if registry is not None:
-            registry.release(source.untyped_storage().data_ptr())
+        if host_pinner is not None:
+            host_pinner.release(source)
         del source, destination
         gc.collect()
         torch._C._host_emptyCache()  # type: ignore[attr-defined, unused-ignore]  # noqa: SLF001  # private API, name varies by torch version
@@ -146,15 +146,12 @@ def benchmark_memory_transfers(
     return memory_transfers
 
 
-def _source_buffer(
-    nbytes: int, dtype: torch.dtype, pin_memory: bool, host_pinner: HostPinner | None
-) -> tuple[torch.Tensor, HostPinRegistry | None]:
-    """Allocate the host source, and return the registry that must release it, if any."""
-    registry = host_pinner.registry if pin_memory and host_pinner is not None else None
-    if host_pinner is None or registry is None:
-        element_size = torch.empty(0, dtype=dtype).element_size()
-        return torch.rand(nbytes // element_size, dtype=dtype, device="cpu", pin_memory=pin_memory), None
-    return host_pinner.allocate(nbytes).view(dtype), registry
+def _source_buffer(nbytes: int, dtype: torch.dtype, pin_memory: bool, host_pinner: HostPinner | None) -> torch.Tensor:
+    """Allocate the host source: an offload block from ``host_pinner`` when pinning, else a PyTorch tensor."""
+    if pin_memory and host_pinner is not None and not isinstance(host_pinner, NoOpHostPinner):
+        return host_pinner.allocate(nbytes).view(dtype)
+    element_size = torch.empty(0, dtype=dtype).element_size()
+    return torch.rand(nbytes // element_size, dtype=dtype, device="cpu", pin_memory=pin_memory)
 
 
 def _time_copy(destination: torch.Tensor, source: torch.Tensor, warmup: int = 5, iterations: int = 10) -> float:

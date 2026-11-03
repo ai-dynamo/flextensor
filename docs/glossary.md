@@ -316,10 +316,11 @@ controlled by `OffloadConfig.num_blocks` and `min_blocks`.
 
 A pinned CPU memory region that packs offloaded weights for block-based transfer
 modes, so they reach a [memory block](#memory-block) in large contiguous copies.
-With `pinned_memory_mode="host_register"`, a host block of one huge page or more
-starts on a huge-page boundary and uses transparent huge pages, which speeds up
-host-to-device copies on many hosts, most where the IOMMU translates DMA
-addresses. With SHM, host blocks live in the shared segment instead.
+In both pinning modes, a host block of one huge page or more starts on a
+huge-page boundary, uses transparent huge pages, and is registered in place with
+`cudaHostRegister`, which speeds up host-to-device copies on many hosts, most
+where the IOMMU translates DMA addresses. With SHM, host blocks live in the
+shared segment instead.
 
 ### Transfer Window
 

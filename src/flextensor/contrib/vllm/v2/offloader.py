@@ -284,8 +284,7 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
             except (ValueError, VllmFlexTensorV2Error) as exc:
                 self.profile_rejection_reason = str(exc)
                 LOGGER.warning("saved profile is incompatible; using conservative statistics: %s", exc)
-        host_register = config.pinned_memory and config.pinned_memory_mode == "host_register"
-        host_pinner = make_host_pinner(True, "host_register") if host_register else None
+        host_pinner = make_host_pinner(True, config.pinned_memory_mode) if config.pinned_memory else None
         memory_stats = benchmark_memory_transfers(scan_result.layer_stats, resolved_device, host_pinner=host_pinner)
         self._state_built = True
         self._live_units.clear()

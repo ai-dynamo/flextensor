@@ -422,6 +422,49 @@ class TestSyntheticCompiledOffload:
             om.release()
             torch._dynamo.reset()
 
+    @pytest.mark.parametrize("pinned_memory_mode", ["torch", "host_register"])
+    def test_replan_releases_previous_loader_host_blocks(self, device: torch.device, pinned_memory_mode: str) -> None:
+        """After a re-plan, only the rebuilt loader's host blocks stay registered."""
+        set_seed(SEED)
+        model = make_synthetic_dit(
+            layers=MEMORY_LAYERS, dim=MEMORY_DIM, heads=HEADS, dtype=torch.bfloat16, device="cpu", seed=SEED
+        )
+        x = make_synthetic_input(
+            batch=BATCH, seq=SEQ, dim=MEMORY_DIM, dtype=torch.bfloat16, device=device, seed=SEED + 1
+        )
+        config = _synthetic_compile_fn_config(model, memory_pressure=True, profile_mode="getter").model_copy(
+            update={"pinned_memory_mode": pinned_memory_mode}
+        )
+        om = get_offload_manager(f"test_synth_replan_pins_{uuid.uuid4().hex[:8]}")
+
+        def registered_blocks(tm) -> tuple[int, int]:
+            registry = tm.host_pinner._block_registry  # noqa: SLF001
+            controller = tm.tensor_layer_loader.allocation_controller
+            blocks = [getattr(block, "block", block) for block in controller.block_map_cpu.values()]
+            return len(registry), sum(registry.is_registered(block.data_ptr()) for block in blocks)
+
+        try:
+            proxy = om.offload(
+                model, config=config, compile_fn=lambda module: torch.compile(module, backend="inductor")
+            )
+            _drive_to_inference(proxy, x, om)
+            tm = om._tensor_manager  # noqa: SLF001
+            registered_before, loader_blocks_before = registered_blocks(tm)
+            assert loader_blocks_before > 0, "test precondition: the first loader must hold registered host blocks"
+            assert registered_before == loader_blocks_before
+
+            with torch.no_grad():
+                for _ in range(om.request_strategy_replan()):
+                    proxy(x)
+            assert om._compiled.tail_state == CompiledOffloadTailState.DONE  # noqa: SLF001
+
+            registered_after, loader_blocks_after = registered_blocks(tm)
+            assert loader_blocks_after > 0
+            assert registered_after == loader_blocks_after, "the previous loader's host blocks are still registered"
+        finally:
+            om.release()
+            torch._dynamo.reset()
+
     def test_compile_fn_compiled_profile_no_replan_matches_baseline(self, device: torch.device) -> None:
         """``compile_fn`` + view profiles compiled (no replan tail)."""
         set_seed(SEED)

@@ -1070,6 +1070,8 @@ class RawBlockController:
 
     def shutdown(self) -> None:
         """Release any resources associated with this controller."""
+        for block in self.block_map_cpu.values():
+            self.host_pinner.release(block)
         self.block_map_cpu.clear()
         self.block_map_cpu_sizes.clear()
         self.block_map_gpu.clear()

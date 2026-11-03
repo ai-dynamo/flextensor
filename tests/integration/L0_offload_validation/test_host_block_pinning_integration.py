@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Host blocks in ``host_register`` mode: aligned huge-page backing, correct outputs, and copy speed.
+"""Host blocks in both pinning modes: aligned huge-page backing, correct outputs, and copy speed.
 
 DMA from small-page host memory runs below PCIe line rate on IOMMU hosts. Host blocks of one huge page or more start
 on a huge-page boundary and use transparent huge pages. Bandwidth depends on the bus, so the speed check is relative:
@@ -74,7 +74,7 @@ def _median_copy_ms(source: torch.Tensor, destination: torch.Tensor) -> float:
 
 @pytest.mark.skipif(HUGE_PAGE == 0, reason="kernel has no transparent huge page support")
 @pytest.mark.parametrize("transfer_mode", ["allocation_block_transfer", "raw_block_transfer"])
-@pytest.mark.parametrize("pinned_memory_mode", ["host_register"])
+@pytest.mark.parametrize("pinned_memory_mode", ["torch", "host_register"])
 def test_host_blocks_are_aligned_huge_pages_that_copy_at_least_as_fast(
     transfer_mode: str, pinned_memory_mode: str
 ) -> None:

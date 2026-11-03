@@ -68,8 +68,9 @@ class TestBenchmarkedSizes:
         assert stats == {s * _MIB: float(s) for s in (8, 4, 2, 1)}
 
     @pytest.mark.skipif(host_pinning._huge_page_bytes() == 0, reason="kernel has no transparent huge page support")
-    def test_host_register_source_is_an_offload_block_released_afterwards(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("registry_kwarg", ["registry", "block_registry"])
+    def test_pinned_source_is_an_offload_block_released_afterwards(
+        self, monkeypatch: pytest.MonkeyPatch, registry_kwarg: str
     ) -> None:
         registered: dict[int, int] = {}
         cudart = SimpleNamespace(
@@ -78,7 +79,8 @@ class TestBenchmarkedSizes:
         )
         monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: cudart)
         monkeypatch.setattr(host_pinning, "_huge_page_backing_checked", True)
-        pinner = HostPinner(HostPinRegistry())
+        registry = HostPinRegistry()
+        pinner = HostPinner(**{registry_kwarg: registry})
         sources: list[int] = []
 
         def fake_time_copy(_destination: torch.Tensor, source: torch.Tensor) -> float:
@@ -98,7 +100,7 @@ class TestBenchmarkedSizes:
         assert sources
         assert sources[0] % host_pinning._huge_page_bytes() == 0
         assert registered == {}
-        assert len(pinner.registry) == 0
+        assert len(registry) == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA support")
