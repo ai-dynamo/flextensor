@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 import importlib
+import re
 import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 
-def _identity(monkeypatch, *, ranks=None, is_moe=True, **parallel):
+def _identity(monkeypatch, *, ranks=None, is_moe=True, speculative=None, **parallel):
     module = importlib.import_module("flextensor.contrib.vllm.v2.profile_identity")
     distributed = ModuleType("vllm.distributed.parallel_state")
     monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
@@ -23,7 +24,11 @@ def _identity(monkeypatch, *, ranks=None, is_moe=True, **parallel):
     if not is_moe:
         distributed.get_ep_group = lambda: pytest.fail("dense models have no EP group")
     monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", distributed)
-    config = SimpleNamespace(parallel_config=SimpleNamespace(**parallel), model_config=SimpleNamespace(is_moe=is_moe))
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(**parallel),
+        model_config=SimpleNamespace(is_moe=is_moe),
+        speculative_config=speculative,
+    )
     return module.resolve_profile_identity(config)
 
 
@@ -211,3 +216,46 @@ def test_dense_model_does_not_query_missing_ep_group(monkeypatch):
 def test_invalid_rank_fails_before_resolving_a_profile_path(monkeypatch):
     with pytest.raises(ValueError, match="rank"):
         _identity(monkeypatch, tensor_parallel_size=2, ranks={"tp": 2})
+
+
+def test_speculative_decoding_gets_its_own_profile_directory(monkeypatch, tmp_path):
+    plain = _identity(monkeypatch)
+    mtp = _identity(monkeypatch, speculative=SimpleNamespace(method="mtp", num_speculative_tokens=3))
+    eagle3_tp = _identity(
+        monkeypatch,
+        tensor_parallel_size=2,
+        ranks={"tp": 1},
+        speculative=SimpleNamespace(method="eagle3", num_speculative_tokens=2),
+    )
+
+    assert plain.directory(tmp_path) == tmp_path
+    assert mtp.directory(tmp_path) == tmp_path / "spec=mtp-3"
+    assert eagle3_tp.directory(tmp_path) == tmp_path / "tp2-spec=eagle3-2" / "tp1"
+    assert "speculative" not in plain.metadata()
+    assert mtp.metadata()["speculative"] == {"method": "mtp", "num_speculative_tokens": 3}
+
+
+def test_profile_saved_by_the_dp_writer_serves_every_replica(monkeypatch):
+    writer = _identity(monkeypatch, is_moe=False, data_parallel_size=2, data_parallel_rank=0)
+    replica = _identity(monkeypatch, is_moe=False, data_parallel_size=2, data_parallel_rank=1)
+
+    assert writer.mismatch_reason(writer.metadata()) is None
+    assert replica.mismatch_reason(writer.metadata()) is None
+
+
+@pytest.mark.parametrize(
+    ("saved", "reason"),
+    [
+        pytest.param(lambda _plain, _mtp: None, "has no parallel identity", id="missing"),
+        pytest.param(lambda plain, _mtp: plain, r"different --speculative-config; saved=None current=\{", id="spec"),
+        pytest.param(lambda _plain, mtp: mtp, "does not match this topology/shard", id="topology"),
+    ],
+)
+def test_profile_from_another_identity_is_rejected_with_its_reason(monkeypatch, saved, reason):
+    plain = _identity(monkeypatch).metadata()
+    mtp_tp = _identity(
+        monkeypatch, tensor_parallel_size=2, speculative=SimpleNamespace(method="mtp", num_speculative_tokens=3)
+    ).metadata()
+    current = _identity(monkeypatch, speculative=SimpleNamespace(method="mtp", num_speculative_tokens=3))
+
+    assert re.search(reason, current.mismatch_reason(saved(plain, mtp_tp)))

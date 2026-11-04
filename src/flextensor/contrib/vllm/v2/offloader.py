@@ -3,6 +3,7 @@
 
 """Implement CPU staging and FlexTensor runtime takeover through the vLLM offloader API."""
 
+from collections.abc import Set as AbstractSet
 from operator import attrgetter
 from typing import Any, TypeAlias, cast
 from weakref import ReferenceType, WeakMethod, ref
@@ -19,6 +20,7 @@ from flextensor.contrib.vllm.v2 import model_scan, state_builder
 from flextensor.contrib.vllm.v2.errors import VllmFlexTensorV2Error
 from flextensor.host_pinning import make_host_pinner
 from flextensor.memory_transfer_benchmark import benchmark_memory_transfers
+from flextensor.model_state_capture import LiveStorageKey, inspect_tensor_storage
 from flextensor.offload_manager import OffloadManager
 from flextensor.state_handler import TensorManagerState
 from flextensor.tensor_processors import compute_reachable_tensor_map
@@ -39,6 +41,29 @@ def _group_aliases(named_tensors: Any) -> tuple[tuple[torch.Tensor, tuple[str, .
         tensors.setdefault(object_id, tensor)
         aliases.setdefault(object_id, []).append(name)
     return tuple((tensors[object_id], tuple(names)) for object_id, names in aliases.items())
+
+
+def _external_storages(external_callers: dict[str, nn.Module]) -> dict[LiveStorageKey, int]:
+    storages: dict[LiveStorageKey, int] = {}
+    for module in external_callers.values():
+        for tensor in compute_reachable_tensor_map(module).values():
+            if tensor.is_meta or tensor.layout != torch.strided:
+                continue
+            info = inspect_tensor_storage("external caller tensor", tensor)
+            storages[info.key] = info.nbytes
+    return storages
+
+
+def _external_gpu_bytes(
+    external_storages: dict[LiveStorageKey, int], model_storages: AbstractSet[LiveStorageKey], device: torch.device
+) -> int:
+    """Return GPU bytes of external caller storages, excluding storages shared with the served model.
+
+    Shared storages, such as the embedding and LM head that a draft model reuses, are in the model's budget already.
+    """
+    return sum(
+        nbytes for key, nbytes in external_storages.items() if key.device == device and key not in model_storages
+    )
 
 
 def _stage_storage_key(tensor: torch.Tensor) -> StageStorageKey:
@@ -263,7 +288,20 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         config: OffloadConfig,
         device_gpu: torch.device | str | int,
         profile: TensorManagerState | None = None,
+        *,
+        external_callers: dict[str, nn.Module] | None = None,
     ) -> TensorManagerState:
+        """Scan the loaded model and build its conservative offload state.
+
+        Args:
+            model: The served model, whose units ``wrap_modules`` recorded.
+            config: Offload configuration.
+            device_gpu: GPU the model runs on.
+            profile: Saved profile whose statistics replace conservative ones when compatible.
+            external_callers: Modules that run outside FlexTensor's traps and stay on GPU, by label for logs, such as
+                a speculative draft model. Tensors of ``model`` that share their storage stay on GPU, and their
+                unshared GPU bytes count against ``max_gpu_mem_fraction``.
+        """
         if not self._post_init_validated:
             raise VllmFlexTensorV2Error("state construction requires successful bootstrap post_init")
         if self._state_built:
@@ -271,13 +309,38 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
 
         live_units = tuple(self._live_units)
         resolved_device = state_builder.resolve_cuda_device(device_gpu)
+        external_storages = _external_storages(external_callers) if external_callers else {}
         scan_result = model_scan.scan_loaded_model(
             model,
             live_units,
             resolved_device,
             include_patterns=config.include_patterns,
             exclude_patterns=config.exclude_patterns,
+            resident_storage_keys=external_storages.keys(),
         )
+        external_bytes = 0
+        if external_callers:
+            model_storages = {info.key for info in scan_result.storage_by_tensor_id.values()}
+            external_bytes = _external_gpu_bytes(external_storages, model_storages, resolved_device)
+            LOGGER.info(
+                "external callers stay on GPU outside FlexTensor: %s gpu_bytes=%d; "
+                "their bytes count against max_gpu_mem_fraction",
+                sorted(external_callers),
+                external_bytes,
+            )
+            resident_ids = scan_result.resident_candidate_ids
+            if resident_ids:
+                resident_storages = {
+                    info.key: info.nbytes for info in (scan_result.storage_by_tensor_id[i] for i in resident_ids)
+                }
+                LOGGER.warning(
+                    "FlexTensor keeps %d offload candidates on GPU because external callers %s share them: "
+                    "gpu_bytes=%d tensors=%s; less GPU memory remains for offloaded weights",
+                    len(resident_ids),
+                    sorted(external_callers),
+                    sum(resident_storages.values()),
+                    sorted(scan_result.name_by_tensor_id[i] for i in resident_ids),
+                )
         if profile is not None:
             try:
                 scan_result = state_builder.merge_profile_statistics(scan_result, profile)
@@ -293,6 +356,7 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
             config,
             resolved_device,
             memory_stats=memory_stats,
+            external_gpu_resident_bytes=external_bytes,
         )
 
     def takeover(
@@ -301,12 +365,20 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         config: OffloadConfig,
         device_gpu: torch.device | str | int,
         profile: TensorManagerState | None = None,
+        *,
+        external_callers: dict[str, nn.Module] | None = None,
     ) -> nn.Module:
         if self._runtime_manager is not None:
             raise VllmFlexTensorV2Error("runtime takeover already completed")
         # vLLM's post_init has none of the model/config inputs needed for worker-owned takeover.
         self.post_init()
-        state = self.build_state(model, config, device_gpu, profile=profile)
+        state = self.build_state(
+            model,
+            config,
+            device_gpu,
+            profile=profile,
+            external_callers=external_callers,
+        )
         labels = [statistic.label for statistic in state.stats]
         if not labels or any(not isinstance(label, str) or not label for label in labels):
             raise VllmFlexTensorV2Error("bootstrap state must provide non-empty runtime labels")

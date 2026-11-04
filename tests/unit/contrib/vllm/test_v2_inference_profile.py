@@ -478,6 +478,52 @@ def test_profile_identity_metadata_mismatch_uses_fallback(profile_module, monkey
     assert profile_module.load_saved_profile(config, identity) is None
 
 
+def test_speculative_profile_round_trip_never_serves_plain_decoding(profile_module, monkeypatch, tmp_path):
+    plain = _identity(monkeypatch)
+    mtp = _identity(monkeypatch, speculative=SimpleNamespace(method="mtp", num_speculative_tokens=3))
+    config = OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False)
+    report = OffloadTimingReport(per_trap=(TrapTimingStats(label="layer", compute_min=2.5),))
+    monkeypatch.setattr(profile_module.flextensor, "collect_offload_timing", lambda: report)
+
+    profile_module.save_refreshed_profile(config=config, state=_runtime_state(), identity=mtp)
+
+    assert [path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("profile.json")] == [
+        "spec=mtp-3/profile.json"
+    ]
+    loaded = profile_module.load_saved_profile(config, mtp)
+    assert loaded is not None
+    assert loaded.stats[0].duration == pytest.approx(2.5)
+    assert profile_module.load_saved_profile(config, plain) is None
+
+
+@pytest.mark.parametrize(
+    ("saved_speculative", "current_speculative"),
+    [
+        pytest.param(None, SimpleNamespace(method="mtp", num_speculative_tokens=3), id="plain-profile-spec-run"),
+        pytest.param(
+            SimpleNamespace(method="mtp", num_speculative_tokens=1),
+            SimpleNamespace(method="mtp", num_speculative_tokens=3),
+            id="different-token-count",
+        ),
+    ],
+)
+def test_profile_from_other_speculative_config_uses_conservative_fallback(
+    worker_module, profile_module, monkeypatch, tmp_path, saved_speculative, current_speculative
+):
+    saved = _identity(monkeypatch, speculative=saved_speculative)
+    current = _identity(monkeypatch, speculative=current_speculative)
+    state = replace(_runtime_state(), profile_metadata={"vllm_parallel": saved.metadata()})
+    # A profile copied by hand into the current identity's directory still carries its recorded identity.
+    TensorManagerStateHandler.save_to_file(current.directory(tmp_path) / "profile.json", state)
+    config = OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False)
+
+    assert profile_module.load_saved_profile(config, current) is None
+    assert any(
+        level == "warning" and "different --speculative-config" in message
+        for level, message in worker_module._test_logger_records
+    )
+
+
 def test_successful_profile_load_logs_path(worker_module, profile_module, monkeypatch, tmp_path) -> None:
     state = replace(_runtime_state(), profile_metadata={"vllm_parallel": _single_identity().metadata()})
     monkeypatch.setattr(profile_module.TensorManagerStateHandler, "load_from_file", lambda _path: state)

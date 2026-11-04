@@ -9,6 +9,8 @@ import types
 
 import pytest
 import torch
+from torch import nn
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import flextensor.offload_state_builder as offload_state_builder
 from flextensor.collectors import LayerStatistics, TensorStatistics
@@ -441,14 +443,23 @@ def test_build_state_rejects_non_exact_non_negative_block_ids(
 
 
 @pytest.mark.parametrize(
-    ("max_gpu_mem_fraction", "expected_strategy_budget"),
-    [(0.1, 80), (0.7, 680)],
+    ("max_gpu_mem_fraction", "external_bytes", "expected_strategy_budget"),
+    [
+        (0.1, 0, 80),
+        (0.7, 0, 680),
+        # A GPU-resident draft model counts against the fractional cap.
+        (0.7, 100, 580),
+        # Without a fraction, available memory already excludes the draft model.
+        (None, 100, 830),
+    ],
+    ids=["small-fraction", "large-fraction", "fraction-with-draft-model", "latency-mode-with-draft-model"],
 )
 def test_build_state_caps_reclaimed_gpu_budget_and_deduplicates_constants(
     bootstrap_module,
     monkeypatch,
     caplog,
     max_gpu_mem_fraction,
+    external_bytes,
     expected_strategy_budget,
 ) -> None:
     offloader, transformed = _state_offloader(bootstrap_module, monkeypatch)
@@ -494,6 +505,9 @@ def test_build_state_caps_reclaimed_gpu_budget_and_deduplicates_constants(
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     _set_cuda_snapshot(monkeypatch, bootstrap_module, available=800, total=1000)
     caplog.set_level("INFO", logger="vllm.flextensor.v2.state_builder")
+    draft = nn.Module()
+    with FakeTensorMode():
+        draft.layer = nn.Parameter(torch.empty(external_bytes // 4, device="cuda:0"))
 
     state = offloader.build_state(
         transformed,
@@ -503,6 +517,7 @@ def test_build_state_caps_reclaimed_gpu_budget_and_deduplicates_constants(
             max_gpu_mem_fraction=max_gpu_mem_fraction,
         ),
         "cuda",
+        external_callers={"speculative draft model": draft},
     )
 
     assert strategy.calls[0][2] == expected_strategy_budget

@@ -27,6 +27,7 @@ from flextensor.contrib.vllm.v2.breakable_cudagraph import install_breakable_seg
 from flextensor.contrib.vllm.v2.compile_cache import add_compile_cache_factors
 from flextensor.contrib.vllm.v2.errors import VllmFlexTensorV2Error
 from flextensor.contrib.vllm.v2.offloader import VllmBootstrapOffloader
+from flextensor.contrib.vllm.v2.speculative import resident_draft_model, validate_speculative_config
 from flextensor.offload_timing import OFFLOAD_TIMING_MEASURE_MAX_PASSES
 from flextensor.shared_offload import SharedOffloadSession
 from flextensor.utils import config_field_was_set
@@ -35,7 +36,6 @@ safely_install_flextensor_logging_bridge()
 
 LOGGER = init_logger("vllm.flextensor.v2.worker")
 MIN_VLLM_VERSION = "0.17.0"
-_MODEL_FREE_SPECULATIVE_METHODS = frozenset({"custom_class", "ngram", "ngram_gpu", "suffix"})
 
 
 @runtime_checkable
@@ -45,18 +45,6 @@ class _ModelRunner(Protocol):
 
 def _vllm_version() -> str:
     return importlib.metadata.version("vllm")
-
-
-def _validate_speculative_loading(vllm_config: VllmConfig) -> None:
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    if speculative_config is None:
-        return
-    method = getattr(speculative_config, "method", None)
-    if method not in _MODEL_FREE_SPECULATIVE_METHODS:
-        raise VllmFlexTensorV2Error(
-            "does not support model-backed speculative loading in the current "
-            f"single-root implementation: method={method!r}"
-        )
 
 
 def _validate_enabled_worker(vllm_config: VllmConfig, offload_config: OffloadConfig) -> None:
@@ -69,7 +57,7 @@ def _validate_enabled_worker(vllm_config: VllmConfig, offload_config: OffloadCon
         raise VllmFlexTensorV2Error("does not support use_ubatching")
     if getattr(vllm_config, "weight_transfer_config", None) is not None:
         raise VllmFlexTensorV2Error("does not support weight_transfer_config")
-    _validate_speculative_loading(vllm_config)
+    validate_speculative_config(vllm_config)
     mode = vllm_config.compilation_config.mode
     if mode == CompilationMode.NONE:
         if offload_config.external_compile:
@@ -330,12 +318,14 @@ class FlexTensorOffloadWorker(Worker):
             super().load_model()
 
             raw_model = self.model_runner.get_model()
+            draft_model = resident_draft_model(self.vllm_config, self.model_runner)
             with DeviceMemoryProfiler(self.device) as takeover_memory:
                 proxy = bootstrap_offloader.takeover(
                     raw_model,
                     offload_config,
                     self.device,
                     profile=saved_profile,
+                    external_callers=None if draft_model is None else {"speculative draft model": draft_model},
                 )
                 manager_active = True
             if saved_profile is not None and offload_config.profile_storage_dir is not None:

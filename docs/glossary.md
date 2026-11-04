@@ -109,6 +109,35 @@ parameters that match the full pattern.
 
 See: [Configuration — Include Patterns](explanation/configuration.md#include-exclude-patterns)
 
+### Root Model
+
+The `nn.Module` that FlexTensor offloads: the model passed to `offload()`, or the
+model the vLLM worker takes over. FlexTensor plans traps only for modules inside
+the root model.
+
+In vLLM speculative decoding, the root model is the *target model*, the model
+whose output is served.
+
+### External Caller
+
+Code outside the [root model](#root-model)'s forward pass that runs modules of the
+root model. An external caller is not part of the root model's trap plan.
+
+In vLLM speculative decoding, the *draft model* is an external caller: an MTP
+(multi-token prediction) module or EAGLE head that proposes tokens for the target
+model to check, and runs the target model's embedding and LM head itself.
+
+### Shared Module
+
+A module of the [root model](#root-model) that an
+[external caller](#external-caller) also runs. A shared module must hold its
+weights on the GPU whenever the external caller runs it, not only inside the root
+model's forward pass. A root-model tensor that an external caller also holds stays
+on the GPU too, even when its module is not shared.
+
+In vLLM speculative decoding, the target model's embedding and LM head are shared
+modules of the draft model.
+
 ---
 
 ## Trap System

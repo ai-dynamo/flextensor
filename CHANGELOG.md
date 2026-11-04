@@ -14,6 +14,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Added
 
+- Add speculative decoding with a draft model (`mtp`, `eagle`, `eagle3`) to the vLLM worker. The draft model stays on
+  the GPU and counts against `FT_MAX_GPU_MEM_FRACTION`. Other draft-model methods, such as `draft_model` and `medusa`,
+  stop the server before loading with `does not support speculative decoding method=...`.
 - Add serializable `SharedGpuPoolSpec` configurations that restore process-local GPU pool sharing after a JSON round
   trip.
 - Add `claim_memory(..., prepare_weights=False)` to defer weight loading to inference traps.
@@ -28,6 +31,10 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - **Breaking:** Extend modules in place during `offload()`. Until `release()`, use managed forwards and avoid exact-type
   checks and whole-model pickling. Apply or remove pruning and parametrizations before offload or after release;
   see [the lifecycle contract](docs/explanation/phases.md).
+- **Breaking:** vLLM profiles recorded with `--speculative-config`, including `ngram`, now live under a topology
+  directory with a `spec=<method>-<k>` suffix, such as `tp2-spec=mtp-3/tp1`, and are used only by runs with the same
+  method and token count. Regenerate profiles for speculative runs; profiles for runs without speculative decoding are
+  unchanged.
 - Drop "v2" from vLLM worker logs and errors, since it is the only worker: for example,
   `FlexTensor vLLM integration v2 state takeover complete` is now `FlexTensor vLLM state takeover complete`. Update
   scripts that match the old text.
@@ -42,8 +49,8 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 ### Removed
 
 - **Breaking:** Remove the legacy vLLM worker. `FlexTensorOffloadWorker` and `FlexTensorSnapshotWorker` now always run
-  the current worker, which does not support draft-model speculative decoding such as MTP or EAGLE (`ngram` still
-  works), `FT_TRANSFER_MODE=strategy` (use the default `allocation_block_transfer`), or `STOCK_TORCH_COMPILE`.
+  the current worker, which does not support `FT_TRANSFER_MODE=strategy` (use the default
+  `allocation_block_transfer`) or `STOCK_TORCH_COMPILE`.
 - **Breaking:** Remove `flextensor.contrib.vllm.FlexTensorModelLoader`. The vLLM worker loads weights with vLLM's own
   loader.
 - **Breaking:** Remove `FT_VLLM_USE_V2_WORKER`; unset it. Any value, including `1`, now stops the server at model load

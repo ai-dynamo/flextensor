@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet  # noqa: TC003 - beartype resolves annotations at runtime.
 from dataclasses import dataclass
 from typing import Literal, TypeAlias, cast
 
@@ -43,6 +44,8 @@ class LoadedModelScan:
     name_by_tensor_id: dict[int, str]
     storage_by_tensor_id: dict[int, LiveStorageInfo]
     gpu_constant_ids: frozenset[int]
+    # Offload candidates kept in gpu_constant_ids only because their storage is in resident_storage_keys.
+    resident_candidate_ids: frozenset[int] = frozenset()
 
 
 def _type_name(value: object) -> str:
@@ -144,7 +147,8 @@ def _classify_tensors(
     storage_by_tensor_id: dict[int, LiveStorageInfo],
     tensor_ids_by_storage_key: dict[LiveStorageKey, set[int]],
     known_resident_ids: set[int],
-) -> tuple[list[LayerStatistics], frozenset[int]]:
+    resident_storage_keys: AbstractSet[LiveStorageKey],
+) -> tuple[list[LayerStatistics], frozenset[int], frozenset[int]]:
     unit_indexes_by_tensor_id: dict[int, set[int]] = {}
     qualified_names_by_unit_and_tensor_id: dict[tuple[int, int], set[str]] = {}
     for unit_index, unit in enumerate(resolved_units):
@@ -157,6 +161,7 @@ def _classify_tensors(
 
     tensors_by_unit: list[list[TensorStatistics]] = [[] for _unit in resolved_units]
     gpu_constant_ids: set[int] = set()
+    resident_candidate_ids: set[int] = set()
     for tensor_id, captured_tensor in captured.items():
         unit_indexes = unit_indexes_by_tensor_id.get(tensor_id, set())
         storage_key = storage_by_tensor_id[tensor_id].key
@@ -172,6 +177,9 @@ def _classify_tensors(
             eligible = set(captured_tensor.qualified_names).issubset(
                 qualified_names_by_unit_and_tensor_id[unit_index, tensor_id]
             )
+        if eligible and storage_key in resident_storage_keys:
+            resident_candidate_ids.add(tensor_id)
+            eligible = False
         if not eligible:
             gpu_constant_ids.add(tensor_id)
             continue
@@ -194,7 +202,7 @@ def _classify_tensors(
             "no runtime-observed offloadable tensors remain after applying include/exclude patterns and "
             "tensor safety checks; select parameters owned by runtime-observed units"
         )
-    return layer_stats, frozenset(gpu_constant_ids)
+    return layer_stats, frozenset(gpu_constant_ids), frozenset(resident_candidate_ids)
 
 
 def scan_loaded_model(
@@ -204,8 +212,12 @@ def scan_loaded_model(
     *,
     include_patterns: list[str] | None = None,
     exclude_patterns: list[str] | None = None,
+    resident_storage_keys: AbstractSet[LiveStorageKey] = frozenset(),
 ) -> LoadedModelScan:
-    """Return transient stats, names, storage values, and final-GPU constant IDs."""
+    """Return transient stats, names, storage values, and final-GPU constant IDs.
+
+    Tensors backed by ``resident_storage_keys``, such as storages that code outside the traps also reads, stay on GPU.
+    """
     effective_include_patterns = ["*"] if include_patterns is None else include_patterns
     effective_exclude_patterns = [] if exclude_patterns is None else exclude_patterns
     resolved_units = _resolve_units(root, live_units)
@@ -221,12 +233,13 @@ def scan_loaded_model(
         exclude_patterns=effective_exclude_patterns,
     )
     storage_by_tensor_id, tensor_ids_by_storage_key = _inspect_storages(root, captured, device_gpu)
-    layer_stats, gpu_constant_ids = _classify_tensors(
+    layer_stats, gpu_constant_ids, resident_candidate_ids = _classify_tensors(
         resolved_units,
         captured,
         storage_by_tensor_id,
         tensor_ids_by_storage_key,
         known_resident_ids,
+        resident_storage_keys,
     )
     return LoadedModelScan(
         layer_stats=layer_stats,
@@ -236,4 +249,5 @@ def scan_loaded_model(
         },
         storage_by_tensor_id=storage_by_tensor_id,
         gpu_constant_ids=gpu_constant_ids,
+        resident_candidate_ids=resident_candidate_ids,
     )

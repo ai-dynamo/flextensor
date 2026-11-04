@@ -322,8 +322,13 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
     *,
     memory_stats: dict[int, float],
     logger: logging.Logger | None = None,
+    external_gpu_resident_bytes: int = 0,
 ) -> TensorManagerState:
     loader_type = config.transfer_mode
+    if type(external_gpu_resident_bytes) is not int or external_gpu_resident_bytes < 0:
+        raise OffloadStateBuildError(
+            f"external GPU-resident bytes must be a non-negative integer: {external_gpu_resident_bytes!r}"
+        )
     if loader_type not in OFFLOAD_TRANSFER_MODES:
         raise OffloadStateBuildError(f"unsupported conservative state loader type: {loader_type!r}")
 
@@ -371,11 +376,12 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
         for inspection in storage_by_tensor_id.values()
         if inspection.key.device == target_device
     }
+    # External bytes are already absent from available_bytes; only the fractional cap must also exclude them.
     whole_model_budget = snapshot.available_bytes + sum(current_gpu_storage.values())
     if config.max_gpu_mem_fraction is not None:
         whole_model_budget = min(
             whole_model_budget,
-            int(snapshot.total_bytes * config.max_gpu_mem_fraction),
+            int(snapshot.total_bytes * config.max_gpu_mem_fraction) - external_gpu_resident_bytes,
         )
     resident_storage = {
         storage_by_tensor_id[tensor_id].key: storage_by_tensor_id[tensor_id].nbytes for tensor_id in gpu_constant_ids
@@ -387,7 +393,8 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
     if strategy_budget < 0:
         raise OffloadStateBuildError(
             "conservative state resident tensors exceed GPU budget: "
-            f"required={resident_bytes} available={whole_model_budget} strategy={strategy_name}"
+            f"required={resident_bytes} available={whole_model_budget} strategy={strategy_name} "
+            f"external={external_gpu_resident_bytes}"
         )
 
     normalized_result, selected_ids = _compute_strategy_result(

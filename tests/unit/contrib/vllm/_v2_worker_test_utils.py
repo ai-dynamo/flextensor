@@ -80,8 +80,16 @@ def _install_bootstrap_fakes(  # noqa: C901
             fail_construction("bootstrap-constructor")
             worker_module._test_bootstrap = self
 
-        def takeover(self, model, config, device, profile=None):
+        def takeover(
+            self,
+            model,
+            config,
+            device,
+            profile=None,
+            external_callers=None,
+        ):
             assert isinstance(model, nn.Module)
+            worker_module._test_takeover_external_callers = external_callers
             assert config.enabled
             assert device == torch.device("cuda:0")
             assert config.external_compile is worker_module._test_external_compile
@@ -135,6 +143,7 @@ def _install_bootstrap_fakes(  # noqa: C901
     worker_module._test_takeover_callback = None
     worker_module._test_takeover_profile = None
     worker_module._test_takeover_config = None
+    worker_module._test_takeover_external_callers = None
     worker_module._test_singleton = singleton
     worker_module._test_proxy = proxy
     return state

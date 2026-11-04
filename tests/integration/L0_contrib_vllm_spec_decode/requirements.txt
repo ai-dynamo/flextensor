@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Qwen3.5 with MTP speculative decoding follows vLLM's Qwen3.5 recipe:
+# https://docs.vllm.ai/projects/recipes/en/latest/Qwen/Qwen3.5.html
+# vLLM's speculative decoding metrics (vllm:spec_decode_num_*_total):
+# https://docs.vllm.ai/en/stable/features/spec_decode.html
+vllm>=0.19.0
+requests~=2.32

@@ -244,13 +244,16 @@ def test_enabled_worker_reports_missing_offloader_api_before_bootstrap(worker_mo
     "speculative_config",
     [
         pytest.param(None, id="disabled"),
-        pytest.param(SimpleNamespace(method="ngram"), id="ngram"),
-        pytest.param(SimpleNamespace(method="ngram_gpu"), id="ngram-gpu"),
-        pytest.param(SimpleNamespace(method="suffix"), id="suffix"),
-        pytest.param(SimpleNamespace(method="custom_class"), id="custom-class"),
+        pytest.param(SimpleNamespace(method="ngram", num_speculative_tokens=3), id="ngram"),
+        pytest.param(SimpleNamespace(method="ngram_gpu", num_speculative_tokens=3), id="ngram-gpu"),
+        pytest.param(SimpleNamespace(method="suffix", num_speculative_tokens=3), id="suffix"),
+        pytest.param(SimpleNamespace(method="custom_class", num_speculative_tokens=3), id="custom-class"),
+        pytest.param(SimpleNamespace(method="mtp", num_speculative_tokens=3), id="mtp"),
+        pytest.param(SimpleNamespace(method="eagle", num_speculative_tokens=3), id="eagle"),
+        pytest.param(SimpleNamespace(method="eagle3", num_speculative_tokens=3), id="eagle3"),
     ],
 )
-def test_model_free_speculative_config_is_accepted(worker_module, monkeypatch, speculative_config) -> None:
+def test_supported_speculative_config_is_accepted(worker_module, monkeypatch, speculative_config) -> None:
     worker = _worker(worker_module, [])
     worker.vllm_config.speculative_config = speculative_config
     monkeypatch.setattr(worker_module, "_vllm_version", lambda: "0.23.0")
@@ -266,13 +269,14 @@ def test_model_free_speculative_config_is_accepted(worker_module, monkeypatch, s
     [
         pytest.param(SimpleNamespace(), id="missing-method"),
         pytest.param(SimpleNamespace(method="draft_model"), id="draft-model"),
-        pytest.param(SimpleNamespace(method="eagle"), id="eagle"),
-        pytest.param(SimpleNamespace(method="mtp"), id="mtp"),
+        pytest.param(SimpleNamespace(method="medusa"), id="medusa"),
+        pytest.param(SimpleNamespace(method="dflash"), id="dflash"),
         pytest.param(SimpleNamespace(method="extract_hidden_states"), id="extract-hidden-states"),
+        pytest.param(SimpleNamespace(method="qwen3_5_mtp"), id="unnormalized-mtp-name"),
         pytest.param(SimpleNamespace(method="future_method"), id="future-method"),
     ],
 )
-def test_model_backed_speculative_config_fails_before_bootstrap(
+def test_unsupported_speculative_config_fails_before_bootstrap(
     worker_module,
     monkeypatch,
     speculative_config,
@@ -289,11 +293,39 @@ def test_model_backed_speculative_config_fails_before_bootstrap(
 
     with pytest.raises(
         worker_module.VllmFlexTensorV2Error,
-        match=r"model-backed speculative loading.*single-root",
+        match=r"does not support speculative decoding method=.*--speculative-config",
     ) as caught:
         worker.load_model()
 
     assert f"method={getattr(speculative_config, 'method', None)!r}" in str(caught.value)
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    "num_speculative_tokens",
+    [pytest.param(None, id="missing"), pytest.param(0, id="zero"), pytest.param(2.0, id="float")],
+)
+def test_speculative_config_without_token_count_fails_before_bootstrap(
+    worker_module,
+    monkeypatch,
+    num_speculative_tokens,
+) -> None:
+    events: list[str] = []
+    worker = _worker(worker_module, events)
+    worker.vllm_config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=num_speculative_tokens)
+    monkeypatch.setattr(worker_module, "_vllm_version", lambda: "0.23.0")
+    monkeypatch.setattr(
+        worker_module,
+        "_offloader_api",
+        lambda: pytest.fail("unsupported speculative config reached the offloader API"),
+    )
+
+    with pytest.raises(
+        worker_module.VllmFlexTensorV2Error,
+        match=rf"method='mtp' needs num_speculative_tokens >= 1 .*got {num_speculative_tokens!r}",
+    ):
+        worker.load_model()
+
     assert events == []
 
 

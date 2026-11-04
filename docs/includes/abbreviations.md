@@ -7,6 +7,7 @@
 *[auto trap]: Synonym for forward patching — FlexTensor automatically wraps matched modules' forward methods.
 *[direct mode]: Trap implementation that routes parameter access through materialized tensors instead of intercepting every PyTorch operation at dispatch time. Lower overhead than indirect mode.
 *[discovery phase]: First active phase — discovers which parameters belong to which traps through module ownership, direct getter access, or PyTorch operation interception.
+*[external caller]: Code outside the root model's forward pass that runs modules of the root model, such as a speculative-decoding draft model.
 *[forward patching]: The mechanism where offload() replaces a module's forward method with a wrapper that manages weight transfers. Also called "auto trap."
 *[gap trap]: A trap whose module contains no offloadable weights. Gap traps extend the transfer window for neighboring traps.
 *[host block]: A pinned CPU memory region that packs offloaded weights for copying to a memory block.
@@ -26,6 +27,8 @@
 *[plain tensor attribute]: A tensor stored directly on a module without registration as a parameter or buffer, such as module.scale.
 *[profiling phase]: Second active phase — measures per-trap execution timing using CUDA events across profiling_iters iterations. "Profiling" is the process; the offload profile is the artifact.
 *[release strategy]: Algorithm that decides when to free GPU memory after a trap finishes executing its module.
+*[root model]: The nn.Module that FlexTensor offloads; in vLLM speculative decoding, the target model.
+*[shared module]: A root-model module that an external caller also runs, such as the target model's embedding and LM head in speculative decoding.
 *[source weights]: Original CPU weight copies retained before the first inference loader build so that a strategy replan can rebuild from them. Consumed by a successful rebuild.
 *[strategy replan]: Rebuilding the offloading strategy after INFERENCE from timings measured under torch.compile or CUDA graphs, instead of the eager timings collected during profiling.
 *[tensor]: In FlexTensor context, a PyTorch tensor (usually a model parameter or buffer) that can be offloaded between GPU and CPU memory.

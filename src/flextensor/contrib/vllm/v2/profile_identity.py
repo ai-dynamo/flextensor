@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Parallel topology and shard identity for vLLM's persisted profiles."""
+"""Parallel topology, shard, and speculative decoding identity for vLLM's persisted profiles."""
 
 from __future__ import annotations
 
@@ -10,11 +10,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from flextensor.contrib.vllm.v2.speculative import speculative_identity
+
 
 @dataclass(frozen=True, slots=True)
 class VllmProfileIdentity:
     topology: dict[str, Any]
     ranks: dict[str, int | None]
+    # Speculative decoding verifies 1 + k tokens per request, so decode timings differ from plain decoding.
+    speculative: dict[str, Any] | None = None
 
     @property
     def is_writer(self) -> bool:
@@ -39,6 +43,9 @@ class VllmProfileIdentity:
                 if value != default:
                     encoded = quote(str(value), safe="")
                     topology_parts.append(f"{label}={encoded}")
+        if self.speculative is not None:
+            method = quote(self.speculative["method"], safe="")
+            topology_parts.append(f"spec={method}-{self.speculative['num_speculative_tokens']}")
         rank_axes = [axis for axis in ("tp", "pp", "pcp") if self.topology[f"{axis}_size"] > 1]
         if self.ranks["ep_rank"] is not None:
             if self.topology["dp_size"] > 1:
@@ -48,11 +55,32 @@ class VllmProfileIdentity:
         return Path(root) / "-".join(topology_parts) / shard
 
     def metadata(self) -> dict[str, Any]:
-        return {
+        metadata = {
             "topology": dict(self.topology),
             "ranks": dict(self.ranks),
             "writer_dp_rank": self.ranks["dp_rank"] if self.ranks["ep_rank"] is not None else 0,
         }
+        # Omitted when off, so profiles saved before speculative identity existed keep matching.
+        if self.speculative is not None:
+            metadata["speculative"] = dict(self.speculative)
+        return metadata
+
+    def mismatch_reason(self, saved: object) -> str | None:
+        """Return why a profile saved with ``saved`` identity metadata cannot serve this worker, or ``None``."""
+        if not isinstance(saved, dict):
+            return "saved vLLM profile has no parallel identity; regenerate the profile"
+        expected = self.metadata()
+        # Every DP replica reads the profile its writer saved.
+        expected["ranks"]["dp_rank"] = expected["writer_dp_rank"]
+        if saved.get("speculative") != expected.get("speculative"):
+            return (
+                "saved vLLM profile was recorded with a different --speculative-config; "
+                f"saved={saved.get('speculative')} current={expected.get('speculative')}; "
+                "regenerate the profile with the current --speculative-config"
+            )
+        if saved != expected:
+            return "saved vLLM parallel identity does not match this topology/shard; regenerate the profile"
+        return None
 
 
 def resolve_profile_identity(vllm_config: Any) -> VllmProfileIdentity:
@@ -102,4 +130,4 @@ def resolve_profile_identity(vllm_config: Any) -> VllmProfileIdentity:
         from vllm.distributed.parallel_state import get_ep_group
 
         ranks["ep_rank"] = get_ep_group().rank_in_group
-    return VllmProfileIdentity(topology=topology, ranks=ranks)
+    return VllmProfileIdentity(topology=topology, ranks=ranks, speculative=speculative_identity(vllm_config))

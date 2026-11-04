@@ -154,6 +154,28 @@ def test_malformed_saved_profile_shape_uses_conservative_fallback(worker_module,
     )
 
 
+def test_saved_profile_from_another_speculative_config_uses_conservative_fallback(
+    worker_module, monkeypatch, tmp_path
+) -> None:
+    identity = resolve_profile_identity(_worker(worker_module, []).vllm_config)
+    profile = object.__new__(worker_module.inference_profile.TensorManagerState)
+    profile.profile_metadata = {
+        "vllm_parallel": {**identity.metadata(), "speculative": {"method": "mtp", "num_speculative_tokens": 3}}
+    }
+    monkeypatch.setattr(worker_module.inference_profile.TensorManagerStateHandler, "load_from_file", lambda _: profile)
+
+    result = worker_module.inference_profile.load_saved_profile(
+        OffloadConfig(profile_storage_dir=str(tmp_path), pinned_memory=False), identity
+    )
+
+    assert result is None
+    # The fallback must name the setting to change, not pass silently.
+    assert any(
+        level == "warning" and "reason=mismatch" in message and "--speculative-config" in message
+        for level, message in worker_module._test_logger_records
+    )
+
+
 @pytest.mark.parametrize("rejection_reason", [None, "tensor inventory mismatch"])
 def test_load_model_passes_saved_profile_to_takeover(worker_module, monkeypatch, rejection_reason) -> None:
     events: list[str] = []
@@ -326,6 +348,54 @@ def test_load_model_constructs_once_and_adopts_state_before_return(worker_module
         f"FlexTensor test-version offloading enabled with config: {worker._offload_config}",
     ) in worker_module._test_logger_records
     assert ("info", "FlexTensor vLLM state takeover complete") in worker_module._test_logger_records
+
+
+def _speculative_worker(worker_module, monkeypatch, events, *, method="mtp"):
+    worker = _worker(worker_module, events)
+    _install_bootstrap_fakes(worker_module, monkeypatch, events)
+    worker.vllm_config.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=3)
+    monkeypatch.setattr(
+        worker_module, "flextensor", SimpleNamespace(release=lambda: events.append("release-flextensor"))
+    )
+    monkeypatch.setattr(worker_module, "_publish_model_to_runner", lambda *_args: events.append("publish-proxy"))
+    monkeypatch.setattr(worker_module, "atexit", SimpleNamespace(register=lambda _callback: None))
+    return worker
+
+
+@pytest.mark.parametrize("method", ["mtp", "eagle", "eagle3"])
+def test_load_model_hands_the_unwrapped_draft_model_to_takeover(worker_module, monkeypatch, method):
+    events: list[str] = []
+    worker = _speculative_worker(worker_module, monkeypatch, events, method=method)
+    draft = nn.Linear(4, 8, bias=False)
+    worker.model_runner.drafter = SimpleNamespace(model=SimpleNamespace(runnable=draft))
+
+    worker.load_model()
+
+    assert worker_module._test_takeover_external_callers == {"speculative draft model": draft}
+    assert "publish-proxy" in events
+
+
+def test_load_model_hands_no_module_to_takeover_for_model_free_speculation(worker_module, monkeypatch):
+    events: list[str] = []
+    worker = _speculative_worker(worker_module, monkeypatch, events, method="ngram")
+    worker.model_runner.drafter = SimpleNamespace()
+
+    worker.load_model()
+
+    assert worker_module._test_takeover_external_callers is None
+
+
+def test_load_model_without_draft_model_fails_before_takeover_and_restores_offloader(worker_module, monkeypatch):
+    events: list[str] = []
+    worker = _speculative_worker(worker_module, monkeypatch, events)
+
+    with pytest.raises(worker_module.VllmFlexTensorV2Error, match=r"method='mtp' is enabled.*no draft model"):
+        worker.load_model()
+
+    assert "build-state" not in events
+    assert "release-flextensor" not in events
+    assert events[-1] == "restore-previous-offloader"
+    assert worker_module._test_singleton.value is not worker_module._test_bootstrap
 
 
 def _configure_local_dp_worker(worker) -> None:

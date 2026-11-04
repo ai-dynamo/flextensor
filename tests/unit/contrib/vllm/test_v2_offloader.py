@@ -211,6 +211,35 @@ def test_bootstrap_does_not_alias_stale_reused_storage_identity(bootstrap_module
     torch.testing.assert_close(second.weight, torch.full((2, 2), 2.0))
 
 
+def _target_and_draft() -> tuple[nn.Module, nn.Module]:
+    target = nn.Module()
+    target.embed_tokens = nn.Embedding(10, 4)  # 160 bytes
+    target.lm_head = nn.Linear(4, 10, bias=False)  # 160 bytes
+    draft = nn.Module()
+    draft.embed_tokens = target.embed_tokens
+    draft.lm_head = target.lm_head
+    draft.layer = nn.Linear(4, 4, bias=False)  # 64 bytes
+    draft.register_buffer("rotary", torch.zeros(8))  # 32 bytes
+    return target, draft
+
+
+def test_external_gpu_bytes_exclude_storages_shared_with_model(bootstrap_module) -> None:
+    target, draft = _target_and_draft()
+    draft.head_view = nn.Parameter(target.lm_head.weight.detach()[:2])
+    external = bootstrap_module._external_storages({"draft": draft})
+    model = bootstrap_module._external_storages({"target": target}).keys()
+
+    assert bootstrap_module._external_gpu_bytes(external, model, torch.device("cpu")) == 64 + 32
+
+
+def test_external_gpu_bytes_count_only_the_target_device(bootstrap_module) -> None:
+    target, draft = _target_and_draft()
+    external = bootstrap_module._external_storages({"draft": draft})
+    model = bootstrap_module._external_storages({"target": target}).keys()
+
+    assert bootstrap_module._external_gpu_bytes(external, model, torch.device("cuda:0")) == 0
+
+
 def test_bootstrap_rejects_unit_before_partial_staging_when_host_is_full(
     bootstrap_module,
     monkeypatch,
@@ -360,7 +389,11 @@ def test_takeover_adopts_state_retains_manager_and_clears_bootstrap_storage(
     proxy.offload_manager = manager
     captured = {}
 
-    monkeypatch.setattr(offloader, "build_state", lambda model, config, device, profile=None: state)
+    def build_state(model, config, device, profile=None, *, external_callers):
+        captured["external_callers"] = external_callers
+        return state
+
+    monkeypatch.setattr(offloader, "build_state", build_state)
 
     def adopt(model, actual_state, config, *, allow_strategy_replan):
         captured.update(
@@ -373,14 +406,21 @@ def test_takeover_adopts_state_retains_manager_and_clears_bootstrap_storage(
 
     monkeypatch.setattr(bootstrap_module.flextensor, "offload_from_state", adopt)
     model = nn.Module()
+    draft = nn.Module()
     config = OffloadConfig(enabled=True, external_compile=True, pinned_memory=False)
 
     with caplog.at_level(logging.INFO, logger=bootstrap_module.LOGGER.name):
-        result = offloader.takeover(model, config, "cuda:0")
+        result = offloader.takeover(
+            model,
+            config,
+            "cuda:0",
+            external_callers={"draft": draft},
+        )
     offloader.sync_prev_onload()
     offloader.join_after_forward()
 
     assert result is proxy
+    assert captured["external_callers"] == {"draft": draft}
     assert captured["model"] is model
     assert captured["state"] is state
     assert captured["config"].include_patterns == ["model.layers.0"]
@@ -525,7 +565,7 @@ def test_takeover_releases_adopted_default_manager_when_proxy_has_no_manager(
     offloader.wrap_modules(iter([nn.Module()]))
     state = SimpleNamespace(stats=[SimpleNamespace(label="model.layers.0")])
     releases = []
-    monkeypatch.setattr(offloader, "build_state", lambda model, config, device, profile=None: state)
+    monkeypatch.setattr(offloader, "build_state", lambda *_args, **_kwargs: state)
     monkeypatch.setattr(bootstrap_module.flextensor, "offload_from_state", lambda *args, **kwargs: object())
     monkeypatch.setattr(bootstrap_module.flextensor, "release", lambda: releases.append("release"))
 

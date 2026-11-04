@@ -12,6 +12,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 import flextensor.model_offload_scan as model_offload_scan
 from flextensor.config import OffloadConfig
+from flextensor.model_state_capture import inspect_tensor_storage
 
 from ._v2_test_utils import (
     RecordingStateStrategy,
@@ -97,6 +98,98 @@ def test_build_state_does_not_move_or_pin_tensors(bootstrap_module, monkeypatch)
 
     assert after == before
     assert state.loader_type == config.transfer_mode
+
+
+@pytest.mark.parametrize(
+    ("external_tensor", "exclude_patterns"),
+    [
+        pytest.param(lambda root: root.first.cache, [], id="buffer"),
+        pytest.param(lambda root: root.first.cross_unit, [], id="parameter-in-two-units"),
+        pytest.param(lambda root: root.root_only, [], id="parameter-outside-units"),
+        pytest.param(lambda root: root.second.weight, ["second.weight"], id="excluded-parameter"),
+    ],
+)
+def test_build_state_accepts_external_gpu_resident_tensors_that_stay_on_gpu(
+    bootstrap_module, monkeypatch, external_tensor, exclude_patterns
+) -> None:
+    offloader, root = _state_offloader(bootstrap_module, monkeypatch)
+    _set_cuda_snapshot(monkeypatch, bootstrap_module, available=1024, total=2048)
+    shared = external_tensor(root)
+    draft = nn.Module()
+    if isinstance(shared, nn.Parameter):
+        draft.register_parameter("shared", shared)
+    else:
+        draft.register_buffer("shared", shared)
+
+    state = offloader.build_state(
+        root,
+        OffloadConfig(
+            pinned_memory=False,
+            load_strategy=SelectTensorStrategy({id(root.first.weight)}),
+            transfer_mode="strategy",
+            exclude_patterns=exclude_patterns,
+        ),
+        "cuda:0",
+        external_callers={"speculative draft model": draft},
+    )
+
+    assert id(shared) not in {statistic.tensor_id for layer in state.stats for statistic in layer.tensors}
+
+
+@pytest.mark.parametrize(
+    "share",
+    [
+        pytest.param(lambda draft, root: setattr(draft, "shared_layer", root.second), id="shared-module"),
+        pytest.param(
+            lambda draft, root: draft.register_parameter("alias", nn.Parameter(root.second.weight.detach())),
+            id="storage-alias",
+        ),
+    ],
+)
+def test_build_state_keeps_offload_candidates_shared_with_external_callers_on_gpu(
+    bootstrap_module, monkeypatch, share
+) -> None:
+    offloader, root = _state_offloader(bootstrap_module, monkeypatch)
+    _set_cuda_snapshot(monkeypatch, bootstrap_module, available=1024, total=2048)
+    draft = nn.Module()
+    share(draft, root)
+
+    state = offloader.build_state(
+        root,
+        OffloadConfig(pinned_memory=False, load_strategy=SelectTensorStrategy(set()), transfer_mode="strategy"),
+        "cuda:0",
+        external_callers={"speculative draft model": draft},
+    )
+
+    assert {statistic.name for layer in state.stats for statistic in layer.tensors} == {"first.weight"}
+
+
+@pytest.mark.parametrize(
+    ("shared_tensor", "exclude_patterns", "expected"),
+    [
+        pytest.param(lambda root: root.second.weight, [], {"second.weight"}, id="offload-candidate"),
+        pytest.param(lambda root: root.first.cache, [], set(), id="buffer"),
+        pytest.param(lambda root: root.first.cross_unit, [], set(), id="parameter-in-two-units"),
+        pytest.param(lambda root: root.root_only, [], set(), id="parameter-outside-units"),
+        pytest.param(lambda root: root.second.weight, ["second.weight"], set(), id="excluded-parameter"),
+    ],
+)
+def test_scan_reports_only_offload_candidates_kept_on_gpu_for_resident_storages(
+    bootstrap_module, monkeypatch, shared_tensor, exclude_patterns, expected
+) -> None:
+    offloader, root = _state_offloader(bootstrap_module, monkeypatch)
+    shared = shared_tensor(root)
+
+    scan = bootstrap_module.model_scan.scan_loaded_model(
+        root,
+        tuple(offloader._live_units),
+        bootstrap_module.state_builder.resolve_cuda_device("cuda:0"),
+        exclude_patterns=exclude_patterns,
+        resident_storage_keys={inspect_tensor_storage("shared", shared).key},
+    )
+
+    assert {scan.name_by_tensor_id[tensor_id] for tensor_id in scan.resident_candidate_ids} == expected
+    assert scan.resident_candidate_ids <= scan.gpu_constant_ids
 
 
 def test_final_scan_uses_post_transform_tensor_ids_and_keeps_unsafe_storage_resident(

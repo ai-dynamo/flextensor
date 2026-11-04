@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet  # noqa: TC003 - beartype resolves annotations at runtime.
+
 import torch  # noqa: TC002 - beartype resolves annotations at runtime.
 from torch import nn  # noqa: TC002 - beartype resolves annotations at runtime.
 
@@ -21,6 +23,7 @@ from flextensor.model_offload_scan import (
 )
 from flextensor.model_offload_scan import _resolve_units as _shared_resolve_units
 from flextensor.model_offload_scan import scan_loaded_model as _shared_scan_loaded_model
+from flextensor.model_state_capture import LiveStorageKey  # noqa: TC001 - beartype resolves annotations at runtime.
 
 __all__ = [
     "CapturedTensor",
@@ -51,6 +54,7 @@ def scan_loaded_model(
     *,
     include_patterns: list[str] | None = None,
     exclude_patterns: list[str] | None = None,
+    resident_storage_keys: AbstractSet[LiveStorageKey] = frozenset(),
 ) -> LoadedModelScan:
     """Scan using classic vLLM's default resident-sidecar policy."""
     try:
@@ -60,6 +64,7 @@ def scan_loaded_model(
             device_gpu,
             include_patterns=include_patterns,
             exclude_patterns=VLLM_DEFAULT_EXCLUDE_PATTERNS if exclude_patterns is None else exclude_patterns,
+            resident_storage_keys=resident_storage_keys,
         )
     except ModelOffloadScanError as error:
         raise _translate_scan_error(error) from error

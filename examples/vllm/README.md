@@ -257,9 +257,57 @@ operator in its splitting operators, and keep
 
 `CompilationMode.STOCK_TORCH_COMPILE` and whole-graph Inductor partitioning are
 not supported. The FlexTensor worker also rejects elastic expert parallelism, u-batching,
-vLLM native weight transfer, and model-backed speculative loading. Model-free
-speculative methods (`ngram`, `ngram_gpu`, `suffix`, and `custom_class`) are
-supported by the worker validation.
+and vLLM native weight transfer.
+
+## Use speculative decoding
+
+The FlexTensor worker accepts these `--speculative-config` methods:
+
+- `mtp`, `eagle`, and `eagle3`, which run a draft model. vLLM maps per-model MTP
+  names such as `qwen3_5_mtp` to `mtp`.
+- `ngram`, `ngram_gpu`, `suffix`, and `custom_class`, which need no draft model.
+
+Other methods, such as `draft_model` and `medusa`, stop the server before any
+weights load with `does not support speculative decoding method=...`.
+
+For example:
+
+```bash
+bash examples/vllm/serve.sh MODEL_NAME \
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
+```
+
+FlexTensor offloads only the target model's decoder layers. The draft model
+stays on the GPU, together with every target-model tensor that it shares, such
+as the embedding and LM head. In the [glossary](../../docs/glossary.md#root-model)'s terms, the
+target model is the root model, the draft model is an external caller, and the
+embedding and LM head are shared modules. When `FT_MAX_GPU_MEM_FRACTION` is set, the draft model's own bytes
+count against that fraction, so FlexTensor leaves less room for target-model
+weights. Look for this log line to see how much the draft model uses:
+
+```text
+external callers stay on GPU outside FlexTensor: ['speculative draft model'] gpu_bytes=...
+```
+
+If the draft model also shares a tensor that FlexTensor would otherwise
+offload, such as a decoder-layer weight, that tensor stays on the GPU too, and
+a warning names it:
+
+```text
+FlexTensor keeps N offload candidates on GPU because external callers ['speculative draft model'] share them: gpu_bytes=... tensors=[...]
+```
+
+With pipeline parallelism, vLLM runs the draft model on the last pipeline stage
+only, so only that stage's worker keeps it on the GPU.
+
+Speculative decoding verifies several tokens per request in each decode step,
+so its decode timings differ from plain decoding. Saved profiles are kept apart
+by method and token count: a profile directory gains a `spec=<method>-<k>`
+part, such as `spec=mtp-3`. A run with a different `--speculative-config` does
+not reuse the profile; collect a new one as in the tutorial above.
+
+The shared-weights path for data-parallel workers does not support speculative
+decoding yet.
 
 ## Use the helper with another model
 

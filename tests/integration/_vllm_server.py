@@ -216,6 +216,9 @@ def _is_truthy_env_value(value: str | None) -> bool:
     return value is not None and value.lower() in {"1", "true", "yes", "on"}
 
 
+FLEXTENSOR_TAKEOVER_LOG = "FlexTensor vLLM state takeover complete"
+
+
 def case_uses_flextensor_offload(case: VllmOffloadSmokeCase) -> bool:
     """Return whether the launch case explicitly enables FlexTensor's vLLM worker."""
     env_enabled = _is_truthy_env_value(dict(case.extra_env_vars).get("FT_ENABLED"))
@@ -429,7 +432,7 @@ def run_vllm_server_test(  # noqa: C901 - Keep server and optional sampler lifet
                 assert_vllm_cuda_platform_logged(log_lines)
 
                 log_text = "\n".join(log_lines)
-                takeover_found = "FlexTensor vLLM state takeover complete" in log_text
+                takeover_found = FLEXTENSOR_TAKEOVER_LOG in log_text
 
                 if offload_enabled and worker_cls in (FLEXTENSOR_OFFLOAD_WORKER_CLS, FLEXTENSOR_SNAPSHOT_WORKER_CLS):
                     assert takeover_found, "FlexTensor state takeover message not found"

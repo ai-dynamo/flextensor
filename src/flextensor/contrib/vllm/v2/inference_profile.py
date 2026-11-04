@@ -100,10 +100,6 @@ def load_saved_profile(config: OffloadConfig, identity: VllmProfileIdentity) -> 
     profile_file = identity.directory(config.profile_storage_dir) / PROFILE_FILENAME
     try:
         state = TensorManagerStateHandler.load_from_file(profile_file)
-        expected = identity.metadata()
-        expected["ranks"]["dp_rank"] = expected["writer_dp_rank"]
-        if state.profile_metadata.get("vllm_parallel") != expected:
-            raise ValueError("saved vLLM parallel identity does not match this topology/shard; regenerate the profile")
     except FileNotFoundError:
         LOGGER.warning(
             "saved profile not found at %s; using conservative statistics; "
@@ -128,6 +124,16 @@ def load_saved_profile(config: OffloadConfig, identity: VllmProfileIdentity) -> 
             "profile verdict=conservative identity=%s",
             profile_file,
             exc,
+            identity.metadata(),
+        )
+        return None
+    reason = identity.mismatch_reason(state.profile_metadata.get("vllm_parallel"))
+    if reason is not None:
+        LOGGER.warning(
+            "saved profile at %s belongs to another vLLM identity; using conservative statistics: %s; "
+            "profile verdict=conservative reason=mismatch identity=%s",
+            profile_file,
+            reason,
             identity.metadata(),
         )
         return None

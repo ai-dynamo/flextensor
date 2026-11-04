@@ -93,6 +93,7 @@ def build_conservative_state(
     device_gpu: torch.device,
     *,
     memory_stats: dict[int, float],
+    external_gpu_resident_bytes: int = 0,
 ) -> TensorManagerState:
     try:
         return _shared_build_conservative_state(
@@ -101,6 +102,7 @@ def build_conservative_state(
             device_gpu,
             memory_stats=memory_stats,
             logger=LOGGER,
+            external_gpu_resident_bytes=external_gpu_resident_bytes,
         )
     except OffloadStateBuildError as error:
         raise _translate_build_error(error) from error
