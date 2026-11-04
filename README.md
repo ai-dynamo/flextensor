@@ -22,7 +22,7 @@ lag work in progress, but community contributions are welcome: bug reports, work
 improvements and pull requests all help shape the project.
 
 [Open an issue](https://github.com/ai-dynamo/flextensor/issues) to share your use case or discuss a proposed
-change and see the [contribution guide](https://github.com/ai-dynamo/flextensor/blob/main/CONTRIBUTING.md)
+change and see the [contribution guide](CONTRIBUTING.md)
 to get started.
 
 ## Release Plan
@@ -58,7 +58,7 @@ on the same workload.
 The FlexTensor maximum-length measurements used A100 GPUs at 1280×704 resolution and 24 fps,
 with one worker and `expandable_segments:True`. The reported durations refer to video length, not generation time.
 
-**[Explore the LTX-2.3 outpainting example →](https://github.com/ai-dynamo/flextensor/tree/main/examples/ltx23/outpaint/)**
+**[Explore the LTX-2.3 outpainting example →](examples/ltx23/outpaint/)**
 
 <details>
 <summary><strong>Scale for faster responses or more videos per hour</strong></summary>
@@ -101,7 +101,7 @@ This uses the example's Cosmos compatibility patch for CPU-first loading. Host R
 storage that no longer needs to stay on the GPU; plan for **at least 64 GB system RAM**, with **128 GB
 recommended** for profiling and full-step experiments.
 
-**[Run the Cosmos-Transfer2.5 example →](https://github.com/ai-dynamo/flextensor/tree/main/examples/cosmos-transfer25/)**
+**[Run the Cosmos-Transfer2.5 example →](examples/cosmos-transfer25/)**
 
 Results are specific to these workloads and configurations. They demonstrate capacity gains;
 latency, peak memory and output quality should be measured for your deployment.
@@ -130,7 +130,7 @@ The text encoder, VAE and runtime activations still need GPU memory.
 The complete script loads the pipeline, configures offloading, runs an initial discovery/profiling generation
 and then generates a video using the learned transfer schedule. The result is saved as `wan-t2v.mp4`.
 
-**[Run the complete Wan2.2 example →](https://github.com/ai-dynamo/flextensor/tree/main/examples/diffusers/quickstart/)**
+**[Run the complete Wan2.2 example →](examples/diffusers/quickstart/)**
 
 GPU and host RAM requirements and transfer overhead depend on the generation settings and hardware.
 
@@ -150,13 +150,13 @@ These examples cover inference, not training or backward passes.
 
 Profile with a workload representative of production. A transfer schedule profiled with large batches may
 perform poorly for single-token decode. See
-[performance considerations](https://github.com/ai-dynamo/flextensor/blob/main/docs/how-to/troubleshooting.md#when-to-expect-higher-overhead)
+[performance considerations](docs/how-to/troubleshooting.md#when-to-expect-higher-overhead)
 for more detail.
 
 ## Quickstart snippet
 
 Install with `pip install flextensor`; see the
-[installation guide](https://github.com/ai-dynamo/flextensor/blob/main/docs/installation.md) for requirements.
+[installation guide](docs/installation.md) for requirements.
 
 This conceptual snippet shows how to wrap an existing model:
 
@@ -179,25 +179,25 @@ for batch in dataloader:
 
 Replace `YourModel()` and `dataloader` with your own model and inputs. Match `include_patterns` to your
 model's module names. Device placement for inputs and non-offloaded components depends on the model;
-see the [Quick Start](https://github.com/ai-dynamo/flextensor/blob/main/docs/quick-start.md)
+see the [Quick Start](docs/quick-start.md)
 and the complete Wan example above for setup details.
 Measure inference speed after discovery and profiling finish. Saved profiles can be reused on later runs
 with a compatible model and setup to avoid repeating those phases.
 
 ## Documentation
 
-- [Quick Start](https://github.com/ai-dynamo/flextensor/blob/main/docs/quick-start.md)
+- [Quick Start](docs/quick-start.md)
   — setup, module selection and profile reuse.
-- [Configuration](https://github.com/ai-dynamo/flextensor/blob/main/docs/explanation/configuration.md)
+- [Configuration](docs/explanation/configuration.md)
   — memory budgets and offloading options.
-- [Troubleshooting](https://github.com/ai-dynamo/flextensor/blob/main/docs/how-to/troubleshooting.md)
+- [Troubleshooting](docs/how-to/troubleshooting.md)
   — memory errors and performance diagnosis.
-- [API reference](https://github.com/ai-dynamo/flextensor/blob/main/docs/api/index.md) — detailed interfaces.
+- [API reference](docs/api/index.md) — detailed interfaces.
 
 ## License
 
-FlexTensor is licensed under the [Apache License 2.0](https://github.com/ai-dynamo/flextensor/blob/main/LICENSE).
-See [NOTICE](https://github.com/ai-dynamo/flextensor/blob/main/NOTICE) for the project notice,
-[ATTRIBUTIONS.md](https://github.com/ai-dynamo/flextensor/blob/main/ATTRIBUTIONS.md) for third-party dependency
-attributions and [EXTERNAL_MATERIALS.md](https://github.com/ai-dynamo/flextensor/blob/main/EXTERNAL_MATERIALS.md)
+FlexTensor is licensed under the [Apache License 2.0](LICENSE).
+See [NOTICE](NOTICE) for the project notice,
+[ATTRIBUTIONS.md](ATTRIBUTIONS.md) for third-party dependency
+attributions and [EXTERNAL_MATERIALS.md](EXTERNAL_MATERIALS.md)
 for external materials.

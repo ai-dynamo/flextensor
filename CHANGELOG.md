@@ -61,7 +61,8 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - Free the previous loader's pinned host blocks during a compiled strategy replan. With
   `pinned_memory_mode="host_register"`, they stayed pinned until shutdown, so host memory held two copies of the
   offloaded weights.
-- Fix documentation, example, contribution and license links in the PyPI description and add project navigation links.
+- Fix PyPI description links by pointing to the matching release tag, while repository README links follow the
+  branch or tag being viewed. Add project navigation links to PyPI.
 - Fix wrong output from the vLLM worker after a start without FlexTensor used the same vLLM cache. After upgrading, the
   first FlexTensor start per cache compiles again; with a non-dict `additional_config`, every FlexTensor start compiles.
 - **Breaking:** Fix TP/PP vLLM workers overwriting each other's profiles: each topology and worker shard now has its own

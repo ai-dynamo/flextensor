@@ -1,14 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 [build-system]
-requires = ["setuptools>=64", "wheel", "setuptools-scm>=8"]
+requires = ["setuptools>=64", "wheel", "setuptools-scm>=8", "packaging"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "flextensor"
-dynamic = ["version"]
+dynamic = ["version", "readme"]
 description = "FlexTensor: Tensor offloading and management library"
-readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 keywords = ["tensor", "offloading", "machine learning", "pytorch", "memory management"]

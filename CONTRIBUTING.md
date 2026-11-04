@@ -181,3 +181,17 @@ Before you submit a pull request, check that it meets these guidelines:
 ## Documentation
 
 Add/update docstrings as defined in the [Google Style Guide](https://github.com/google/styleguide/blob/gh-pages/pyguide.md#38-comments-and-docstrings).
+
+### README links and package descriptions
+
+Use ordinary inline relative links for repository files in `README.md`, for example
+`[Quick Start](docs/quick-start.md)`. End directory destinations with `/`.
+
+Packaging expands those destinations to public GitHub URLs without modifying `README.md`.
+Releases use `v<version>`; development/local versions and the `0.0.0` fallback use `main`.
+Homepage, repository, issue tracker and other already-absolute links keep their destinations.
+The same conversion runs when building from a source distribution without Git metadata.
+
+The package can be uploaded before its public GitHub tag is pushed. During that delay,
+release-specific links return 404; installation is unaffected. Link checks validate package
+metadata offline and do not require the tag to exist yet.
