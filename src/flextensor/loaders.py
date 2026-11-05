@@ -1521,6 +1521,7 @@ class PreallocatedLoader(Loader):
     label_to_block_id: dict[str, int]
     transfer_to_compute_map: dict[str, str]
     transfer_stream: torch.cuda.Stream
+    first_layer_label: str | None
     _transfer_runtime: CudaTransferRuntime
 
     def __init__(
@@ -1533,6 +1534,20 @@ class PreallocatedLoader(Loader):
         self.offload_timing_collector = offload_timing_collector or OffloadTimingCollector(enabled=False)
         self.piecewise_prefetch_policy = piecewise_prefetch_policy or PiecewisePrefetchPolicy()
         self._active_label: str | None = None
+        self._last_entered_label: str | None = None
+
+    def _starts_forward(self, label: str) -> bool:
+        """Return whether entering ``label`` starts a pass or recovers an unfinished one.
+
+        Entering the first trap again after it exited, before any other trap, replays the
+        current pass. Entering it while it never exited recovers from an aborted forward.
+        """
+        if self._memory_claim_pending:
+            return True
+        if label != self.first_layer_label:
+            return False
+        replay = self._transfer_runtime.is_active and self._last_entered_label == label and self._active_label is None
+        return not replay
 
     def _record_window_end(self) -> None:
         label = getattr(self, "_active_label", None)
@@ -1840,9 +1855,11 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
     def enter(self, label: str) -> None:
         tc = self.offload_timing_collector
         pp = self.piecewise_prefetch_policy
+        starts_forward = self._starts_forward(label)
         self._active_label = label
+        self._last_entered_label = label
 
-        if label == self.first_layer_label or self._memory_claim_pending:
+        if starts_forward:
             recovering = self._transfer_runtime.is_active
             if recovering:
                 pending_count = len(self.scheduled_transfers)
@@ -1870,6 +1887,10 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
             return
 
         block_id = self.label_to_block_id[label]
+        pending = self._transfer_runtime.pending_ticket(block_id)
+        if pending is not None and pending is self.scheduled_transfers.get(label):
+            tc.record_compute_start(label)
+            return
 
         def transfer() -> None:
             tc.record_transfer_start(label, self.transfer_stream)
@@ -2002,6 +2023,7 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         self._transfer_runtime = CudaTransferRuntime(device_gpu)
         self.transfer_stream = self._transfer_runtime.transfer_stream
         self.scheduled_transfers: dict[str, list[TransferTicket]] = {}
+        self._last_ticket_by_trigger: dict[str, TransferTicket] = {}
         self._compute_to_block_ids = _compute_to_block_ids(label_to_block_id, transfer_to_compute_map)
         self._preloaded_compute_labels: set[str] = set()
 
@@ -2050,9 +2072,11 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
     def enter(self, label: str) -> None:
         tc = self.offload_timing_collector
         pp = self.piecewise_prefetch_policy
+        starts_forward = self._starts_forward(label)
         self._active_label = label
+        self._last_entered_label = label
 
-        if label == self.first_layer_label or self._memory_claim_pending:
+        if starts_forward:
             recovering = self._transfer_runtime.is_active
             if recovering:
                 pending_count = len(self.scheduled_transfers)
@@ -2106,11 +2130,21 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         self.offload_timing_collector.record_wait_end(label)
 
     def _schedule_block_transfer(self, label: str) -> None:
-        """Issue the rolling-block H2D transfer for ``label`` on the transfer stream."""
+        """Issue the rolling-block H2D transfer for ``label`` on the transfer stream.
+
+        A trigger replayed before its consumer runs does not schedule its transfer again.
+        """
         tc = self.offload_timing_collector
         pp = self.piecewise_prefetch_policy
         block_id = self.label_to_block_id[label]
         compute_label = self.transfer_to_compute_map[label]
+        pending = self._transfer_runtime.pending_ticket(block_id)
+        if (
+            pending is not None
+            and pending is self._last_ticket_by_trigger.get(label)
+            and any(ticket is pending for ticket in self.scheduled_transfers.get(compute_label, ()))
+        ):
+            return
 
         def transfer() -> None:
             tc.record_transfer_start(label, self.transfer_stream)
@@ -2123,6 +2157,7 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         )
         tc.record_transfer_end(label, self.transfer_stream)
         self.scheduled_transfers.setdefault(compute_label, []).append(ticket)
+        self._last_ticket_by_trigger[label] = ticket
         pp.on_schedule(schedule_label=label, compute_label=compute_label)
 
     @_compiler_disable

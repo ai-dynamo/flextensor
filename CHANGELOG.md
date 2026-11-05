@@ -63,12 +63,18 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   offloaded weights.
 - Fix PyPI description links by pointing to the matching release tag, while repository README links follow the
   branch or tag being viewed. Add project navigation links to PyPI.
+- Compiling offload units one by one (`unit.compile(...)` or `torch.compile(unit)`) no longer captures one graph per
+  unit: compiled forwards pass the unit to `pre_compute`/`post_compute` as an index tensor, so equal units share a graph
+  and no longer hit Torch's default recompile limit.
 - Fix wrong output from the vLLM worker after a start without FlexTensor used the same vLLM cache. After upgrading, the
   first FlexTensor start per cache compiles again; with a non-dict `additional_config`, every FlexTensor start compiles.
 - **Breaking:** Fix TP/PP vLLM workers overwriting each other's profiles: each topology and worker shard now has its own
   profile path, and reuse requires parallel metadata. Regenerate profiles with SHM disabled and profile writes enabled
   before reuse or SHM startup.
 - Restore core `flextensor.*` INFO logs in the vLLM worker when SHM is disabled.
+- Fix `TransferTicket ... is still in use` when a layer runs more than once before the next layer, for example when
+  a tool runs one offload unit at a time. The next layer's weights are already being loaded, so they are not loaded
+  again.
 - Ship the `py.typed` marker in the wheel so type checkers such as mypy and pyright use FlexTensor's type hints.
 - `FT_ENABLED=0` now ignores the config file and all other `FT_*` variables, so a stale or mistyped variable no longer
   stops vLLM from starting with FlexTensor off. Explicit keyword arguments still apply.

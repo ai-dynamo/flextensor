@@ -1226,8 +1226,8 @@ class OffloadManager:
         # Track patched module for cleanup
         self._patched_modules.append(module)
         if self._compiled.active:
-            # Stamped for multi-manager dispatch; the stable offload-unit name is
-            # closed over by ``_ft_compiled_offload_forward`` (not an index).
+            # Stamped for multi-manager dispatch; the offload-unit index tensor is
+            # closed over by ``_ft_compiled_offload_forward``.
             module._ft_manager_id = self._compiled.manager_id  # type: ignore[assignment]  # noqa: SLF001
 
     def _restore_module_forward(self, module: nn.Module) -> None:
@@ -1252,8 +1252,8 @@ class OffloadManager:
     def get_layer_label_by_idx(self) -> list[str]:
         """Return ``_ft_offload_name`` of each patched module, in patch order.
 
-        Used for diagnostics / logging (e.g. loader install). Custom ops take
-        the offload-unit name directly (no index registry). Prefer
+        Used for diagnostics / logging (e.g. loader install). Unrelated to the
+        custom ops' process-wide unit index registry. Prefer
         :meth:`offload_units` for the user-facing ``(name, module)`` listing.
         """
         return [

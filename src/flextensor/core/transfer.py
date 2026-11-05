@@ -99,6 +99,12 @@ class CudaTransferRuntime:
         self._busy_slots.add(slot)
         return ticket
 
+    def pending_ticket(self, slot: Hashable) -> TransferTicket | None:
+        """Return the ticket occupying ``slot`` until :meth:`finish_use`, if any."""
+        if slot not in self._busy_slots:
+            return None
+        return self._active_ticket_by_slot[slot]
+
     def wait_ready(self, ticket: TransferTicket) -> None:
         """Make the current CUDA stream wait for a live transfer ticket."""
         self._ensure_open()

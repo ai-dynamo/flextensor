@@ -854,6 +854,112 @@ class TestBlockReuseSafety:
         )
 
 
+@pytest.mark.parametrize(
+    "loader_cls",
+    [PreallocatedBatchTransferTensorLoader, PreallocatedBatchTransferTensorLoaderReordered],
+)
+class TestReplayedTransferTrigger:
+    """Re-entering a trigger before its consumer runs must not resubmit the same transfer."""
+
+    def test_replay_before_consumer_skips_redundant_transfer(self, loader_cls):
+        labels = ["embed", "L0", "L1", "L2"]
+        layer_stats = _make_layer_stats(labels)
+        transfer_to_compute_map = {"embed": "L0", "L0": "L1", "L1": "L2"}
+        label_to_block_id = {"embed": 0, "L0": 1, "L1": 0}
+        recorder = SyncRecorder()
+
+        with _create_loader(loader_cls, layer_stats, label_to_block_id, transfer_to_compute_map, recorder) as loader:
+            _run_inference(loader, ["embed", "L0", "L0", "L0", "L1", "L2"], recorder)
+
+        assert len(recorder.find_entries("schedule_transfer", target="L0")) == 1, recorder.dump()
+        assert len(recorder.find_entries("forward", target="L0")) == 3
+
+    def test_next_forward_still_schedules_replayed_trigger(self, loader_cls):
+        labels = ["embed", "L0", "L1", "L2"]
+        layer_stats = _make_layer_stats(labels)
+        transfer_to_compute_map = {"embed": "L0", "L0": "L1", "L1": "L2"}
+        label_to_block_id = {"embed": 0, "L0": 1, "L1": 0}
+        recorder = SyncRecorder()
+
+        with _create_loader(loader_cls, layer_stats, label_to_block_id, transfer_to_compute_map, recorder) as loader:
+            _run_inference(loader, ["embed", "L0", "L0", "L1", "L2"], recorder)
+            _run_inference(loader, labels, recorder)
+
+        assert len(recorder.find_entries("schedule_transfer", target="L0")) == 2, recorder.dump()
+
+    def test_busy_slot_for_another_transfer_still_raises(self, loader_cls):
+        labels = ["embed", "L0", "L1", "L2"]
+        layer_stats = _make_layer_stats(labels)
+        transfer_to_compute_map = {"embed": "L0", "L0": "L1", "L1": "L2"}
+        label_to_block_id = {"embed": 0, "L0": 1, "L1": 1}
+        recorder = SyncRecorder()
+
+        with _create_loader(loader_cls, layer_stats, label_to_block_id, transfer_to_compute_map, recorder) as loader:
+            loader.enter("L0")
+            with pytest.raises(RuntimeError, match="still in use"):
+                loader.enter("L1")
+
+    @pytest.mark.parametrize(
+        ("calls", "expected_first_trap_transfers", "expect_recovery"),
+        [
+            pytest.param(["embed", "embed", "embed"], 1, False, id="first_trap_replayed"),
+            pytest.param(["embed", "L0", "embed"], 2, True, id="first_trap_after_another_trap"),
+            pytest.param(["embed", "L0", "L1", "L2", "embed"], 2, False, id="first_trap_after_full_pass"),
+        ],
+    )
+    def test_first_trap_restarts_pass_only_after_another_trap(
+        self, loader_cls, calls, expected_first_trap_transfers, expect_recovery, caplog
+    ):
+        labels = ["embed", "L0", "L1", "L2"]
+        layer_stats = _make_layer_stats(labels)
+        transfer_to_compute_map = {"embed": "L0", "L0": "L1", "L1": "L2"}
+        label_to_block_id = {"embed": 0, "L0": 1, "L1": 0}
+        recorder = SyncRecorder()
+
+        with _create_loader(loader_cls, layer_stats, label_to_block_id, transfer_to_compute_map, recorder) as loader:
+            with caplog.at_level("DEBUG", logger="flextensor.loaders"):
+                _run_inference(loader, calls, recorder)
+            first_trap_transfers = len(recorder.find_entries("schedule_transfer", target="embed"))
+            _run_inference(loader, labels[labels.index(calls[-1]) + 1 :], recorder)
+
+        assert first_trap_transfers == expected_first_trap_transfers, recorder.dump()
+        assert any("abort recovery" in r.getMessage().lower() for r in caplog.records) == expect_recovery
+        assert len(recorder.find_entries("forward", target="L2")) == calls.count("L2") + 1
+
+    @pytest.mark.parametrize("aborted_calls", [["embed"], ["embed", "L0"]], ids=["in_first_trap", "after_first_trap"])
+    def test_forward_after_abort_completes(self, loader_cls, aborted_calls, caplog):
+        labels = ["embed", "L0", "L1", "L2"]
+        layer_stats = _make_layer_stats(labels)
+        transfer_to_compute_map = {"embed": "L0", "L0": "L1", "L1": "L2"}
+        label_to_block_id = {"embed": 0, "L0": 1, "L1": 0}
+        recorder = SyncRecorder()
+
+        with _create_loader(loader_cls, layer_stats, label_to_block_id, transfer_to_compute_map, recorder) as loader:
+            for label in aborted_calls[:-1]:
+                loader.enter(label)
+                loader.exit(label)
+            loader.enter(aborted_calls[-1])
+            with caplog.at_level("DEBUG", logger="flextensor.loaders"):
+                _run_inference(loader, labels, recorder)
+            _run_inference(loader, labels, recorder)
+
+        assert any("abort recovery" in r.getMessage().lower() for r in caplog.records)
+        assert len(recorder.find_entries("schedule_transfer", target="embed")) == 3, recorder.dump()
+        assert len(recorder.find_entries("forward", target="L2")) == 2, recorder.dump()
+
+    def test_busy_slot_for_same_consumer_from_another_trigger_still_raises(self, loader_cls):
+        labels = ["L0", "L1", "L2"]
+        layer_stats = _make_layer_stats(labels)
+        transfer_to_compute_map = {"L0": "L2", "L1": "L2"}
+        label_to_block_id = {"L0": 0, "L1": 0}
+        recorder = SyncRecorder()
+
+        with _create_loader(loader_cls, layer_stats, label_to_block_id, transfer_to_compute_map, recorder) as loader:
+            loader.enter("L0")
+            with pytest.raises(RuntimeError, match="still in use"):
+                loader.enter("L1")
+
+
 class TestFastTransfer:
     """Fast transfer: transfer completes before compute needs data."""
 

@@ -25,9 +25,10 @@ import torch
 def bump_dynamo_limits_for_compiled_offload(n_units: int) -> None:
     """Raise Dynamo recompile/cache limits to fit ``n_units`` offloaded units.
 
-    Each unit's compiled forward closes over a distinct ``offload_unit_name``, so
-    Dynamo specializes per unit and N units need a recompile limit >= N (default is 8).
-    Only ever raises limits, never lowers them.
+    Units of one class share a graph, but units whose bodies differ (or that
+    Dynamo guards apart, e.g. on Python attributes) recompile per unit, so the
+    limit is sized for the worst case (default is 8). Only ever raises limits,
+    never lowers them.
     """
     if n_units <= 0:
         return
@@ -100,24 +101,28 @@ def _resolve_compiled_offload_dep_output(output: object) -> torch.Tensor | None:
 
 @no_type_check
 def _compiled_trap_enter(
-    offload_unit_name: str,
+    unit_index: torch.Tensor,
     manager_id: int,
     input_carrier: torch.Tensor | None,
     *,
+    offload_unit_name: str,
     args: tuple = (),
     kwargs: dict | None = None,
 ) -> None:
-    """Drive ``pre_compute``; used by auto-patched compiled forwards."""
+    """Drive ``pre_compute``; used by auto-patched compiled forwards.
+
+    ``offload_unit_name`` is read only to raise: tracing it adds a per-unit guard.
+    """
     from flextensor import custom_ops as _ft_custom_ops
 
     if not _ft_custom_ops.has_active_loader(manager_id):
-        if input_carrier is not None and offload_unit_name:
-            torch.ops.flextensor.pre_compute(input_carrier, offload_unit_name, manager_id)
+        if input_carrier is not None:
+            torch.ops.flextensor.pre_compute.unit(input_carrier, unit_index, manager_id)
         return
 
     if input_carrier is None:
         _raise_compiled_offload_missing_input(offload_unit_name, args, kwargs or {})
-    torch.ops.flextensor.pre_compute(input_carrier, offload_unit_name, manager_id)
+    torch.ops.flextensor.pre_compute.unit(input_carrier, unit_index, manager_id)
 
 
 @no_type_check
@@ -133,19 +138,23 @@ def _loader_exit_for_unit(offload_unit_name: str, manager_id: int) -> None:
 
 @no_type_check
 def _compiled_trap_exit(
-    offload_unit_name: str,
+    unit_index: torch.Tensor,
     manager_id: int,
     output_carrier: torch.Tensor | None,
     *,
+    offload_unit_name: str,
     output: object = None,
     best_effort: bool = False,
 ) -> None:
-    """Drive ``post_compute``; used by auto-patched compiled forwards."""
+    """Drive ``post_compute``; used by auto-patched compiled forwards.
+
+    ``offload_unit_name`` is read only without an output carrier (see enter).
+    """
     from flextensor import custom_ops as _ft_custom_ops
 
     if not _ft_custom_ops.has_active_loader(manager_id):
-        if output_carrier is not None and offload_unit_name:
-            torch.ops.flextensor.post_compute(output_carrier, offload_unit_name, manager_id)
+        if output_carrier is not None:
+            torch.ops.flextensor.post_compute.unit(output_carrier, unit_index, manager_id)
         return
 
     if output_carrier is None:
@@ -154,7 +163,7 @@ def _compiled_trap_exit(
         else:
             _raise_compiled_offload_missing_output(offload_unit_name, output)
         return
-    torch.ops.flextensor.post_compute(output_carrier, offload_unit_name, manager_id)
+    torch.ops.flextensor.post_compute.unit(output_carrier, unit_index, manager_id)
 
 
 @no_type_check
@@ -205,13 +214,19 @@ def build_compiled_offload_forward(
     not wrap these units. Discovery/profiling keep the default eager
     ``patched_forward``.
 
-    ``offload_name`` is closed over and passed directly to the custom ops as the
-    stable offload-unit name.
+    The custom ops receive ``offload_name`` as a closed-over unit index tensor,
+    so units with the same forward share one graph under per-unit
+    ``torch.compile``. An empty ``offload_name`` runs the forward unwrapped.
     """
     from flextensor import custom_ops as _ft_custom_ops
     from flextensor.compiler_utils import patch_inductor_mutation_reads
 
     patch_inductor_mutation_reads()
+
+    if not offload_name:
+        return original_forward_func
+
+    unit_index = _ft_custom_ops.unit_index_tensor(offload_name)
 
     def compiled_offload_forward(self_module: Any, *args: Any, **kwargs: Any) -> Any:
         dep_input = _resolve_compiled_offload_dep_input(args, kwargs)
@@ -222,11 +237,12 @@ def build_compiled_offload_forward(
                 args,
                 kwargs,
             )
-        entered = dep_input is not None and bool(offload_name)
+        entered = dep_input is not None
         _compiled_trap_enter(
-            offload_name,
+            unit_index,
             manager_id,
             dep_input,
+            offload_unit_name=offload_name,
         )
         output = None
         try:
@@ -242,9 +258,10 @@ def build_compiled_offload_forward(
             if entered:
                 dep_output = _resolve_compiled_offload_dep_output(output) if output is not None else None
                 _compiled_trap_exit(
-                    offload_name,
+                    unit_index,
                     manager_id,
                     dep_output,
+                    offload_unit_name=offload_name,
                     output=output,
                     best_effort=dep_output is None,
                 )

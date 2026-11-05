@@ -10,6 +10,9 @@ Compiled-offload inference instead marks residency with two
 * ``torch.ops.flextensor.pre_compute(input_tensor, offload_unit_name, manager_id)``
 * ``torch.ops.flextensor.post_compute(output_tensor, offload_unit_name, manager_id)``
 
+Each op also has a ``.unit`` overload taking ``unit_index`` (a 0-dim CPU int64
+tensor from :func:`unit_index_tensor`) instead of the name string.
+
 These name the *compute* boundaries (wait for residency / release staging), not a
 particular loader shape. Storage behind them is a ring of reusable staging slots
 owned by a :class:`~flextensor.loaders.PreallocatedLoader`.
@@ -36,9 +39,14 @@ slot release ordered. The eager kernels do **not** write carrier storage
 The ``Tensor(a!)`` over-declaration is intentional. Covered by
 ``torch.library.opcheck`` in ``tests/unit/test_custom_ops.py``.
 
-The ``offload_unit_name`` argument is the stable offload-unit label (the same
-string closed over by compiled forwards). Dynamic expert selection stays
-separate runtime data and is not encoded here.
+The ``offload_unit_name`` argument is the stable offload-unit label. Dynamic
+expert selection stays separate runtime data and is not encoded here.
+
+**Unit index overload.** Dynamo guards every string it traces by value, so a
+compiled forward passing the name would compile one graph per unit. Compiled
+forwards therefore pass the unit as a tensor: Dynamo lifts it as a graph input,
+and every unit with the same body reuses one graph. The eager kernel maps the
+index back to the name, so the loader still sees names.
 
 The implementation depends on module-level registries keyed by ``manager_id``
 (install via :func:`install_active_loader`, clear via
@@ -56,6 +64,7 @@ release. Fake implementations stay no-ops for tracing.
 """
 
 import logging
+import threading
 from dataclasses import dataclass, field
 
 import torch
@@ -85,6 +94,26 @@ class _ManagerState:
 
 
 _STATES: dict[int, _ManagerState] = {}
+
+# Process-wide and append-only: compiled graphs may hold an index after release.
+_UNIT_NAMES: list[str] = []
+_UNIT_INDICES: dict[str, int] = {}
+_UNIT_INDEX_LOCK = threading.Lock()
+
+
+def unit_index_tensor(offload_unit_name: str) -> torch.Tensor:
+    """Return a 0-dim CPU int64 tensor identifying ``offload_unit_name`` for the ``.unit`` ops."""
+    with _UNIT_INDEX_LOCK:
+        index = _UNIT_INDICES.get(offload_unit_name)
+        if index is None:
+            index = len(_UNIT_NAMES)
+            _UNIT_NAMES.append(offload_unit_name)
+            _UNIT_INDICES[offload_unit_name] = index
+    return torch.tensor(index, dtype=torch.int64, device="cpu")
+
+
+def _unit_name(unit_index: torch.Tensor) -> str:
+    return _UNIT_NAMES[int(unit_index)]
 
 
 def _ensure_state(manager_id: int) -> _ManagerState:
@@ -307,6 +336,22 @@ def _post_compute_fake(
     return
 
 
+def _pre_compute_unit_impl(input_tensor: torch.Tensor, unit_index: torch.Tensor, manager_id: int) -> None:
+    _pre_compute_impl(input_tensor, _unit_name(unit_index), manager_id)
+
+
+def _post_compute_unit_impl(output_tensor: torch.Tensor, unit_index: torch.Tensor, manager_id: int) -> None:
+    _post_compute_impl(output_tensor, _unit_name(unit_index), manager_id)
+
+
+def _pre_compute_unit_fake(input_tensor: torch.Tensor, unit_index: torch.Tensor, manager_id: int) -> None:
+    return
+
+
+def _post_compute_unit_fake(output_tensor: torch.Tensor, unit_index: torch.Tensor, manager_id: int) -> None:
+    return
+
+
 # ---------------------------------------------------------------------------
 # torch.library registration.
 # ---------------------------------------------------------------------------
@@ -323,6 +368,12 @@ def _register_compute_boundary_ops(lib: Library) -> None:
     lib.impl("post_compute", _post_compute_impl, "CompositeExplicitAutograd")
     torch.library.register_fake("flextensor::pre_compute", _pre_compute_fake, lib=lib)
     torch.library.register_fake("flextensor::post_compute", _post_compute_fake, lib=lib)
+    lib.define("pre_compute.unit(Tensor(a!) input_tensor, Tensor unit_index, int manager_id) -> ()")
+    lib.define("post_compute.unit(Tensor(a!) output_tensor, Tensor unit_index, int manager_id) -> ()")
+    lib.impl("pre_compute.unit", _pre_compute_unit_impl, "CompositeExplicitAutograd")
+    lib.impl("post_compute.unit", _post_compute_unit_impl, "CompositeExplicitAutograd")
+    torch.library.register_fake("flextensor::pre_compute.unit", _pre_compute_unit_fake, lib=lib)
+    torch.library.register_fake("flextensor::post_compute.unit", _post_compute_unit_fake, lib=lib)
 
 
 _register_compute_boundary_ops(_FT_LIB)

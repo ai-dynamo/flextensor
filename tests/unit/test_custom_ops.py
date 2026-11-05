@@ -221,6 +221,30 @@ class TestInstallAndDispatch:
         assert loader.entered  # opcheck exercises the real impl
         assert loader.exited
 
+    def test_opcheck_accepts_unit_index_overloads(self) -> None:
+        loader = _RecordingLoader()
+        custom_ops.install_active_loader(loader, manager_id=0)
+        t = torch.zeros(2)
+        index = custom_ops.unit_index_tensor("indexed")
+        torch.library.opcheck(torch.ops.flextensor.pre_compute.unit, (t, index, 0))
+        torch.library.opcheck(torch.ops.flextensor.post_compute.unit, (t, index, 0))
+        assert set(loader.entered) == {"indexed"}
+        assert set(loader.exited) == {"indexed"}
+
+    def test_unit_index_is_stable_per_name(self) -> None:
+        first = custom_ops.unit_index_tensor("stable.a")
+        assert torch.equal(custom_ops.unit_index_tensor("stable.a"), first)
+        assert not torch.equal(custom_ops.unit_index_tensor("stable.b"), first)
+        assert first.dtype == torch.int64
+        assert first.device.type == "cpu"
+        assert first.dim() == 0
+
+    def test_unit_index_stays_on_cpu_under_default_device(self) -> None:
+        with torch.device("meta"):
+            index = custom_ops.unit_index_tensor("default_device")
+        assert index.device.type == "cpu"
+        assert custom_ops._unit_name(index) == "default_device"  # noqa: SLF001
+
 
 class TestCompiledProfiling:
     @pytest.fixture(autouse=True)
@@ -454,3 +478,46 @@ class TestDynamoTraceability:
         assert loader.entered == ["layer"]
         assert loader.exited == ["layer"]
         torch.testing.assert_close(out, x * 2.0 + 1.0)
+
+    @pytest.mark.parametrize("compile_api", ["method", "function"])
+    def test_compiled_offload_units_share_one_graph(self, compile_api: str) -> None:
+        """Per-unit compile must not specialize on the unit name (one graph per unit)."""
+        from flextensor.compiled_offload import build_compiled_offload_forward
+
+        loader = _RecordingLoader()
+        custom_ops.install_active_loader(loader, manager_id=0)
+
+        class _Block(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.randn(4, 4))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x @ self.weight
+
+        graph_count = [0]
+
+        def counting_backend(gm: torch.fx.GraphModule, example_inputs: list) -> object:
+            graph_count[0] += 1
+            return gm.forward
+
+        names = [f"unit.{index}" for index in range(12)]
+        blocks = [_Block().eval() for _ in names]
+        units: list[nn.Module] = []
+        for name, block in zip(names, blocks, strict=True):
+            compiled_forward = build_compiled_offload_forward(_Block.forward, name)
+            block.forward = compiled_forward.__get__(block)  # type: ignore[method-assign]
+            if compile_api == "method":
+                block.compile(backend=counting_backend, fullgraph=True)
+                units.append(block)
+            else:
+                units.append(torch.compile(block, backend=counting_backend, fullgraph=True))
+
+        x = torch.randn(2, 4)
+        with torch.no_grad():
+            for unit, block in zip(units, blocks, strict=True):
+                torch.testing.assert_close(unit(x), x @ block.weight)
+
+        assert graph_count[0] == 1, f"expected 1 shared graph, got {graph_count[0]}"
+        assert loader.entered == names
+        assert loader.exited == names

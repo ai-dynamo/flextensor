@@ -131,6 +131,18 @@ def test_busy_slot_is_rejected(cuda_runtime):
     assert repr(active) in str(caught.value)
 
 
+def test_pending_ticket_tracks_busy_slot(cuda_runtime):
+    runtime, _recorder = cuda_runtime
+    runtime.begin()
+    assert runtime.pending_ticket("slot") is None
+
+    ticket = runtime.submit("slot", lambda: None)
+    assert runtime.pending_ticket("slot") is ticket
+
+    runtime.finish_use("slot")
+    assert runtime.pending_ticket("slot") is None
+
+
 def test_foreign_ticket_is_rejected(cuda_runtime):
     first, _recorder = cuda_runtime
     second = CudaTransferRuntime(torch.device("cuda:0"))
