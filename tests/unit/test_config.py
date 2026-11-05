@@ -119,7 +119,7 @@ class TestOffloadConfig:
         config = OffloadConfig()
         assert config.gpu_device == 0
         assert config.pinned_memory is True
-        assert config.pinned_memory_mode == "torch"
+        assert config.pinned_memory_mode == "host_register"
         assert config.shm_enabled is False
         assert config.discovery_iters == 1
         assert config.profiling_iters == 10
@@ -168,8 +168,8 @@ class TestOffloadConfig:
             OffloadConfig(max_gpu_mem_fraction=1.1)
 
     def test_pinned_memory_mode_default(self):
-        """Default pinned_memory_mode is 'torch'."""
-        assert OffloadConfig().pinned_memory_mode == "torch"
+        """Default pinned_memory_mode is 'host_register'."""
+        assert OffloadConfig().pinned_memory_mode == "host_register"
 
     def test_pinned_memory_mode_host_register_accepted(self):
         """'host_register' is a valid pinned_memory_mode."""

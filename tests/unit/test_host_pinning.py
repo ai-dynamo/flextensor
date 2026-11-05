@@ -276,6 +276,27 @@ class TestHostPinRegistry:
         )
         assert not registry.is_registered(tensor.untyped_storage().data_ptr())
 
+    def test_dropping_registry_unregisters_tracked_pointers(self, fake_cudart):
+        """A registry that is garbage-collected without an explicit
+        ``release_all`` (e.g. its TensorManager went out of scope) must still
+        ``cudaHostUnregister`` its pointers. Otherwise the freed storage stays
+        registered and a later allocation reusing the address range fails
+        ``cudaHostRegister`` with rc=712."""
+        import gc
+
+        registry = HostPinRegistry()
+        tensors = [torch.zeros(n, dtype=torch.uint8) for n in (16, 32)]
+        expected_ptrs = []
+        for t in tensors:
+            registry.pin_in_place(t)
+            expected_ptrs.append(t.untyped_storage().data_ptr())
+        del tensors, t
+
+        del registry
+        gc.collect()
+
+        assert sorted(fake_cudart.unregister_calls) == sorted(expected_ptrs)
+
     def test_release_all_unregisters_every_tracked_pointer(self, fake_cudart):
         registry = HostPinRegistry()
         tensors = [torch.zeros(n, dtype=torch.uint8) for n in (16, 32, 48)]
@@ -1056,8 +1077,7 @@ class TestMakeHostPinner:
 
     def test_pinned_memory_false_returns_noop(self, fake_cudart):
         # pinned_memory=False short-circuits to NoOpHostPinner regardless of
-        # the requested mode — the requested mode is recorded in the WARNING
-        # log but has no runtime effect.
+        # the requested mode.
         pinner = make_host_pinner(pinned_memory=False, mode="host_register")
         assert isinstance(pinner, NoOpHostPinner)
         assert pinner.registry is None
@@ -1078,30 +1098,16 @@ class TestMakeHostPinner:
         assert pinner.pin(tensor) is tensor
         tensor.pin_memory.assert_not_called()
 
-    def test_pinned_memory_false_with_non_default_mode_warns(self, fake_cudart, caplog):
-        """``pinned_memory=False`` is the master switch — any non-default
-        ``mode`` is silently ignored. Surface that at WARNING so an operator
-        who explicitly opted into ``host_register`` notices their setting
-        was overridden."""
-        import logging
-
-        with caplog.at_level(logging.WARNING, logger=host_pinning.__name__):
-            make_host_pinner(pinned_memory=False, mode="host_register")
-
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert warnings, "expected a WARNING when pinned_memory=False overrides mode='host_register'"
-        msg = warnings[0].message
-        assert "host_register" in msg
-        assert "pinned_memory=False" in msg
-
-    def test_pinned_memory_false_with_default_mode_does_not_log(self, fake_cudart, caplog):
-        """The redundant-config WARNING must not fire on the common default
-        (``mode='torch'``) — only when the user explicitly opted into a
-        non-default mode and then disabled pinning."""
+    @pytest.mark.parametrize("mode", ["torch", "host_register"])
+    def test_pinned_memory_false_does_not_warn(self, fake_cudart, caplog, mode):
+        """``pinned_memory=False`` is the master switch and ``mode`` is ignored.
+        Since ``host_register`` is the default mode, the factory can't tell it
+        from an explicit override, so it must not log at INFO or above for
+        either mode (only a DEBUG record is emitted)."""
         import logging
 
         with caplog.at_level(logging.INFO, logger=host_pinning.__name__):
-            make_host_pinner(pinned_memory=False, mode="torch")
+            make_host_pinner(pinned_memory=False, mode=mode)
 
         assert not any(r.levelno >= logging.INFO for r in caplog.records)
 

@@ -705,9 +705,13 @@ def test_cpu_staging_block_is_pinned_on_cuda() -> None:
 
     stats, tensors_map, _ = _build_two_label_setup()
     ctrl = ProfileBlockController(stats, tensors_map, torch.device("cuda:0"), pinned_memory=True)
-
-    assert ctrl.block_size > 0
-    assert ctrl._cpu_block.is_pinned()
+    try:
+        assert ctrl.block_size > 0
+        assert ctrl._cpu_block.is_pinned()
+    finally:
+        # Default ``host_register`` mode registers the block in place; release it so the
+        # freed address range isn't reported as pinned to later tests.
+        ctrl.shutdown()
 
 
 def test_cpu_staging_block_pageable_when_pinning_disabled() -> None:

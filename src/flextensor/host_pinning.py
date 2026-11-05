@@ -9,6 +9,7 @@ allocator and ``cudaHostRegister`` in-place registration. Construct via
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import logging
@@ -270,6 +271,20 @@ class HostPinRegistry:
     def __len__(self) -> int:
         with self._lock:
             return len(self._entries)
+
+    def __del__(self) -> None:
+        # Safety net for owners dropped without an explicit shutdown (e.g. a
+        # TensorManager that goes out of scope). Without it the backing
+        # storages are freed while still registered, and a later allocation
+        # that reuses the address range makes ``cudaHostRegister`` fail with
+        # rc=712 (already registered / overlapping range) or leaves the pages
+        # pinned until process exit. Must never raise from a finalizer, and
+        # module globals (including ``logger``) may already be torn down at
+        # interpreter exit, so suppress instead of logging here.
+        # ``release_all`` itself already logs per-pointer unregister failures.
+        with contextlib.suppress(Exception):
+            if getattr(self, "_entries", None):
+                self.release_all()
 
     def is_registered(self, ptr: int) -> bool:
         with self._lock:
@@ -601,15 +616,16 @@ def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode) -> HostPinner:
 
     Note:
         Logs at ``WARNING`` level when ``mode="host_register"`` cannot use
-        ``torch.cuda.cudart()`` and falls back to torch mode, or when a
-        non-torch mode is ignored because ``pinned_memory=False``.
+        ``torch.cuda.cudart()`` and falls back to torch mode. A ``mode`` passed
+        with ``pinned_memory=False`` is ignored without a warning (logged at
+        ``DEBUG``): ``"host_register"`` is the default, so it can't be told
+        apart from an explicit override.
     """
     if not pinned_memory:
-        if mode != "torch":
-            logger.warning(
-                "pinned_memory_mode=%r is ignored because pinned_memory=False; no pinning will be performed.",
-                mode,
-            )
+        logger.debug(
+            "pinned_memory_mode=%r is ignored because pinned_memory=False; no pinning will be performed.",
+            mode,
+        )
         return NoOpHostPinner()
 
     if not torch.cuda.is_available():

@@ -68,14 +68,15 @@ class OffloadConfig(BaseModel):
     pinned_memory: bool = Field(default=True)
     """Whether to use pinned (page-locked) memory for CPU tensors, enabling non-blocking GPU transfers."""
 
-    pinned_memory_mode: PinnedMemoryMode = Field(default="torch")
+    pinned_memory_mode: PinnedMemoryMode = Field(default="host_register")
     """How to pin CPU tensors when ``pinned_memory=True``.
 
-    - ``"torch"`` (default) — :meth:`torch.Tensor.pin_memory`: copies the
-      tensor into a fresh pinned allocation.
-    - ``"host_register"`` — ``cudaHostRegister``: pins the existing allocation
-      in place (no copy, lower peak host memory). Requires a loadable CUDA
-      runtime.
+    - ``"host_register"`` (default) — ``cudaHostRegister``: pins the existing
+      allocation in place (no copy, lower peak host memory). Requires a
+      loadable CUDA runtime; falls back to ``"torch"`` with a ``WARNING`` if
+      the runtime is unusable.
+    - ``"torch"`` — :meth:`torch.Tensor.pin_memory`: copies the tensor into a
+      fresh pinned allocation.
 
     In both modes, host blocks of at least one huge page start on a
     huge-page boundary, use transparent huge pages and are registered in

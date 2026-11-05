@@ -114,7 +114,7 @@ class ProfileBlockController:
         tensors_map: Mapping[int, torch.Tensor],
         device_gpu: torch.device,
         pinned_memory: bool = False,
-        pinned_memory_mode: PinnedMemoryMode = "torch",
+        pinned_memory_mode: PinnedMemoryMode = "host_register",
         gpu_budget_bytes: int | None = None,
     ) -> None:
         self.device_gpu = device_gpu

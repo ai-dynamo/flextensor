@@ -264,7 +264,7 @@ class TensorManager:
         device_gpu: str | torch.device,
         tensor_manager_load_strategy: Strategy,
         pinned_memory: bool = True,
-        pinned_memory_mode: PinnedMemoryMode = "torch",
+        pinned_memory_mode: PinnedMemoryMode = "host_register",
         loader_type: str = "allocation_block_transfer",
         remove_layers_operations: list[dict[str, Any]] | None = None,
         blocks: int = 4,
@@ -298,16 +298,16 @@ class TensorManager:
                 weight copies can overlap with GPU computation. Increases host memory
                 pressure since pinned pages cannot be swapped. (default: True)
             pinned_memory_mode: How to pin CPU tensors when ``pinned_memory=True``.
-                ``"torch"`` uses :meth:`torch.Tensor.pin_memory` (fresh pinned copy);
-                ``"host_register"`` uses ``cudaHostRegister`` to pin in place (no copy,
-                lower peak host RAM). On a CUDA host whose cudart binding is broken or
+                ``"host_register"`` (default) uses ``cudaHostRegister`` to pin in place
+                (no copy, lower peak host RAM); ``"torch"`` uses
+                :meth:`torch.Tensor.pin_memory` (fresh pinned copy). On a CUDA host whose cudart binding is broken or
                 missing, the requested mode falls back to ``"torch"`` with a WARNING
                 log naming the cause. On a CPU-only host, ``pinned_memory=True``
                 raises ``RuntimeError`` at construction — set ``pinned_memory=False``
                 for CPU-only deployments. SHM segments built with
                 ``pinned_memory=True`` register in place regardless of this setting;
                 SHM segments built with ``pinned_memory=False`` are not registered.
-                (default: "torch")
+                (default: "host_register")
             loader_type: Type of tensor loader to use. Options:
                 - "strategy": Uses TensorStrategyLoader
                 - "raw_block_transfer": Uses PreallocatedBatchTransferTensorLoader with RawBlockController

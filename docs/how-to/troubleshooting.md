@@ -132,7 +132,7 @@ The JSON file contains:
           "_module": "flextensor.strategy"
         },
         "pinned_memory": true,
-        "pinned_memory_mode": "torch",
+        "pinned_memory_mode": "host_register",
         "loader_type": "allocation_block_transfer",
         "remove_layers_operations": [],
         "blocks": 4,
@@ -315,12 +315,12 @@ Narrow `include_patterns` from `["*"]` to target specific layers. See [Step 2: N
 
 ### Step 3: Switch to in-place pinning
 
-The default `pin_memory()` path copies each weight into a fresh allocation from PyTorch's caching pinned allocator, which rounds up to the next power of two ([pytorch#150517](https://github.com/pytorch/pytorch/issues/150517)) and briefly holds both the source and pinned copy in RAM. Switching to `host_register` mode pins the *existing* allocation in place via `cudaHostRegister` — no copy, no rounding doubling:
+The `"torch"` mode (`pin_memory()`) copies each weight into a fresh allocation from PyTorch's caching pinned allocator, which rounds up to the next power of two ([pytorch#150517](https://github.com/pytorch/pytorch/issues/150517)) and briefly holds both the source and pinned copy in RAM. The default `host_register` mode pins the *existing* allocation in place via `cudaHostRegister` — no copy, no rounding doubling. If you've overridden the mode to `"torch"`, switch back:
 
 ```python
 config = OffloadConfig(
     pinned_memory=True,
-    pinned_memory_mode="host_register",
+    pinned_memory_mode="host_register",  # default
 )
 ```
 

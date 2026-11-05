@@ -44,11 +44,18 @@ def _make_manager(**kwargs) -> TensorManager:
     return TensorManager(device_gpu=device, tensor_manager_load_strategy=GreedyStrategy(), **kwargs)
 
 
-def test_default_mode_is_torch_with_no_registry(_fake_cudart_available) -> None:
-    """Default config (``pinned_memory_mode='torch'``) wires up a torch-mode
-    pinner: no :class:`HostPinRegistry` is attached, so ``cudaHostRegister``
-    is never invoked."""
+def test_default_mode_is_host_register_with_registry(_fake_cudart_available) -> None:
+    """Default config (``pinned_memory_mode='host_register'``) attaches a
+    :class:`HostPinRegistry`, so pin calls dispatch to ``cudaHostRegister``."""
     tm = _make_manager()
+    assert isinstance(tm.host_pin_registry, HostPinRegistry)
+
+
+def test_torch_mode_has_no_registry(_fake_cudart_available) -> None:
+    """``pinned_memory_mode='torch'`` wires up a torch-mode pinner: no
+    :class:`HostPinRegistry` is attached, so ``cudaHostRegister`` is never
+    invoked."""
+    tm = _make_manager(pinned_memory_mode="torch")
     assert tm.host_pin_registry is None
 
 

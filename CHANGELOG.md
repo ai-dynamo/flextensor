@@ -28,6 +28,13 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Changed
 
+- **Breaking:** `pinned_memory_mode` now defaults to `"host_register"` (in-place
+  `cudaHostRegister` pinning, no copy and no power-of-two rounding) instead of
+  `"torch"`, for `OffloadConfig`, `TensorManager` and `ProfileBlockController`.
+  Set `pinned_memory_mode="torch"` or `FT_PINNED_MEMORY_MODE=torch` to restore
+  the previous behavior. On a CUDA host with an unusable cudart binding, it
+  still falls back to `"torch"` with a warning. See
+  [Switch to in-place pinning](docs/how-to/troubleshooting.md#step-3-switch-to-in-place-pinning).
 - **Breaking:** Extend modules in place during `offload()`. Until `release()`, use managed forwards and avoid exact-type
   checks and whole-model pickling. Apply or remove pruning and parametrizations before offload or after release;
   see [the lifecycle contract](docs/explanation/phases.md).
@@ -42,7 +49,7 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   synced, for example without read permission; filesystems without directory sync are skipped. If `profile.json` was
   already replaced, it raises `ProfileNotDurableError`, an `OSError`: the new profile may not survive a power loss.
 - Host blocks of one huge page or more now use transparent huge pages that start on a huge-page boundary, which
-  speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses. With the default
+  speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses. With
   `pinned_memory_mode="torch"`, these blocks are also no longer rounded up to a power of two; smaller blocks are
   pinned as before. A warning names `/sys/kernel/mm/transparent_hugepage/enabled` when blocks land on small pages.
 

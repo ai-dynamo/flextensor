@@ -3,11 +3,13 @@
 
 """Shared pytest fixtures for unit tests."""
 
+import gc
 import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from flextensor import host_pinning
 from flextensor._logging import (
     _BRIDGE_MARKER,
     _DEGRADED_NOTIFIED_MARKER,
@@ -47,6 +49,24 @@ def restore_logging_state():
                     delattr(logger, marker)
             else:
                 setattr(logger, marker, value)
+
+
+@pytest.fixture(autouse=True)
+def release_host_pin_registries_while_cudart_is_patched(monkeypatch):
+    """Finalize leaked ``HostPinRegistry`` objects before ``_probe_cudart`` patches are undone.
+
+    ``HostPinRegistry.__del__`` unregisters its pointers. Tests that pin through a fake
+    cudart would otherwise have their leaked registries collected later against the real
+    CUDA runtime, which rejects the never-registered pointers and poisons the next CUDA
+    call. Requesting ``monkeypatch`` makes this teardown run before its undo.
+
+    ``gc.collect()`` is slow on a torch-sized heap, so it only runs for tests that
+    actually replaced ``_probe_cudart``.
+    """
+    original_probe = host_pinning._probe_cudart
+    yield
+    if host_pinning._probe_cudart is not original_probe:
+        gc.collect()
 
 
 @pytest.fixture(autouse=True)
