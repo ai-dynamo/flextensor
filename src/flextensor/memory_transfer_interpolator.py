@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Memory transfer interpolation utilities for predicting transfer times and sizes."""
 
+from collections.abc import Mapping
 from typing import cast
 
 import numpy as np
@@ -54,7 +55,7 @@ class MemoryTransferInterpolator:
         self.log_bytes = np.log(self.bytes_array)
         self.log_duration = np.log(self.duration_array)
 
-    def bytes_to_duration(self, size_bytes: int | float) -> float:
+    def bytes_to_duration(self, size_bytes: int | float, label: str | None = None) -> float:
         """
         Predict transfer duration for a given size.
 
@@ -63,10 +64,12 @@ class MemoryTransferInterpolator:
 
         Args:
             size_bytes: Transfer size in bytes (int or float)
+            label: Layer owning the transferred tensors; this curve is the same for every layer.
 
         Returns:
             Predicted duration in milliseconds
         """
+        _ = label
         if size_bytes <= 0:
             message = f"size_bytes must be positive, got {size_bytes}"
             raise ValueError(message)
@@ -94,7 +97,7 @@ class MemoryTransferInterpolator:
 
         return float(np.exp(log_duration))
 
-    def duration_to_bytes(self, duration_ms: float) -> float:
+    def duration_to_bytes(self, duration_ms: float, label: str | None = None) -> float:
         """
         Predict transfer size for a given duration.
 
@@ -103,10 +106,12 @@ class MemoryTransferInterpolator:
 
         Args:
             duration_ms: Transfer duration in milliseconds
+            label: Layer owning the transferred tensors; this curve is the same for every layer.
 
         Returns:
             Predicted size in bytes
         """
+        _ = label
         if duration_ms <= 0:
             message = f"duration_ms must be positive, got {duration_ms}"
             raise ValueError(message)
@@ -162,6 +167,37 @@ class MemoryTransferInterpolator:
             f"duration_range=[{self.min_duration:.2f}, {self.max_duration:.2f}] ms, "
             f"bandwidth≈{self.get_bandwidth_mbps():.2f} MB/s)"
         )
+
+
+class LabeledTransferInterpolator(MemoryTransferInterpolator):
+    """Transfer curves that differ per layer, e.g. CPU-ANS at each layer's compression ratio.
+
+    ``label`` names the layer owning the transferred tensors. Labels without their own
+    curve, and calls without a label, use ``default``.
+    """
+
+    def __init__(self, default: dict[int, float], by_label: Mapping[str, dict[int, float]]):
+        super().__init__(default)
+        self.by_label = {label: MemoryTransferInterpolator(curve) for label, curve in by_label.items()}
+
+    def bytes_to_duration(self, size_bytes: int | float, label: str | None = None) -> float:
+        curve = self.by_label.get(label) if label is not None else None
+        return curve.bytes_to_duration(size_bytes) if curve is not None else super().bytes_to_duration(size_bytes)
+
+    def duration_to_bytes(self, duration_ms: float, label: str | None = None) -> float:
+        curve = self.by_label.get(label) if label is not None else None
+        return curve.duration_to_bytes(duration_ms) if curve is not None else super().duration_to_bytes(duration_ms)
+
+
+TransferStats = dict[int, float] | MemoryTransferInterpolator
+"""A measured ``{bytes: ms}`` transfer curve, or an interpolator such as :class:`LabeledTransferInterpolator`."""
+
+
+def as_interpolator(memory_stats: TransferStats) -> MemoryTransferInterpolator:
+    """``memory_stats`` as an interpolator; strategies accept either a measured curve or a prebuilt one."""
+    if isinstance(memory_stats, MemoryTransferInterpolator):
+        return memory_stats
+    return MemoryTransferInterpolator(memory_stats)
 
 
 def create_interpolator_from_benchmarks(memory_transfers: dict[int, float]) -> MemoryTransferInterpolator:

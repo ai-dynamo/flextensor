@@ -150,7 +150,7 @@ def _compute_overhead(
         if transfer_bytes <= 0:
             continue
 
-        transfer_time = interpolator.bytes_to_duration(transfer_bytes)
+        transfer_time = interpolator.bytes_to_duration(transfer_bytes, label=layer.label)
         transfer_idx = label_to_idx.get(transfer_label)
         if transfer_idx is None:
             raise ValueError(f"Transfer label '{transfer_label}' not found in layer statistics")

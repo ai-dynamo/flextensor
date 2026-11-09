@@ -45,6 +45,7 @@ def _config() -> OffloadConfig:
         residency="full_model",
         keep_resident_weights=False,
         cpu_ans_enabled=True,
+        cpu_ans_planning=False,  # These tests force timed winners.
         pinned_memory_mode="host_register",
         ans_buffer_bytes=2 << 20,
     )
@@ -568,6 +569,7 @@ def _pool_config(pool: SharedGpuBlocks, mode: str) -> OffloadConfig:
         min_blocks=2,
         gpu_blocks=pool,
         cpu_ans_enabled=True,
+        cpu_ans_planning=False,  # These tests force timed winners.
         pinned_memory_mode="host_register",
         ans_buffer_bytes=2 << 20,
         residency="streaming" if mode == "streaming" else "full_model",

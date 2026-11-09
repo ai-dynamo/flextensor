@@ -150,7 +150,9 @@ With [CPU-ANS](lossless-compression.md) enabled, the same replan eligibility and
 one-shot lifecycle apply. Source availability means the original values can be
 reconstructed from the loader's canonical raw/compressed backing; no raw snapshot
 is retained beside ANS winners. At rebuild, FlexTensor restores those bytes, runs
-the ordinary raw planner, and reevaluates compression for the new exact blocks.
+the strategy with the same CPU-ANS planning as startup (the ordinary raw planner
+when `cpu_ans_planning=False`), reusing the startup calibration, and reevaluates
+compression for the new exact blocks.
 Published SHM sessions remain non-replannable.
 
 ## CUDA graphs: ``request_strategy_replan(manual_update_state=True)``

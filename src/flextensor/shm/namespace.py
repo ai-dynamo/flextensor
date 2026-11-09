@@ -65,6 +65,8 @@ def compute_shm_namespace(
     if config.cpu_ans_enabled:
         hash_input["cpu_ans_format"] = "nvcomp-5.3.0.16-fp8_e4m3-32-v1"
         hash_input["ans_buffer_bytes"] = config.ans_buffer_bytes
+        if config.cpu_ans_planning:
+            hash_input["cpu_ans_planning"] = True
     if config.load_strategy is not None:
         hash_input["strategy"] = type(config.load_strategy).__name__
 

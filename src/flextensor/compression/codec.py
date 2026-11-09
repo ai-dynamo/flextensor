@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import logging
-from collections.abc import Callable  # noqa: TC003
+from collections.abc import Callable, Iterable  # noqa: TC003
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +20,10 @@ LOGGER = logging.getLogger(__name__)
 CHUNK_BYTES = 1 << 20
 DEFAULT_ANS_BUFFER_BYTES = 512 << 20
 ENCODE_BATCH_BYTES = 64 << 20
+# Per encoded chunk: four int64 pointer/size table entries and one int32 status.
+_ENCODE_CHUNK_GPU_BYTES = 4 * 8 + 4
+# Added to every GPU admission for allocator alignment and small binding/JIT auxiliaries.
+ADMISSION_SLACK_BYTES = 2 << 20
 _MEMCMP = ct.CDLL(None).memcmp
 _MEMCMP.argtypes, _MEMCMP.restype = [ct.c_void_p, ct.c_void_p, ct.c_size_t], ct.c_int
 
@@ -154,6 +158,60 @@ def decode_batches(metadata: AnsMetadata, capacity: int) -> tuple[DecodeBatch, .
     return tuple(batches)
 
 
+@dataclass(frozen=True)
+class DecodeFootprint:
+    """GPU bytes one :class:`Decoder` binds: shared staging/workspace plus per-chunk tables."""
+
+    staging: int = 0
+    workspace: int = 0
+    chunks: int = 0
+
+    @classmethod
+    def of(cls, library: AnsLibrary, metadata: AnsMetadata, capacity: int) -> DecodeFootprint:
+        staging = workspace = 0
+        decoded = metadata.decoded
+        for batch in decode_batches(metadata, capacity):
+            sizes = decoded[batch.first : batch.first + batch.count]
+            req = library.requirements(batch.count, max(r.size for r in sizes))
+            if metadata.alignment != req.decode_alignment.input:
+                raise ValueError("ANS representation alignment disagrees with native library")
+            staging = max(staging, batch.size)
+            workspace = max(workspace, req.decode_temp_bytes)
+        return cls(staging, workspace, len(metadata.encoded))
+
+    def __or__(self, other: DecodeFootprint) -> DecodeFootprint:
+        return DecodeFootprint(
+            max(self.staging, other.staging), max(self.workspace, other.workspace), self.chunks + other.chunks
+        )
+
+    @property
+    def gpu_bytes(self) -> int:
+        # Per chunk: five int64 pointer/size entries (40 bytes) + one int32 status (4 bytes).
+        # The final 4 bytes hold the shared int32 failure flag.
+        return self.staging + self.workspace + self.chunks * 44 + 4
+
+
+def codec_gpu_bytes(library: AnsLibrary, capacity: int, block_sizes: Iterable[int]) -> int:
+    """Upper bound on GPU bytes CPU-ANS keeps live while preparing and serving these raw blocks.
+
+    Preparation encodes one batch at a time and then binds one decoder over the
+    compressed blocks; the two never coexist, so the bound is the larger one.
+    """
+    stride = validate_capacity(library, capacity)
+    batch = min(ENCODE_BATCH_BYTES // CHUNK_BYTES, capacity // stride)
+    encode = library.requirements(batch, CHUNK_BYTES)
+    output_stride = aligned(
+        encode.max_output_chunk_bytes, max(encode.encode_alignment.output, encode.decode_alignment.input)
+    )
+    encoding = batch * CHUNK_BYTES + batch * output_stride + encode.encode_temp_bytes + batch * _ENCODE_CHUNK_GPU_BYTES
+    chunks = sum(-(-size // CHUNK_BYTES) for size in block_sizes)
+    # Each encoded chunk occupies at least one aligned unit of the staging buffer.
+    batch_chunks = max(1, min(chunks, capacity // encode.decode_alignment.input))
+    workspace = library.requirements(batch_chunks, CHUNK_BYTES).decode_temp_bytes
+    decoding = DecodeFootprint(capacity, workspace, chunks).gpu_bytes
+    return max(encoding, decoding) + ADMISSION_SLACK_BYTES
+
+
 @dataclass
 class EncodedBlock:
     payload: torch.Tensor
@@ -194,7 +252,7 @@ def encode_block(
             output_stride = aligned(
                 req.max_output_chunk_bytes, max(req.encode_alignment.output, req.decode_alignment.input)
             )
-            admit_gpu(end - begin + count * output_stride + req.encode_temp_bytes + count * 36)
+            admit_gpu(end - begin + count * output_stride + req.encode_temp_bytes + count * _ENCODE_CHUNK_GPU_BYTES)
             with torch.cuda.device(stream.device), torch.cuda.stream(stream):
                 raw = source[begin:end].to(stream.device, non_blocking=False)
                 encoded = torch.empty(count * output_stride, dtype=torch.uint8, device=stream.device)

@@ -161,6 +161,7 @@ class LoaderInputData:
     release_strategy: dict[str, list[TensorStatistics]] = field(default_factory=dict)
     ans_block_descriptors: dict[str, dict[str, Any]] = field(default_factory=dict)
     gpu_budget_bytes: int | None = None
+    ans_plan: dict[str, bool] | None = None
 
 
 @dataclass
@@ -201,6 +202,9 @@ class TensorManagerState:
     ans_block_descriptors: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Runtime-only originating budget, not a stale disk-profile allocation limit.
     gpu_budget_bytes: int | None = None
+    # Runtime-only CPU-ANS decision per label from the plan; unplanned labels are timed. ``None``: not planned,
+    # so the runtime may plan the packed blocks; ``{}``: planning ran (or could not) and every block is timed.
+    ans_plan: dict[str, bool] | None = None
     profile_metadata: dict[str, Any] = field(default_factory=dict)
 
     def validate_internal(self) -> None:  # noqa: C901
@@ -531,6 +535,7 @@ class TensorManagerState:
             release_strategy=self.release_strategy,
             ans_block_descriptors=self.ans_block_descriptors,
             gpu_budget_bytes=self.gpu_budget_bytes,
+            ans_plan=self.ans_plan,
         )
 
 

@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import itertools
+import logging
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +17,8 @@ from torch import nn
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from flextensor import OffloadConfig, get_offload_manager, offload_from_profile
-from flextensor.compression import runtime
+from flextensor.compression import planning, runtime
+from flextensor.compression.cost_model import DecodeModel
 from flextensor.offload_manager import OffloadPhase
 from flextensor.strategy import NthLayerStrategy
 
@@ -58,6 +61,7 @@ class Model(nn.Module):
 
 
 def _config(kind: str, **kwargs: Any) -> OffloadConfig:
+    kwargs.setdefault("cpu_ans_planning", False)  # Most tests force timed winners.
     return OffloadConfig(
         include_patterns=["layers.*"],
         skip_discovery=True,
@@ -85,6 +89,26 @@ def _force_winners(monkeypatch: pytest.MonkeyPatch) -> None:
     # Test lifecycle deterministically; test_measured_raw_plan_parity uses real times.
     times = itertools.cycle([2.0, 1.0])
     monkeypatch.setattr(runtime, "measure", lambda *_args, **_kwargs: next(times))
+
+
+def _plan_ans_and_raw(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Free decode and an incompressible last weight: the plan has ANS and raw blocks on any host."""
+    measure_inputs = planning.measure_planning_inputs
+
+    def measure(tensors: dict[Any, torch.Tensor], *args: Any, **kwargs: Any) -> planning.PlanningInputs:
+        inputs = measure_inputs(tensors, *args, **kwargs)
+        ratios = dict(inputs.ratios.tensor_ratios) | {list(tensors)[-1]: 1.0}
+        return planning.PlanningInputs(
+            DecodeModel(0.0, 0, 0.0, 0.0), dataclasses.replace(inputs.ratios, tensor_ratios=ratios)
+        )
+
+    monkeypatch.setattr(planning, "measure_planning_inputs", measure)
+
+
+def _assert_plan_followed(plan: dict[str, bool], ans: Any) -> None:
+    assert set(ans.layouts) <= set(plan)
+    assert {plan[label] for label in ans.layouts} == {True, False}
+    assert set(ans.blocks) == {label for label in ans.layouts if plan[label]}
 
 
 def _reference(model: nn.Module, value: torch.Tensor) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
@@ -305,21 +329,36 @@ def test_same_model_reoffload_uses_ans_in_both_cycles(
         manager.release()
 
 
-@pytest.mark.parametrize("kind", ["raw_block_transfer", "allocation_block_transfer"])
-def test_compiled_replan_uses_canonical_bytes_and_replays(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("kind", "planned"),
+    [("raw_block_transfer", False), ("allocation_block_transfer", False), ("allocation_block_transfer", True)],
+)
+def test_compiled_replan_uses_canonical_bytes_and_replays(
+    kind: str, planned: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _force_winners(monkeypatch)
+    measured = []
+    measure_inputs = planning.measure_planning_inputs
+
+    def count_measurements(*args: Any, **kwargs: Any) -> Any:
+        measured.append(inputs := measure_inputs(*args, **kwargs))
+        return inputs
+
+    monkeypatch.setattr(planning, "measure_planning_inputs", count_measurements)
     model = Model()
     value = torch.linspace(-1, 1, 2 * 1024, device="cuda").reshape(2, 1024)
     weights, expected = _reference(model, value)
     manager = get_offload_manager(f"ans_replan_{uuid.uuid4().hex}")
     try:
-        proxy = manager.offload(model, config=_config(kind, external_compile=True))
+        proxy = manager.offload(model, config=_config(kind, external_compile=True, cpu_ans_planning=planned))
         _drive(proxy, value, manager)
         tm = manager._tensor_manager
         old_loader = tm.tensor_layer_loader
         assert old_loader.allocation_controller.ans_transfer.blocks
         _assert_private_state(manager)
         assert tm.replan_source_weights_available and not tm._replan_source_data
+        first_plan = tm._ans_plan
+        assert (first_plan is not None) == planned
         for _, unit in manager.offload_units():
             unit.compile(backend="inductor", fullgraph=True)
         iterations = manager.request_strategy_replan()
@@ -333,7 +372,16 @@ def test_compiled_replan_uses_canonical_bytes_and_replays(kind: str, monkeypatch
         assert not old_loader.allocation_controller.ans_transfer.blocks
         assert not tm.replan_source_weights_available and not tm._replan_source_data
         assert manager.strategy_replan_status.applied is True
-        assert tm.tensor_layer_loader.allocation_controller.ans_transfer.blocks
+        # Replan plans from the inputs measured before the first loader took the weights.
+        assert len(measured) == int(planned)
+        assert not planned or tm._ans_planning_inputs is measured[0]
+        ans = tm.tensor_layer_loader.allocation_controller.ans_transfer
+        assert ans.blocks
+        if planned:
+            # The replan records its own plan, and the new loader compresses exactly the blocks it chose.
+            assert tm._ans_plan is not first_plan and set(tm._ans_plan) == set(tm.load_strategy)
+            assert ans.plan == tm._ans_plan
+            assert set(ans.blocks) == {label for label, use_ans in tm._ans_plan.items() if use_ans}
         _assert_private_state(manager)
         _capture(proxy, value, expected)
         _capture_pieces(model, manager, value, expected)
@@ -400,6 +448,142 @@ def test_measured_raw_plan_parity() -> None:
             manager.release()
     assert plans[0] == plans[1]
     torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
+
+
+def test_planned_decisions_are_followed_without_timing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Calibration and sampling run on the GPU; the runtime takes ANS or raw from the plan, untimed."""
+    _plan_ans_and_raw(monkeypatch)
+    model = Model()
+    value = torch.ones(2, 1024, device="cuda")
+    weights, expected = _reference(model, value)
+    manager = get_offload_manager(f"ans_planned_{uuid.uuid4().hex}")
+    try:
+        proxy = manager.offload(
+            model, config=_config("allocation_block_transfer", cpu_ans_planning=True, cpu_ans_verify_plan=True)
+        )
+        # Calibration measures decode through its own binding; block selection must not time anything.
+        assert planning.measure is runtime.measure
+        monkeypatch.setattr(runtime, "measure", lambda *_args, **_kwargs: pytest.fail("planned blocks are not timed"))
+        _drive(proxy, value, manager)
+        tm = manager._tensor_manager
+        ans = tm.tensor_layer_loader.allocation_controller.ans_transfer
+        assert tm._ans_plan is not None
+        _assert_plan_followed(tm._ans_plan, ans)
+        with torch.no_grad():
+            torch.testing.assert_close(proxy(value), expected, rtol=1e-5, atol=1e-6)
+    finally:
+        manager.release()
+    _assert_restored(model, weights)
+
+
+@pytest.mark.parametrize("verify", [False, True], ids=["plan", "verify-plan"])
+def test_restored_profile_is_planned_from_its_packed_blocks(
+    verify: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A saved profile carries no plan; the restore plans its packed blocks instead of timing them."""
+    caplog.set_level(logging.INFO, logger="flextensor")
+    _plan_ans_and_raw(monkeypatch)
+    value = torch.ones(2, 1024, device="cuda")
+    config = _config("allocation_block_transfer", cpu_ans_planning=True, cpu_ans_verify_plan=verify)
+    manager = get_offload_manager(f"ans_plan_save_{uuid.uuid4().hex}")
+    try:
+        _drive(manager.offload(Model(), config=config), value, manager)
+        manager.save_profile(str(tmp_path))
+    finally:
+        manager.release()
+
+    model = Model()
+    weights, expected = _reference(model, value)
+    monkeypatch.setattr(runtime, "measure", lambda *_args, **_kwargs: pytest.fail("planned blocks are not timed"))
+    name = f"ans_plan_restore_{uuid.uuid4().hex}"
+    restored_manager = get_offload_manager(name)
+    caplog.clear()
+    try:
+        restored = offload_from_profile(model, str(tmp_path), config=config, name=name)
+        ans = restored_manager._tensor_manager.tensor_layer_loader.allocation_controller.ans_transfer
+        assert ("CPU-ANS plan check" in caplog.text) == verify
+        _assert_plan_followed(ans.plan, ans)
+        with torch.no_grad():
+            torch.testing.assert_close(restored(value), expected, rtol=1e-5, atol=1e-6)
+    finally:
+        restored_manager.release()
+    _assert_restored(model, weights)
+
+
+@pytest.mark.parametrize("second", ["planned", "unavailable"])
+def test_second_offload_without_release_plans_the_new_model(
+    second: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Planning inputs are measured per model; a failed second measurement times blocks, never reuses the first."""
+    _force_winners(monkeypatch)
+    measured: list[set[int]] = []
+    measure_inputs = planning.measure_planning_inputs
+
+    def measure_once_per_model(tensors: dict[int, torch.Tensor], *args: Any, **kwargs: Any) -> Any:
+        if second == "unavailable" and measured:
+            raise RuntimeError("injected calibration failure")
+        measured.append(set(tensors))
+        return measure_inputs(tensors, *args, **kwargs)
+
+    monkeypatch.setattr(planning, "measure_planning_inputs", measure_once_per_model)
+    value = torch.ones(2, 1024, device="cuda")
+    config = _config("allocation_block_transfer", cpu_ans_planning=True)
+    models = [Model(), Model()]
+    manager = get_offload_manager(f"ans_two_models_{uuid.uuid4().hex}")
+    try:
+        for model in models:
+            weights, expected = _reference(model, value)
+            proxy = manager.offload(model, config=config)
+            _drive(proxy, value, manager)
+            with torch.no_grad():
+                torch.testing.assert_close(proxy(value), expected, rtol=1e-5, atol=1e-6)
+        tm = manager._tensor_manager
+        ans = tm.tensor_layer_loader.allocation_controller.ans_transfer
+        assert ans.blocks
+        if second == "planned":
+            assert len(measured) == 2
+            assert measured[1] <= {id(parameter) for parameter in models[1].parameters()}
+            assert tm._ans_plan is not None and ans.plan == tm._ans_plan
+        else:
+            assert len(measured) == 1 and "CPU-ANS planning unavailable" in caplog.text
+            assert "cpu_ans_planning=False or FT_CPU_ANS_PLANNING=0" in caplog.text
+            assert tm._ans_plan is None and not ans.plan
+    finally:
+        manager.release()
+    _assert_restored(models[1], weights)
+
+
+def test_profile_loaded_after_a_live_cycle_is_planned_from_its_packed_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live cycle's plan names its own blocks; a profile restored on the same manager is planned anew."""
+    value = torch.ones(2, 1024, device="cuda")
+    config = _config("allocation_block_transfer", cpu_ans_planning=True)
+    name = f"ans_live_then_profile_{uuid.uuid4().hex}"
+    manager = get_offload_manager(name)
+    model = Model()
+    weights, expected = _reference(model, value)
+    try:
+        _drive(manager.offload(Model(), config=config), value, manager)
+        assert manager._tensor_manager._ans_plan is not None
+        manager.save_profile(str(tmp_path))
+        planned: list[dict[str, Any]] = []
+        plan_packed_blocks = planning.plan_packed_blocks
+
+        def record_plan(*args: Any, **kwargs: Any) -> Any:
+            planned.append(plan := plan_packed_blocks(*args, **kwargs))
+            return plan
+
+        monkeypatch.setattr(planning, "plan_packed_blocks", record_plan)
+        monkeypatch.setattr(runtime, "measure", lambda *_args, **_kwargs: pytest.fail("planned blocks are not timed"))
+        restored = offload_from_profile(model, str(tmp_path), config=config, name=name)
+        ans = manager._tensor_manager.tensor_layer_loader.allocation_controller.ans_transfer
+        assert len(planned) == 1 and ans.plan == {label: plan.use_ans for label, plan in planned[0].items()}
+        with torch.no_grad():
+            torch.testing.assert_close(restored(value), expected, rtol=1e-5, atol=1e-6)
+    finally:
+        manager.release()
+    _assert_restored(model, weights)
 
 
 def test_discard_skips_decode_and_releases_owners(monkeypatch: pytest.MonkeyPatch) -> None:

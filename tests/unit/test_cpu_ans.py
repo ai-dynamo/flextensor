@@ -727,7 +727,224 @@ def test_gpu_budget_counts_resident_storage_aliases_once(
         follower=False,
         descriptors=None,
         future_resident_bytes=resident_bytes,
+        plan=None,
     )
+
+
+def _restoring_manager(*, computed: bool) -> TensorManager:
+    manager = TensorManager.__new__(TensorManager)
+    manager.model = None
+    manager.tensors_map = {}
+    manager.cpu_ans_enabled = True
+    manager.cpu_ans_planning = True
+    manager.ans_buffer_bytes = 2 << 20
+    manager.load_from_shm = False
+    manager._max_gpu_mem_fraction = None
+    manager.device_gpu = torch.device("cuda:0")
+    manager.memory_transfer_stats = {1 << 20: 0.05, 1 << 30: 40.0}
+    manager._ans_plan = None
+    manager._ans_strategy_computed = computed
+    return manager
+
+
+def _restored_controller() -> SimpleNamespace:
+    blocks = {"a": torch.zeros(8, dtype=torch.uint8), "b": torch.zeros(4, dtype=torch.uint8)}
+    return SimpleNamespace(
+        tensor_id_to_view_map={},
+        get_tensor_id_to_view_mapping=dict,
+        get_gpu_memory_bytes=lambda: 0,
+        label_to_tensor_views_map={label: [] for label in blocks},
+        block_map_cpu=blocks,
+    )
+
+
+def _block_plan(use_ans: bool) -> SimpleNamespace:
+    return SimpleNamespace(use_ans=use_ans)
+
+
+def test_restored_state_is_planned_from_its_packed_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    from flextensor.compression import planning
+
+    manager, controller = _restoring_manager(computed=False), _restored_controller()
+    plan_blocks = Mock(return_value={"a": _block_plan(True), "b": _block_plan(False)})
+    monkeypatch.setattr(planning, "plan_packed_blocks", plan_blocks)
+    factory = Mock()
+    monkeypatch.setattr(runtime, "CpuAnsTransfer", factory)
+
+    manager._configure_cpu_ans(controller, LoaderInputData())
+
+    assert plan_blocks.call_args.args[0] == controller.block_map_cpu
+    assert factory.call_args.kwargs["plan"] == {"a": True, "b": False}
+
+
+@pytest.mark.parametrize("plan", [{}, {"a": True, "b": False}], ids=["planning-failed", "planned"])
+def test_state_plan_is_followed_without_planning_again(
+    plan: dict[str, bool], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A state that carries a plan, even an empty one from a failed calibration, is not planned again."""
+    from flextensor.compression import planning
+
+    manager, controller = _restoring_manager(computed=False), _restored_controller()
+    monkeypatch.setattr(planning, "plan_packed_blocks", Mock(side_effect=AssertionError("planned again")))
+    factory = Mock()
+    monkeypatch.setattr(runtime, "CpuAnsTransfer", factory)
+
+    manager._configure_cpu_ans(controller, LoaderInputData(ans_plan=plan))
+
+    assert factory.call_args.kwargs["plan"] == plan
+    assert "planning unavailable" not in caplog.text
+
+
+@pytest.mark.parametrize("reason", ["computed", "failed"])
+def test_restored_blocks_are_timed_after_a_computed_strategy_or_failed_planning(
+    reason: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from flextensor.compression import planning
+
+    manager, controller = _restoring_manager(computed=reason == "computed"), _restored_controller()
+    plan_blocks = Mock(side_effect=RuntimeError("CUDA out of memory"))
+    monkeypatch.setattr(planning, "plan_packed_blocks", plan_blocks)
+    factory = Mock()
+    monkeypatch.setattr(runtime, "CpuAnsTransfer", factory)
+
+    manager._configure_cpu_ans(controller, LoaderInputData())
+
+    assert factory.call_args.kwargs["plan"] is None
+    assert plan_blocks.called == (reason == "failed")
+    assert ("timing every block instead" in caplog.text) == (reason == "failed")
+    assert ("cpu_ans_planning=False or FT_CPU_ANS_PLANNING=0" in caplog.text) == (reason == "failed")
+
+
+@pytest.mark.parametrize("error", [RuntimeError("CUDA out of memory"), ValueError("decode fit did not converge")])
+def test_failed_planning_computes_the_raw_strategy_and_times_every_block(
+    error: Exception, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from flextensor.compression import planning
+
+    monkeypatch.setattr(planning, "measure_planning_inputs", Mock(side_effect=error))
+    manager = _restoring_manager(computed=False)
+    manager._reset_ans_planning()
+    tensor = TensorStatistics(tensor_id=1, name="a.weight", size_bytes=8, load_time_ms=0.1)
+    manager.stats = [LayerStatistics(label="a", tensors=[tensor], duration=1.0)]
+    manager.tensors_map = {1: torch.zeros(2)}
+    inner = Mock()
+    inner.compute.return_value = runtime_result = Mock(strategy_map={"a": [tensor]})
+    manager.tensor_manager_load_strategy = inner
+
+    strategy = manager._planning_strategy(manager.memory_transfer_stats)
+    result = strategy.compute(manager.stats, manager.memory_transfer_stats, None)
+    manager._record_ans_plan(result)
+
+    assert strategy is inner and result is runtime_result
+    inner.compute.assert_called_once_with(manager.stats, manager.memory_transfer_stats, None)
+    assert manager._ans_plan is None and manager._ans_strategy_computed
+    assert f"CPU-ANS planning unavailable, timing every block instead: {error}" in caplog.text
+    factory = Mock()
+    monkeypatch.setattr(runtime, "CpuAnsTransfer", factory)
+    manager._configure_cpu_ans(_restored_controller(), LoaderInputData())
+    assert factory.call_args.kwargs["plan"] is None
+
+
+def test_unplanned_replan_drops_the_previous_plan() -> None:
+    manager = _restoring_manager(computed=True)
+    manager._ans_plan = {"a": True}
+    manager._record_ans_plan(Mock(spec=["strategy_map", "block_data"]))
+    assert manager._ans_plan is None and manager._ans_strategy_computed
+
+
+class _PlanCapturedError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("kind", ["raw_block_transfer", "allocation_block_transfer"])
+def test_plan_follows_transfers_moved_into_an_empty_layer(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rearranging renames transfers; each block keeps the decision planned for its own tensors."""
+    import flextensor.tensor_manager as tensor_manager
+
+    def layer(label: str, *, empty: bool = False) -> LayerStatistics:
+        tensor = TensorStatistics(tensor_id=int(label[1]), name=f"{label}.weight", size_bytes=1024, load_time_ms=0.1)
+        return LayerStatistics(label=label, duration=1.0, tensors=[] if empty else [tensor])
+
+    stats = [layer("l0"), layer("l1"), layer("l2", empty=True), layer("l3"), layer("l4")]
+    by_label = {stat.label: stat.tensors for stat in stats}
+    # Each transfer loads the next computing layer's tensors; l2 has none, so l1 has nothing to transfer.
+    strategy = {"l0": by_label["l1"], "l2": by_label["l3"], "l3": by_label["l4"]}
+    plan = {"l0": True, "l2": False, "l3": True}
+    planned = {frozenset(t.tensor_id for t in strategy[label]): use_ans for label, use_ans in plan.items()}
+    manager = TensorManager.__new__(TensorManager)
+    manager.__dict__.update(
+        stats=stats,
+        load_strategy=strategy,
+        _ans_plan=plan,
+        rearrange_transfers=True,
+        min_compute_transfer_gap=1,
+        tensor_manager_load_strategy=NthLayerStrategy(1),
+        tensors_map={},
+        device_gpu=torch.device("cuda:0"),
+        host_pinner=NoOpHostPinner(),
+        cpu_ans_enabled=True,
+        load_from_shm=False,
+        use_shm=False,
+        shm_namespace=None,
+        shm_owner=False,
+        gpu_blocks=None,
+    )
+    captured = {}
+
+    def capture(self: TensorManager, controller: object, data: LoaderInputData) -> None:
+        captured.update(self._ans_block_plan(controller, data) or {})
+        raise _PlanCapturedError
+
+    monkeypatch.setattr(TensorManager, "_configure_cpu_ans", capture)
+    monkeypatch.setattr(tensor_manager, "RawBlockController", Mock())
+    monkeypatch.setattr(tensor_manager, "AllocationBlockController", Mock())
+    data = LoaderInputData(
+        allocation_ordered={0: ["l0", "l3"], 1: ["l2"]},
+        label_to_block_id={"l0": 0, "l2": 1, "l3": 0},
+        transfer_to_compute_map={"l0": "l1", "l2": "l3", "l3": "l4"},
+        label_to_size_map=dict.fromkeys(strategy, 1024),
+        block_sizes={0: 1024, 1: 1024},
+    )
+    setup = manager._setup_raw_block_loader if kind == "raw_block_transfer" else manager._setup_allocation_block_loader
+    with pytest.raises(_PlanCapturedError):
+        setup(data)
+
+    assert set(manager.load_strategy) != set(strategy), "no transfer moved; the test needs a remap"
+    loaded = {label: frozenset(t.tensor_id for t in tensors) for label, tensors in manager.load_strategy.items()}
+    assert captured == {label: planned[tensors] for label, tensors in loaded.items()}
+
+
+def test_planning_is_the_default_and_inert_without_cpu_ans() -> None:
+    assert OffloadConfig().cpu_ans_planning is True
+    assert OffloadConfig(cpu_ans_planning=True).cpu_ans_enabled is False
+    manager = TensorManager(
+        device_gpu=torch.device("cpu"), pinned_memory=False, tensor_manager_load_strategy=NthLayerStrategy(1)
+    )
+    assert manager.cpu_ans_planning is False
+    with pytest.raises(ValueError, match="cpu_ans_verify_plan requires cpu_ans_planning=True"):
+        OffloadConfig(cpu_ans_planning=False, cpu_ans_verify_plan=True)
+
+
+@pytest.mark.parametrize("cpu_ans", [True, False])
+def test_offload_strategy_budget_reserves_the_codec_like_state_planning(
+    cpu_ans: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from flextensor import tensor_manager
+
+    manager = _restoring_manager(computed=True)
+    manager.cpu_ans_enabled = cpu_ans
+    manager.stats = [LayerStatistics(label="0", duration=1.0, tensors=[])]
+    reserve = Mock(return_value=1 << 30)
+    monkeypatch.setattr(tensor_manager, "ans_codec_reserve_bytes", reserve)
+
+    assert manager._reserve_ans_codec(4 << 30) == (3 << 30 if cpu_ans else 4 << 30)
+    assert manager._reserve_ans_codec(None) is None
+    if cpu_ans:
+        reserve.assert_called_once_with(manager.ans_buffer_bytes, manager.stats)
+        with pytest.raises(RuntimeError, match="ans_codec_bytes=1073741824"):
+            manager._reserve_ans_codec(1 << 30)
+    else:
+        reserve.assert_not_called()
 
 
 @pytest.mark.parametrize(

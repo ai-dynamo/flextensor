@@ -7,6 +7,7 @@ require complex optimization algorithms.
 """
 
 from flextensor.collectors import LayerStatistics, TensorStatistics
+from flextensor.memory_transfer_interpolator import TransferStats
 
 from .protocol import StrategyResult
 from .utils import _build_block_data, validate_memory_params
@@ -128,7 +129,7 @@ class GreedyStrategy:
     def compute(
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """Compute greedy offload strategy.
@@ -167,7 +168,7 @@ class NthLayerStrategy:
     def compute(
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """Compute Nth layer offload strategy.

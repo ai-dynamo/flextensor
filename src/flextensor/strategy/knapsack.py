@@ -12,7 +12,7 @@ from typing import Any, ClassVar, cast
 import numpy
 
 from flextensor.collectors import LayerStatistics, TensorStatistics, extract_memory_transfers_from_layer_stats
-from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
+from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator, TransferStats, as_interpolator
 
 from .protocol import BlockStrategyData, StrategyComputeError, StrategyResult
 from .utils import EarlyStopCallback, _build_block_data, validate_memory_params
@@ -86,7 +86,7 @@ def _compute_offload_for_scale(
     prev = layer_stats[0]
     for layer in layer_stats[1:]:
         layer_size = sum(t.size_bytes for t in layer.tensors)
-        max_offload = memory_transfer_interpolator.duration_to_bytes(prev.duration * test_scale)
+        max_offload = memory_transfer_interpolator.duration_to_bytes(prev.duration * test_scale, label=layer.label)
         actual_offload = float(min(max_offload, layer_size))
         offload_per_layer.append(actual_offload)
         prev = layer
@@ -237,7 +237,7 @@ def _compute_solution_block(  # noqa: C901
     layer: LayerStatistics,
     scale: float,
     threshold_mb: float,
-    memory_transfers: dict[int, float],
+    memory_transfers: TransferStats,
 ) -> list[TensorStatistics]:
     """Compute knapsack solution using block-based memory transfer model.
 
@@ -255,9 +255,9 @@ def _compute_solution_block(  # noqa: C901
         # No transfer data available → cannot offload based on block transfers.
         return []
 
-    memory_transfer_interpolator = MemoryTransferInterpolator(memory_transfers)
+    memory_transfer_interpolator = as_interpolator(memory_transfers)
 
-    max_capacity_size = memory_transfer_interpolator.duration_to_bytes(duration * scale)
+    max_capacity_size = memory_transfer_interpolator.duration_to_bytes(duration * scale, label=layer.label)
 
     layer_tensors = [x for x in layer.tensors if (x.size_bytes / 1024 / 1024) > threshold_mb]
 
@@ -468,7 +468,7 @@ def _compute_solution(
 
 def _compute_offload_tensors_block(
     layer_stats: list[LayerStatistics],
-    memory_transfers: dict[int, float],
+    memory_transfers: TransferStats,
     scale: float = 1.0,
     threshold_mb: float = 0.1,
 ) -> dict[str, list[TensorStatistics]]:
@@ -784,7 +784,7 @@ class KnapsackStrategy:
     def compute(  # noqa: C901
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """
@@ -812,7 +812,7 @@ class KnapsackStrategy:
         # Determine effective scale - either use provided scale or compute optimal
         effective_scale = self.scale
         if max_gpu_mem_bytes is not None and memory_transfers:
-            memory_transfer_interpolator = MemoryTransferInterpolator(memory_transfers)
+            memory_transfer_interpolator = as_interpolator(memory_transfers)
             effective_scale, _, _ = _compute_optimal_scale(
                 layer_stats=new_layer_stats,
                 memory_transfer_interpolator=memory_transfer_interpolator,
@@ -912,7 +912,7 @@ class KnapsackBlockStrategy:
     def compute(
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """
@@ -941,7 +941,7 @@ class KnapsackBlockStrategy:
         # Determine effective scale - either use provided scale or compute optimal
         effective_scale = self.scale
         if max_gpu_mem_bytes is not None and memory_transfers:
-            memory_transfer_interpolator = MemoryTransferInterpolator(memory_transfers)
+            memory_transfer_interpolator = as_interpolator(memory_transfers)
             effective_scale, _, _ = _compute_optimal_scale(
                 layer_stats=new_layer_stats,
                 memory_transfer_interpolator=memory_transfer_interpolator,
@@ -982,7 +982,7 @@ class KnapsackBlockStrategy:
         strategy_map: dict[str, list[TensorStatistics]],
         block_data: BlockStrategyData,
         layer_stats: list[LayerStatistics],
-        memory_transfers: dict[int, float],
+        memory_transfers: TransferStats,
         initial_scale: float,
         max_attempts: int = 10,
         max_gpu_mem_bytes: int | None = None,
@@ -1110,7 +1110,7 @@ class AdaptiveKnapsackStrategy:
     def compute(
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """

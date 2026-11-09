@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -133,8 +134,82 @@ def test_hidden_storage_rejects_the_previously_accepted_192_byte_raw_plan(
     assert sum(state.block_sizes.values()) == 128
     assert sum(item.size_bytes for row in state.load_strategy.values() for item in row) == 192
     assert ("sidecar" in state.gpu_tensors_names) is registered
+    assert state.ans_plan is None
     state.validate_internal()
     _assert_value_only(state)
+
+
+def test_budget_excludes_gpu_memory_kept_by_ans_planning(
+    bootstrap_module: Any, monkeypatch: pytest.MonkeyPatch, model: StorageModel
+) -> None:
+    strategy = FixedPlan()
+    _set_cuda_snapshot(monkeypatch, bootstrap_module, available=256, total=1024)
+
+    def plan(inner: FixedPlan, *_args: object) -> FixedPlan:
+        # The codec and calibration keep GPU memory past planning.
+        _set_cuda_snapshot(monkeypatch, bootstrap_module, available=224, total=1024)
+        return inner
+
+    monkeypatch.setattr(offload_state_builder, "_ans_planning_strategy", plan)
+    monkeypatch.setattr(offload_state_builder, "_ans_codec_reserve", lambda *_args: 32)
+    state = bootstrap_module.state_builder.build_conservative_state(
+        scan_model(bootstrap_module, model),
+        OffloadConfig(
+            transfer_mode=strategy.loader_type,
+            load_strategy=strategy,
+            num_blocks=2,
+            min_blocks=2,
+            cpu_ans_enabled=True,
+            cpu_ans_planning=True,
+            pinned_memory_mode="host_register",
+        ),
+        torch.device("cuda:0"),
+        memory_stats={64: 0.1},
+        tensors={},
+    )
+    # The strategy leaves the codec's footprint free; the stored budget keeps it as runtime CPU-ANS headroom.
+    assert state.gpu_budget_bytes == 224
+    assert strategy.budgets == [192]
+    # Planning ran but produced no plan, as when calibration fails: the worker times every block.
+    assert state.ans_plan == {}
+
+
+@pytest.mark.parametrize("error", [RuntimeError("CUDA out of memory"), ValueError("decode fit did not converge")])
+def test_failed_ans_planning_builds_the_raw_strategy_and_times_every_block(
+    bootstrap_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    model: StorageModel,
+    error: Exception,
+) -> None:
+    from flextensor.compression import planning
+
+    monkeypatch.setattr(planning, "measure_planning_inputs", Mock(side_effect=error))
+    monkeypatch.setattr(offload_state_builder, "_ans_codec_reserve", lambda *_args: 32)
+    _set_cuda_snapshot(monkeypatch, bootstrap_module, available=256, total=1024)
+    strategy = FixedPlan()
+    compute = Mock(wraps=strategy.compute)
+    monkeypatch.setattr(strategy, "compute", compute)
+    state = bootstrap_module.state_builder.build_conservative_state(
+        scan_model(bootstrap_module, model),
+        OffloadConfig(
+            transfer_mode=strategy.loader_type,
+            load_strategy=strategy,
+            num_blocks=2,
+            min_blocks=2,
+            cpu_ans_enabled=True,
+            cpu_ans_planning=True,
+            pinned_memory_mode="host_register",
+        ),
+        torch.device("cuda:0"),
+        memory_stats={64: 0.1},
+        tensors={id(parameter): parameter for parameter in model.parameters()},
+    )
+    # The configured strategy itself ran, on the raw transfer table rather than the ANS cost.
+    assert compute.call_count == 1 and compute.call_args.args[1] == {64: 0.1}
+    assert f"CPU-ANS planning unavailable, timing every block instead: {error}" in caplog.text
+    assert "Set cpu_ans_planning=False or FT_CPU_ANS_PLANNING=0" in caplog.text
+    assert state.ans_plan == {}
 
 
 @pytest.mark.parametrize("loader_type", ["strategy", "allocation_block_transfer", "raw_block_transfer"])
@@ -245,6 +320,7 @@ def test_final_raw_storage_guard_does_not_trust_a_false_positive_strategy_evalua
         lambda *_args, **_kwargs: SimpleNamespace(is_valid=True),
     )
     with pytest.raises(
-        bootstrap_module.VllmFlexTensorV2Error, match="resident_bytes=64 slot_bytes=128 budget_bytes=191"
+        bootstrap_module.VllmFlexTensorV2Error,
+        match="resident_bytes=64 slot_bytes=128 ans_codec_bytes=0 budget_bytes=191",
     ):
         build(bootstrap_module, model, FixedPlan())

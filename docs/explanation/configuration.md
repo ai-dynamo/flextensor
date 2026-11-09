@@ -561,19 +561,24 @@ For mixed-dtype layouts that need padding, select `allocation_block_transfer` ex
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `cpu_ans_enabled` | bool | `False` | Experimental, opt-in compressed CPU backing only for exact raw-selected blocks that are byte-exact, resource-admitted, strictly smaller, and faster to transfer plus decode. Requires pinned block transfers, `pinned_memory_mode="host_register"`, usable CUDA host registration, and the optional compression extra matching the CUDA stack. See [validation limits](../how-to/lossless-compression.md#validation-limits). |
+| `cpu_ans_enabled` | bool | `False` | Experimental, opt-in compressed CPU backing only for exact offloaded blocks that are byte-exact, resource-admitted, strictly smaller, and faster to transfer plus decode. Requires pinned block transfers, `pinned_memory_mode="host_register"`, usable CUDA host registration, and the optional compression extra matching the CUDA stack. See [validation limits](../how-to/lossless-compression.md#validation-limits). |
 | `ans_buffer_bytes` | int | `536870912` (512 MiB) | Maximum shared compressed GPU staging per loader, not the block size or total codec memory. Must exceed 1 MiB and fit a worst-case native chunk; larger blocks use multiple batches. |
-| `ans_memory_accounting` | bool | `False` | Apply the remaining configured GPU budget to codec allocations. By default codec memory is additional; when a GPU budget applies (`max_gpu_mem_fraction` or a vLLM-derived budget), a warning names the possible overage, and without one no warning is emitted. Physical-memory checks and actual reporting always remain active. `True` checks leftover headroom; it does not reserve codec memory during planning. Inert without CPU-ANS. |
+| `ans_memory_accounting` | bool | `False` | Check each codec allocation against the GPU budget the plan left, keeping the block raw if it does not fit. When a GPU budget applies (`max_gpu_mem_fraction` or a vLLM-derived budget), the strategy budget always reserves the worst-case codec footprint, so this is a safety check; `False` warns once that it is off. Physical-memory checks and actual reporting always remain active. Inert without CPU-ANS. Temporary: it will be removed in a future release. |
+| `cpu_ans_planning` | bool | `True` | Plan offloading with the predicted CPU-ANS retrieval cost. Startup calibrates decode and samples each weight's compression ratio; the strategy plans on the cheaper of a raw copy and an ANS upload plus decode, and each offloaded block follows that decision instead of being timed. Inert without CPU-ANS. Testing switch: `False` times every block for comparison; it may be removed in a future release. |
+| `cpu_ans_verify_plan` | bool | `False` | Also compress every planned block exactly, including blocks restored from a saved profile, and log how its ratio and decision differ from the sampled plan. Diagnostic; adds startup time. Requires `cpu_ans_planning`. |
 
-The raw strategy, GPU residency, block assignment, and transfer schedule remain
-unchanged. An ANS winner retains compressed backing **without a raw backup**;
+With `cpu_ans_planning=True` (the default), the strategy plans on the ANS cost, so GPU
+residency, block assignment, and the transfer schedule can differ from raw-only
+offloading. With `cpu_ans_planning=False`, the raw strategy, GPU residency, block
+assignment, and transfer schedule remain unchanged. An ANS winner retains compressed backing **without a raw backup**;
 rejected candidates stay raw. Startup calibration can temporarily require more
 memory than raw-only setup. Native workspace and descriptors are additional to
 the staging limit and are included in actual codec GPU-memory reporting in both modes.
 Release and rebuild an active CPU-ANS manager before changing `ans_memory_accounting`.
 
 Set these through Python configuration or `FT_CPU_ANS_ENABLED`,
-`FT_ANS_BUFFER_BYTES`, and `FT_ANS_MEMORY_ACCOUNTING=on/off` when using an environment-based configuration loader. CPU-ANS
+`FT_ANS_BUFFER_BYTES`, `FT_ANS_MEMORY_ACCOUNTING=on/off`, `FT_CPU_ANS_PLANNING`, and
+`FT_CPU_ANS_VERIFY_PLAN` when using an environment-based configuration loader. CPU-ANS
 also requires the default `pinned_memory_mode="host_register"` / `FT_PINNED_MEMORY_MODE=host_register`;
 an explicit `"torch"` override is rejected when CPU-ANS is enabled. See
 [Use lossless CPU-ANS offloading](../how-to/lossless-compression.md) for installation,

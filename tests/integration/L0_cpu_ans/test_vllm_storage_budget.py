@@ -8,6 +8,7 @@ GLM, TP8, FP8-kernel, or CPU-ANS performance qualification.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import logging
 import sys
@@ -63,6 +64,71 @@ def storage_bytes(tensors: list[torch.Tensor]) -> int:
         (tensor.device, tensor.untyped_storage()._cdata): tensor.untyped_storage().nbytes() for tensor in tensors
     }
     return sum(storages.values())
+
+
+def test_cpu_ans_plan_is_built_into_state_and_followed_untimed(
+    state_builder: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from flextensor.compression import planning, runtime
+    from flextensor.compression.cost_model import DecodeModel
+    from flextensor.memory_transfer_benchmark import benchmark_memory_transfers
+
+    measure_inputs = planning.measure_planning_inputs
+
+    def measure(tensors: dict[Any, torch.Tensor], *args: Any, **kwargs: Any) -> planning.PlanningInputs:
+        # Free decode and an incompressible last weight: the plan has ANS and raw blocks on any host.
+        inputs = measure_inputs(tensors, *args, **kwargs)
+        ratios = dict(inputs.ratios.tensor_ratios) | {list(tensors)[-1]: 1.0}
+        return planning.PlanningInputs(
+            DecodeModel(0.0, 0, 0.0, 0.0), dataclasses.replace(inputs.ratios, tensor_ratios=ratios)
+        )
+
+    monkeypatch.setattr(planning, "measure_planning_inputs", measure)
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    model = nn.Sequential(*(nn.Linear(1024, 1024, bias=False) for _ in range(4)))
+    with torch.no_grad():
+        for index, layer in enumerate(model):
+            layer.weight.copy_(torch.eye(1024) * (0.5 + index / 16) + torch.eye(1024).roll(1, dims=1) / 8)
+    cpu_input = torch.linspace(-1, 1, 1024).reshape(1, 1024)
+    with torch.no_grad():
+        expected_output = model(cpu_input)
+    scan = scan_loaded_model(model, tuple((0, index, model[index]) for index in range(4)), device)
+    config = ft.OffloadConfig(
+        enabled=True,
+        transfer_mode="raw_block_transfer",
+        load_strategy=NthLayerStrategy(1, threshold_mb=0.0, n_blocks=2),
+        num_blocks=2,
+        min_blocks=2,
+        include_patterns=[str(index) for index in range(4)],
+        exclude_patterns=[],
+        gpu_device=device.index or 0,
+        cpu_ans_enabled=True,
+        cpu_ans_planning=True,
+        cpu_ans_verify_plan=True,
+        pinned_memory_mode="host_register",
+        ans_buffer_bytes=2 << 20,
+    )
+    tensors = {id(tensor): tensor for tensor in model.parameters()}
+    state = state_builder.build_conservative_state(
+        scan, config, device, memory_stats=benchmark_memory_transfers(scan.layer_stats, device), tensors=tensors
+    )
+    assert state.ans_plan
+    assert set(state.ans_plan) == {label for label, row in state.load_strategy.items() if row}
+    assert planning.measure is runtime.measure
+    monkeypatch.setattr(runtime, "measure", lambda *_args, **_kwargs: pytest.fail("planned blocks are not timed"))
+    manager_name = f"vllm-ans-plan-{uuid.uuid4().hex}"
+    try:
+        proxy = ft.offload_from_state(model, state, config=config, name=manager_name, allow_strategy_replan=False)
+        tm = ft.get_offload_manager(manager_name).get_tensor_manager()
+        assert tm is not None
+        ans = tm.tensor_layer_loader.allocation_controller.ans_transfer
+        assert {state.ans_plan[label] for label in ans.layouts} == {True, False}
+        assert set(ans.blocks) == {label for label in ans.layouts if state.ans_plan[label]}
+        with torch.no_grad():
+            torch.testing.assert_close(proxy(cpu_input.to(device)).cpu(), expected_output, rtol=1e-5, atol=1e-6)
+    finally:
+        ft.release(name=manager_name)
 
 
 @pytest.mark.parametrize("hidden_device", ["cpu", "cuda"])

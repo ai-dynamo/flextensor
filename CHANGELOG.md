@@ -16,7 +16,8 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 - Add experimental, opt-in lossless CPU-ANS (`cpu_ans_enabled`, `ans_buffer_bytes`) with byte totals, SHM-only hashing,
   PyTorch's Triton, and a warning with rejection counts when all candidates stay raw. `ans_memory_accounting=False`
-  warns but allows over-budget codec memory; `True` enforces it. See the [guide](docs/how-to/lossless-compression.md).
+  warns but allows over-budget codec memory; `True` enforces it. The strategy computes offloading on the predicted
+  CPU-ANS retrieval cost. See the [CPU-ANS guide](docs/how-to/lossless-compression.md).
 - Add speculative decoding with a draft model (`mtp`, `eagle`, `eagle3`) to the vLLM worker. The draft model stays on
   the GPU and counts against `FT_MAX_GPU_MEM_FRACTION`. Other draft-model methods, such as `draft_model` and `medusa`,
   stop the server before loading with `does not support speculative decoding method=...`.
@@ -51,6 +52,13 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses. With
   `pinned_memory_mode="torch"`, these blocks are also no longer rounded up to a power of two; smaller blocks are
   pinned as before. A warning names `/sys/kernel/mm/transparent_hugepage/enabled` when blocks land on small pages.
+
+### Deprecated
+
+- `memory_stats` as a `{bytes: ms}` dict in `Strategy.compute`. From v0.7.0 strategies receive a
+  `MemoryTransferInterpolator`; built-in strategies already accept both, and custom strategies can with
+  `as_interpolator(memory_stats)`. Under CPU-ANS planning, custom strategies still receive the dict, with a
+  `DeprecationWarning`. Will be removed in v0.7.0.
 
 ### Removed
 

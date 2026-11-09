@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from flextensor.collectors import LayerStatistics, TensorStatistics  # noqa: TC001
+from flextensor.memory_transfer_interpolator import TransferStats  # noqa: TC001
 from flextensor.strategy.protocol import BlockStrategyData, StrategyComputeError, StrategyResult
 from flextensor.strategy.utils import compute_label_to_size_map
 
@@ -28,7 +29,7 @@ class UniqueBlockResidentStrategy:
     def compute(
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         _ = memory_stats

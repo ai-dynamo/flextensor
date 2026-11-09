@@ -56,6 +56,8 @@ COMPILE_CACHE_EXEMPT_FIELDS: Mapping[str, str] = {
     "cpu_ans_enabled": _RUNTIME,
     "ans_buffer_bytes": _RUNTIME,
     "ans_memory_accounting": _RUNTIME,
+    "cpu_ans_planning": _RUNTIME,
+    "cpu_ans_verify_plan": _RUNTIME,
     "num_blocks": _RUNTIME,
     "min_blocks": _RUNTIME,
     "max_gpu_mem_fraction": _RUNTIME,

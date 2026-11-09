@@ -14,7 +14,15 @@ from beartype.roar import BeartypeCallHintParamViolation
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from flextensor.compression.binding import AnsDecodeBinding, AnsEncodeBinding, ByteRange
-from flextensor.compression.codec import CHUNK_BYTES, Decoder, byte_equal, encode_block, validate_capacity
+from flextensor.compression.codec import (
+    ADMISSION_SLACK_BYTES,
+    CHUNK_BYTES,
+    Decoder,
+    byte_equal,
+    codec_gpu_bytes,
+    encode_block,
+    validate_capacity,
+)
 from flextensor.compression.nvcomp_ans import AnsLibrary
 
 if TYPE_CHECKING:
@@ -216,6 +224,47 @@ def test_encode_64_mib_bound_does_not_limit_decode(library: AnsLibrary, monkeypa
         assert byte_equal(source, decoder.restore("b", _admit))
     finally:
         decoder.close()
+
+
+@pytest.mark.parametrize("capacity", [2 << 20, 512 << 20], ids=["small-staging", "default-staging"])
+def test_codec_reserve_bounds_every_encode_and_decoder_allocation(capacity: int, library: AnsLibrary) -> None:
+    sizes = [(65 << 20) + 257, (3 << 20) + 1]
+    reserve = codec_gpu_bytes(library, capacity, sizes)
+    generator = torch.Generator().manual_seed(0)
+    stream = torch.cuda.Stream(device="cuda:0")
+    admitted: list[int] = []
+
+    def admit(size: int) -> None:
+        admitted.append(size + ADMISSION_SLACK_BYTES)
+
+    def peak_above(base: int) -> int:
+        torch.cuda.synchronize()
+        return torch.cuda.max_memory_allocated() - base
+
+    blocks = {}
+    encode_peaks = []
+    for index, size in enumerate(sizes):
+        weights = (torch.randn(size, generator=generator) * 0.05).to(torch.float8_e4m3fn).view(torch.uint8)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        blocks[f"b{index}"] = (encode_block(weights.pin_memory(), library, stream, capacity, admit, _admit), size)
+        encode_peaks.append(peak_above(base))
+    targets = {
+        label: (candidate, torch.empty(size, dtype=torch.uint8, device=stream.device))
+        for label, (candidate, size) in blocks.items()
+    }
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    decoder = Decoder(library, stream, targets, capacity, admit)
+    try:
+        decode_peak = peak_above(base)
+        assert decoder.gpu_bytes + ADMISSION_SLACK_BYTES <= reserve
+    finally:
+        decoder.close()
+    assert max(admitted) <= reserve
+    assert max(*encode_peaks, decode_peak) <= reserve
 
 
 def test_incompressible_block_does_not_survive_and_small_capacity_fails_early(library: AnsLibrary) -> None:

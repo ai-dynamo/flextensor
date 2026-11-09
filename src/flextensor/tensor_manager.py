@@ -26,7 +26,9 @@ from flextensor.collectors import (
 from flextensor.config import BLOCK_TRANSFER_MODES, OffloadTimingMode, PiecewisePrefetchMode, ProfileMode
 from flextensor.core.transfer import TransferStreamSynchronizationError
 from flextensor.gpu_budget import (
+    MIN_GPU_BUDGET_BYTES,
     CUDAMemorySnapshot,
+    ans_codec_reserve_bytes,
     reserve_strategy_invisible_gpu_budget,
     resolve_gpu_budget,
 )
@@ -254,6 +256,11 @@ def compute_layer_statistics(
     return layers_stats
 
 
+def _validate_cpu_ans_planning(planning: bool, verify_plan: bool) -> None:
+    if verify_plan and not planning:
+        raise ValueError("cpu_ans_verify_plan requires cpu_ans_planning=True")
+
+
 if TYPE_CHECKING:
     # Keep the structural contract visible near the concrete implementation.
     _TENSOR_MANAGER_PROTOCOL: type[_TensorManagerProtocol]
@@ -281,6 +288,8 @@ class TensorManager:
         cpu_ans_enabled: bool = False,
         ans_buffer_bytes: int = 512 << 20,
         ans_memory_accounting: bool = False,
+        cpu_ans_planning: bool = True,
+        cpu_ans_verify_plan: bool = False,
         _direct_mode: bool = True,
         _use_trace_tensor: bool = False,
         _rearrange_transfers: bool = False,
@@ -356,6 +365,11 @@ class TensorManager:
             ans_buffer_bytes: Maximum compressed GPU staging bytes, shared by the loader.
             ans_memory_accounting: Check codec allocations against remaining configured GPU headroom.
                 Defaults to False; physical-memory checks and actual memory reporting always remain active.
+            cpu_ans_planning: Plan offloading with the predicted CPU-ANS retrieval cost and decide
+                ANS or raw per block from it, instead of timing every block. Defaults to True; inert
+                without ``cpu_ans_enabled``. A testing switch that may be removed.
+            cpu_ans_verify_plan: Also measure every planned block's exact ratio and log how the
+                plan's decisions and retrieval times differ. Requires ``cpu_ans_planning``.
             _direct_mode: Internal — runtime family. ``True`` (default) uses the
                 model-patching runtime across warmup/profile/inference; ``False``
                 uses the indirect ``TorchFunctionMode`` runtime (requires
@@ -406,10 +420,14 @@ class TensorManager:
             raise ValueError("CPU-ANS requires pinned block transfers")
         if cpu_ans_enabled and pinned_memory_mode != "host_register":
             raise ValueError("CPU-ANS requires pinned_memory_mode='host_register'")
+        _validate_cpu_ans_planning(cpu_ans_planning, cpu_ans_verify_plan)
         self.cpu_ans_enabled = cpu_ans_enabled
         self.ans_buffer_bytes = ans_buffer_bytes
         self.ans_memory_accounting = ans_memory_accounting
         self._ans_memory_accounting_warned = False
+        self.cpu_ans_planning = cpu_ans_enabled and cpu_ans_planning
+        self.cpu_ans_verify_plan = cpu_ans_verify_plan
+        self._reset_ans_planning()
         self._ans_replan_available = False
         self.host_pinner: HostPinner = make_host_pinner(pinned_memory, pinned_memory_mode)
         if cpu_ans_enabled and self.host_pinner.registry is None:
@@ -733,7 +751,17 @@ class TensorManager:
         # entries themselves are replaced by ``preprocess_model``.
         if isinstance(self.tensors_map, types.MappingProxyType):
             self.tensors_map = dict(self.tensors_map)
+        # Ratios are keyed by the previous model's tensor ids, and its plan names its blocks.
+        # Replan assigns ``self.model`` directly, so it keeps the measured inputs.
+        self._reset_ans_planning()
         self.build_parameters_mapping(self.model)
+
+    def _reset_ans_planning(self) -> None:
+        self._ans_planning_inputs: Any = None
+        self._ans_plan: dict[str, bool] | None = None
+        # True once this cycle computed a strategy; a restored saved state carries no plan.
+        self._ans_strategy_computed = False
+        self._ans_plan_verified = False
 
     @property
     def state_restored_from_profile(self) -> bool:
@@ -1397,7 +1425,7 @@ class TensorManager:
                     self.min_compute_transfer_gap,
                 )
                 allocation_ordered = create_allocation_ordered(label_to_block_id, self.stats)
-                self.load_strategy = remap_strategy(self.load_strategy, remapped_layers)
+                self._remap_transfer_labels(remapped_layers)
                 label_to_size_map = compute_label_to_size_map(self.stats, self.load_strategy)
 
         block_controller = RawBlockController(
@@ -1446,6 +1474,12 @@ class TensorManager:
             raise
         block_controller.commit_construction()
 
+    def _remap_transfer_labels(self, remapped_layers: dict[str, str]) -> None:
+        """Rename moved transfers in the load strategy and in the CPU-ANS plan, which names the same blocks."""
+        self.load_strategy = remap_strategy(self.load_strategy, remapped_layers)
+        if getattr(self, "_ans_plan", None):
+            self._ans_plan = remap_strategy(self._ans_plan, remapped_layers)
+
     def _configure_cpu_ans(self, controller: Any, data: LoaderInputData) -> None:
         if not getattr(self, "cpu_ans_enabled", False):
             if self.load_from_shm and data.ans_block_descriptors:
@@ -1478,13 +1512,15 @@ class TensorManager:
             if not self.ans_memory_accounting:
                 if not self._ans_memory_accounting_warned:
                     logger.warning(
-                        "ans_memory_accounting=False: total FlexTensor GPU usage may exceed the GPU budget "
-                        "(max_gpu_mem_fraction when set). Physical-memory checks and actual codec-memory reporting "
-                        "remain enabled. Set ans_memory_accounting=True to enforce the remaining codec budget."
+                        "ans_memory_accounting=False: CPU-ANS codec allocations are not checked against the GPU "
+                        "budget (max_gpu_mem_fraction when set); the strategy budget reserves their worst-case "
+                        "footprint. Physical-memory checks and actual codec-memory reporting remain enabled. "
+                        "Set ans_memory_accounting=True to keep a block raw if its codec allocation does not fit."
                     )
                     self._ans_memory_accounting_warned = True
                 budget = None
         future_resident = sum(future_storages.values())
+        plan = self._ans_block_plan(controller, data)
         controller.ans_transfer = CpuAnsTransfer(
             controller,
             self.ans_buffer_bytes,
@@ -1492,7 +1528,51 @@ class TensorManager:
             follower=self.load_from_shm,
             descriptors=data.ans_block_descriptors if self.load_from_shm else None,
             future_resident_bytes=future_resident,
+            plan=plan,
         )
+
+    def _ans_block_plan(self, controller: Any, data: LoaderInputData) -> dict[str, bool] | None:
+        """The planned CPU-ANS decision per label; ``None`` lets the runtime time every block."""
+        if self.load_from_shm:
+            return None
+        if data.ans_plan is not None:
+            return data.ans_plan
+        plan = getattr(self, "_ans_plan", None)
+        if plan is None and not getattr(self, "_ans_strategy_computed", True):
+            plan = self._plan_restored_blocks(controller)
+        return plan
+
+    def _plan_restored_blocks(self, controller: Any) -> dict[str, bool] | None:
+        """Plan CPU-ANS for blocks packed from a saved state, which carries no plan.
+
+        Without ``cpu_ans_planning``, a transfer curve, or if measuring fails, the runtime
+        times every block instead.
+        """
+        if not getattr(self, "cpu_ans_planning", False) or not self.memory_transfer_stats:
+            return None
+        from flextensor.compression.planning import SKIP_PLANNING_HINT, plan_packed_blocks
+        from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
+
+        blocks = {}
+        for label in controller.label_to_tensor_views_map:
+            block = controller.block_map_cpu[label]
+            blocks[label] = block if isinstance(block, torch.Tensor) else block._require_block()  # noqa: SLF001
+        try:
+            plans = plan_packed_blocks(
+                blocks,
+                MemoryTransferInterpolator(self.memory_transfer_stats),
+                self.device_gpu,
+                self.ans_buffer_bytes,
+                verify=getattr(self, "cpu_ans_verify_plan", False),
+            )
+        except (RuntimeError, ValueError) as error:
+            logger.warning(
+                "CPU-ANS planning unavailable for restored blocks, timing every block instead: %s. %s",
+                error,
+                SKIP_PLANNING_HINT,
+            )
+            return None
+        return {label: plan.use_ans for label, plan in plans.items()}
 
     def _make_offload_timing_collector(self) -> OffloadTimingCollector:
         """Return an offload timing collector (disabled no-op when timing is off)."""
@@ -1592,7 +1672,7 @@ class TensorManager:
                     self.min_compute_transfer_gap,
                 )
                 allocation_ordered = create_allocation_ordered(label_to_block_id, self.stats)
-                self.load_strategy = remap_strategy(self.load_strategy, remapped_layers)
+                self._remap_transfer_labels(remapped_layers)
 
         block_name_fn = self._make_shm_block_name_fn()
 
@@ -1826,8 +1906,9 @@ class TensorManager:
                 max_gpu_mem_bytes / 1024**2,
                 budget_reservation.effective_budget / 1024**2,
             )
-        strategy_gpu_budget = budget_reservation.effective_budget
-        result = self.tensor_manager_load_strategy.compute(self.stats, memory_stats, strategy_gpu_budget)
+        strategy_gpu_budget = self._reserve_ans_codec(budget_reservation.effective_budget)
+        result = self._planning_strategy(memory_stats).compute(self.stats, memory_stats, strategy_gpu_budget)
+        self._record_ans_plan(result)
         load_strategy = remove_layers_compound(result.strategy_map, self.stats, self.remove_layers_operations)
         if shared_bytes and self._max_gpu_mem_fraction is not None and result.block_data is not None:
             self._validate_shared_plan_budget(
@@ -1867,6 +1948,68 @@ class TensorManager:
             )
 
         self._create_loader(loader_data, prepare_state=True, release_tensor_memory=release_tensor_memory)
+
+    def _reserve_ans_codec(self, budget: int | None) -> int | None:
+        """``budget`` less the CPU-ANS codec reserve, so codec allocations fit what the strategy leaves."""
+        if not self.cpu_ans_enabled or budget is None:
+            return budget
+        codec_bytes = ans_codec_reserve_bytes(self.ans_buffer_bytes, self.stats)
+        if budget - codec_bytes < MIN_GPU_BUDGET_BYTES:
+            raise RuntimeError(
+                "Insufficient strategy GPU budget after reserving CPU-ANS codec memory: "
+                f"budget={budget} bytes, ans_codec_bytes={codec_bytes} bytes, "
+                f"minimum_required={MIN_GPU_BUDGET_BYTES} bytes"
+            )
+        logger.info("CPU-ANS codec reserve: %d bytes; strategy budget %d bytes", codec_bytes, budget - codec_bytes)
+        return budget - codec_bytes
+
+    def _planning_strategy(self, memory_stats: dict[int, float] | None) -> Any:
+        """The load strategy, wrapped to plan with CPU-ANS cost when ``cpu_ans_planning`` is on.
+
+        Decode calibration and ratio sampling run once and are reused by a re-plan. If they
+        fail, planning stays raw and the runtime times every block as without planning.
+        """
+        strategy = self.tensor_manager_load_strategy
+        if not getattr(self, "cpu_ans_planning", False) or not memory_stats or self.load_from_shm:
+            return strategy
+        from flextensor.compression.planning import SKIP_PLANNING_HINT, measure_planning_inputs
+        from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
+        from flextensor.strategy.cpu_ans import AnsPlannedStrategy
+
+        if self._ans_planning_inputs is None:
+            layers = {tensor.tensor_id: layer.label for layer in self.stats for tensor in layer.tensors}
+            tensors = {tensor_id: self.tensors_map[tensor_id] for tensor_id in layers}
+            try:
+                self._ans_planning_inputs = measure_planning_inputs(
+                    tensors, layers, MemoryTransferInterpolator(memory_stats), self.device_gpu, self.ans_buffer_bytes
+                )
+            except (RuntimeError, ValueError) as error:
+                logger.warning(
+                    "CPU-ANS planning unavailable, timing every block instead: %s. %s", error, SKIP_PLANNING_HINT
+                )
+                return strategy
+        inputs = self._ans_planning_inputs
+        return AnsPlannedStrategy(strategy, decode=inputs.decode, ratios=inputs.ratios)
+
+    def _record_ans_plan(self, result: Any) -> None:
+        from flextensor.strategy.cpu_ans import AnsStrategyResult
+
+        self._ans_strategy_computed = True
+        self._ans_plan = None
+        if not isinstance(result, AnsStrategyResult) or result.cost is None:
+            return
+        self._ans_plan = {label: plan.use_ans for label, plan in result.ans_plan.items()}
+        # A re-plan's tensors_map may already point into loader slots, so only the first plan is checked.
+        if getattr(self, "cpu_ans_verify_plan", False) and not self._ans_plan_verified:
+            self._ans_plan_verified = True
+            from flextensor.compression.planning import measure_plan_ratios
+            from flextensor.strategy.cpu_ans import verify_plan
+
+            blocks = {
+                label: {tensor.tensor_id: self.tensors_map[tensor.tensor_id] for tensor in result.strategy_map[label]}
+                for label in result.ans_plan
+            }
+            verify_plan(result, measure_plan_ratios(blocks, self.device_gpu))
 
     def _validate_shared_plan_budget(
         self,

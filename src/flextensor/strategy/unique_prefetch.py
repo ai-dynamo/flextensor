@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass
 
 from flextensor.collectors import LayerStatistics, TensorStatistics  # noqa: TC001
-from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
+from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator, TransferStats, as_interpolator
 from flextensor.strategy.protocol import BlockStrategyData, StrategyComputeError, StrategyResult
 from flextensor.strategy.unique_resident import UniqueBlockResidentStrategy
 from flextensor.strategy.utils import compute_label_to_size_map, validate_memory_params
@@ -42,6 +42,7 @@ class FillSimulation:
 def _transfer_ms(
     tensors: list[TensorStatistics],
     interpolator: MemoryTransferInterpolator | None,
+    label: str,
     *,
     require_positive: bool = False,
 ) -> float:
@@ -51,7 +52,9 @@ def _transfer_ms(
         if tensor.size_bytes <= 0:
             continue
         duration = (
-            tensor.load_time_ms if interpolator is None else float(interpolator.bytes_to_duration(tensor.size_bytes))
+            tensor.load_time_ms
+            if interpolator is None
+            else float(interpolator.bytes_to_duration(tensor.size_bytes, label=label))
         )
         if require_positive and (not math.isfinite(duration) or duration <= 0):
             raise StrategyComputeError(
@@ -127,7 +130,7 @@ class UniqueBlockPrefetchStrategy(UniqueBlockResidentStrategy):
     def compute(
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         if not layer_stats:
@@ -142,7 +145,7 @@ class UniqueBlockPrefetchStrategy(UniqueBlockResidentStrategy):
                 ),
             )
 
-        interpolator = MemoryTransferInterpolator(memory_stats) if memory_stats else None
+        interpolator = as_interpolator(memory_stats) if memory_stats else None
         threshold_bytes = int(self.threshold_mb * 1024 * 1024)
 
         resident_bytes = 0
@@ -163,7 +166,9 @@ class UniqueBlockPrefetchStrategy(UniqueBlockResidentStrategy):
                     schedule_label=layer_stats[index - 1].label,
                     tensors=packed,
                     size_bytes=size_bytes,
-                    transfer_ms=_transfer_ms(packed, interpolator, require_positive=self.max_stall_ms is not None),
+                    transfer_ms=_transfer_ms(
+                        packed, interpolator, layer.label, require_positive=self.max_stall_ms is not None
+                    ),
                 )
             )
 

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping  # noqa: TC003 - beartype resolves annotations at runtime.
+
 import torch  # noqa: TC002 - beartype resolves annotations at runtime.
 from vllm.logger import init_logger
 
@@ -94,6 +96,7 @@ def build_conservative_state(
     *,
     memory_stats: dict[int, float],
     external_gpu_resident_bytes: int = 0,
+    tensors: Mapping[int, torch.Tensor] | None = None,
 ) -> TensorManagerState:
     try:
         return _shared_build_conservative_state(
@@ -103,6 +106,7 @@ def build_conservative_state(
             memory_stats=memory_stats,
             logger=LOGGER,
             external_gpu_resident_bytes=external_gpu_resident_bytes,
+            tensors=tensors,
         )
     except OffloadStateBuildError as error:
         raise _translate_build_error(error) from error

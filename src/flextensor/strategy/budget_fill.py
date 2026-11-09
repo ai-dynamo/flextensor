@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from flextensor.collectors import LayerStatistics, TensorStatistics  # noqa: TC001
-from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
+from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator, TransferStats, as_interpolator
 from flextensor.strategy.assignment import AssignmentStrategy, StrictRoundRobinAssignment
 from flextensor.strategy.protocol import BlockStrategyData, StrategyComputeError, StrategyResult
 from flextensor.strategy.utils import (
@@ -60,9 +60,10 @@ class _Candidate:
 def _transfer_ms(
     tensor: TensorStatistics,
     interpolator: MemoryTransferInterpolator | None,
+    label: str,
 ) -> float:
     if interpolator is not None:
-        return float(interpolator.bytes_to_duration(tensor.size_bytes))
+        return float(interpolator.bytes_to_duration(tensor.size_bytes, label=label))
     return float(tensor.load_time_ms)
 
 
@@ -83,7 +84,7 @@ def _rank_candidates(
         for tensor in layer.tensors:
             if tensor.size_bytes <= threshold_bytes:
                 continue
-            transfer_ms = _transfer_ms(tensor, interpolator)
+            transfer_ms = _transfer_ms(tensor, interpolator, layer.label)
             fits = transfer_ms <= window_ms
             candidate = _Candidate(
                 layer_index=index,
@@ -376,7 +377,7 @@ class BudgetFillGreedyStrategy:
     def compute(  # noqa: C901
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """Select a minimal ranked offload prefix that meets ``max_gpu_mem_bytes``."""
@@ -387,7 +388,7 @@ class BudgetFillGreedyStrategy:
 
         interpolator: MemoryTransferInterpolator | None = None
         if memory_stats:
-            interpolator = MemoryTransferInterpolator(memory_stats)
+            interpolator = as_interpolator(memory_stats)
 
         candidates = _rank_candidates(
             layer_stats,
@@ -541,7 +542,7 @@ class BudgetFillTensorDEStrategy:
     def compute(  # noqa: C901
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """Optimize a binary offload mask under ``max_gpu_mem_bytes`` via DE."""
@@ -557,7 +558,7 @@ class BudgetFillTensorDEStrategy:
 
         interpolator: MemoryTransferInterpolator | None = None
         if memory_stats:
-            interpolator = MemoryTransferInterpolator(memory_stats)
+            interpolator = as_interpolator(memory_stats)
 
         candidates = _rank_candidates(
             layer_stats,
@@ -814,7 +815,7 @@ class BudgetFillLayerDEStrategy:
     def compute(  # noqa: C901
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """Optimize per-layer offload fractions under ``max_gpu_mem_bytes`` via DE."""
@@ -830,7 +831,7 @@ class BudgetFillLayerDEStrategy:
 
         interpolator: MemoryTransferInterpolator | None = None
         if memory_stats:
-            interpolator = MemoryTransferInterpolator(memory_stats)
+            interpolator = as_interpolator(memory_stats)
 
         candidates = _rank_candidates(
             layer_stats,
@@ -1100,7 +1101,7 @@ class BudgetFillStrategy:
     def compute(
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """Run greedy, then optional scipy solvers; keep the best feasible plan."""

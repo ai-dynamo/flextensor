@@ -349,6 +349,18 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
                 LOGGER.warning("saved profile is incompatible; using conservative statistics: %s", exc)
         host_pinner = make_host_pinner(True, config.pinned_memory_mode) if config.pinned_memory else None
         memory_stats = benchmark_memory_transfers(scan_result.layer_stats, resolved_device, host_pinner=host_pinner)
+        tensors = None
+        if config.cpu_ans_enabled and config.cpu_ans_planning:
+            # Scan tensor ids are the identities of the model's parameters and buffers.
+            by_id: dict[int, torch.Tensor] = {
+                id(tensor): tensor for _name, tensor in model.named_parameters(remove_duplicate=False)
+            }
+            by_id.update((id(tensor), tensor) for _name, tensor in model.named_buffers(remove_duplicate=False))
+            tensors = {
+                tensor.tensor_id: by_id[tensor.tensor_id]
+                for layer in scan_result.layer_stats
+                for tensor in layer.tensors
+            }
         self._state_built = True
         self._live_units.clear()
         return state_builder.build_conservative_state(
@@ -357,6 +369,7 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
             resolved_device,
             memory_stats=memory_stats,
             external_gpu_resident_bytes=external_bytes,
+            tensors=tensors,
         )
 
     def takeover(

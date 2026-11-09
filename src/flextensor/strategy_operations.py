@@ -8,9 +8,11 @@ and performing compound operations on strategy maps.
 """
 
 import operator
-from typing import Any
+from typing import Any, TypeVar
 
 from flextensor.collectors import LayerStatistics, TensorStatistics
+
+_V = TypeVar("_V")
 
 
 def get_layers_by_position(
@@ -798,15 +800,15 @@ def find_transfers_for_preload(
 
 
 def remap_strategy(
-    strategy_map: dict[str, list[TensorStatistics]] | None,
+    strategy_map: dict[str, _V] | None,
     key_remap: dict[str, str],
-) -> dict[str, list[TensorStatistics]]:
+) -> dict[str, _V]:
     """
     Remap keys in a strategy map using a provided key mapping dictionary.
 
     This function creates a new strategy map where the keys are remapped according to
     the provided key_remap dictionary. Keys that don't exist in the remap dictionary
-    are kept unchanged.
+    are kept unchanged. Any per-label map, such as a CPU-ANS plan, remaps the same way.
 
     Args:
         strategy_map: Dictionary mapping layer names to lists of TensorStatistics
@@ -823,7 +825,7 @@ def remap_strategy(
     if strategy_map is None or not strategy_map:
         return {} if strategy_map is None else strategy_map.copy()
 
-    remapped_strategy = {}
+    remapped_strategy: dict[str, _V] = {}
     for old_key, tensor_stats in strategy_map.items():
         remapped_strategy[old_key] = tensor_stats
 

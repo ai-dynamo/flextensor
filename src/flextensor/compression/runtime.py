@@ -10,7 +10,7 @@ import math
 import mmap
 import shutil
 from collections import Counter
-from collections.abc import Callable  # noqa: TC003
+from collections.abc import Callable, Mapping  # noqa: TC003
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -190,7 +190,9 @@ class CpuAnsTransfer:
         follower: bool = False,
         descriptors: dict[str, dict[str, Any]] | None = None,
         future_resident_bytes: int = 0,
+        plan: Mapping[str, bool] | None = None,
     ) -> None:
+        """``plan`` fixes ANS (``True``) or raw (``False``) per label; unplanned labels are timed."""
         if controller.host_pinner.registry is None:
             raise ValueError("CPU-ANS requires pinned_memory_mode='host_register' with a host pin registry")
         self.controller = controller
@@ -199,6 +201,7 @@ class CpuAnsTransfer:
         self.future_resident_bytes = future_resident_bytes
         self.follower = follower
         self.descriptors = descriptors or {}
+        self.plan = dict(plan or {})
         if follower and any(item["buffer_bytes"] != capacity for item in self.descriptors.values()):
             raise ValueError("CPU-ANS SHM requires the creator's ans_buffer_bytes")
         self.blocks: dict[str, EncodedBlock] = {}
@@ -274,6 +277,11 @@ class CpuAnsTransfer:
     def _candidate(self, label: str) -> EncodedBlock | None:
         if self.library is None or self.stream is None:
             raise RuntimeError("ANS codec is not initialized")
+        planned = self.plan.get(label)
+        if planned is False:
+            self._rejections["plan"] += 1
+            LOGGER.info("CPU-ANS block=%s decision=raw reason=plan", label)
+            return None
         source, output = self._raw(label), self.controller.gpu_block_view_map[label]
         candidate = encode_block(
             source,
@@ -295,6 +303,9 @@ class CpuAnsTransfer:
             if not byte_equal(restored, source):
                 raise RuntimeError(f"CPU-ANS byte-exact verification failed for {label}")
             del restored
+            if planned:
+                LOGGER.info("CPU-ANS block=%s decision=ans reason=plan", label)
+                return candidate
             raw_ms = measure(lambda: output.copy_(source, non_blocking=True), self.stream)
             ans_ms = measure(lambda: trial.enqueue(label), self.stream)
             trial.check()
@@ -453,7 +464,7 @@ class CpuAnsTransfer:
         if not self.follower and self.layouts and not self.blocks:
             LOGGER.warning(
                 "CPU-ANS selected no compressed blocks device=%s compressed_blocks=0/%d "
-                "not-smaller=%d not-faster=%d invalid-timing=%d memory=%d; continuing raw offloading. "
+                "not-smaller=%d not-faster=%d invalid-timing=%d memory=%d plan=%d; continuing raw offloading. "
                 "Set cpu_ans_enabled=False or FT_CPU_ANS_ENABLED=false to skip calibration on future loader builds. "
                 "Enable INFO logging for flextensor.compression for per-block details.",
                 stream.device,
@@ -462,6 +473,7 @@ class CpuAnsTransfer:
                 self._rejections["not-faster"],
                 self._rejections["invalid-timing"],
                 self._rejections["memory"],
+                self._rejections["plan"],
             )
 
     @contextmanager

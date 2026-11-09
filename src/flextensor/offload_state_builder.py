@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import math
 from collections import Counter
+from collections.abc import Mapping  # noqa: TC003 - beartype resolves annotations at runtime.
 from dataclasses import replace
 from typing import cast
 
@@ -16,7 +17,7 @@ import torch
 
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.config import OFFLOAD_TRANSFER_MODES, OffloadConfig, resolve_load_strategy
-from flextensor.gpu_budget import CUDAMemorySnapshot
+from flextensor.gpu_budget import CUDAMemorySnapshot, ans_codec_reserve_bytes
 from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
 from flextensor.model_offload_scan import LoadedModelScan  # noqa: TC001 - beartype resolves annotations at runtime.
 from flextensor.state_handler import TensorManagerState
@@ -293,6 +294,12 @@ def _compute_strategy_result(  # noqa: C901 - validates one strategy result.
             strategy_name=strategy_name,
         )
     normalized_result = StrategyResult(strategy_map=normalized_strategy, block_data=block_data)
+    from flextensor.strategy.cpu_ans import AnsStrategyResult
+
+    if isinstance(result, AnsStrategyResult):
+        normalized_result = AnsStrategyResult(
+            strategy_map=normalized_strategy, block_data=block_data, cost=result.cost, ans_plan=result.ans_plan
+        )
     try:
         score = evaluate_strategy_result(
             normalized_result,
@@ -314,6 +321,62 @@ def _compute_strategy_result(  # noqa: C901 - validates one strategy result.
     return normalized_result, selected_ids
 
 
+def _ans_planning_strategy(
+    strategy: Strategy,
+    layer_stats: list[LayerStatistics],
+    memory_stats: dict[int, float],
+    tensors: Mapping[int, torch.Tensor],
+    config: OffloadConfig,
+    device_gpu: torch.device,
+    log: logging.Logger,
+) -> Strategy:
+    """``strategy`` planning with CPU-ANS cost; unchanged if calibration or sampling fails."""
+    from flextensor.compression.planning import SKIP_PLANNING_HINT, measure_planning_inputs
+    from flextensor.strategy.cpu_ans import AnsPlannedStrategy
+
+    layers = {tensor.tensor_id: layer.label for layer in layer_stats for tensor in layer.tensors}
+    try:
+        inputs = measure_planning_inputs(
+            {tensor_id: tensors[tensor_id] for tensor_id in layers},
+            layers,
+            MemoryTransferInterpolator(memory_stats),
+            device_gpu,
+            config.ans_buffer_bytes,
+        )
+    except (RuntimeError, ValueError) as error:
+        log.warning("CPU-ANS planning unavailable, timing every block instead: %s. %s", error, SKIP_PLANNING_HINT)
+        return strategy
+    return AnsPlannedStrategy(strategy, decode=inputs.decode, ratios=inputs.ratios)
+
+
+def _ans_codec_reserve(config: OffloadConfig, layer_stats: list[LayerStatistics]) -> int:
+    try:
+        return ans_codec_reserve_bytes(config.ans_buffer_bytes, layer_stats)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise OffloadStateBuildError(f"CPU-ANS codec footprint unavailable: {error}") from error
+
+
+def _ans_plan(
+    result: StrategyResult,
+    tensors: Mapping[int, torch.Tensor],
+    config: OffloadConfig,
+    device_gpu: torch.device,
+) -> dict[str, bool]:
+    from flextensor.strategy.cpu_ans import AnsStrategyResult, verify_plan
+
+    if not isinstance(result, AnsStrategyResult) or result.cost is None:
+        return {}
+    if config.cpu_ans_verify_plan:
+        from flextensor.compression.planning import measure_plan_ratios
+
+        blocks = {
+            label: {tensor.tensor_id: tensors[tensor.tensor_id] for tensor in result.strategy_map[label]}
+            for label in result.ans_plan
+        }
+        verify_plan(result, measure_plan_ratios(blocks, device_gpu))
+    return {label: plan.use_ans for label, plan in result.ans_plan.items()}
+
+
 # ruff: ignore[noqa-comments] - compatibility with the pre-commit Ruff version.
 def build_conservative_state(  # noqa: C901 - validates and materializes one strategy result.
     scan_result: LoadedModelScan,
@@ -323,7 +386,9 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
     memory_stats: dict[int, float],
     logger: logging.Logger | None = None,
     external_gpu_resident_bytes: int = 0,
+    tensors: Mapping[int, torch.Tensor] | None = None,
 ) -> TensorManagerState:
+    """``tensors`` (the live candidates by ``tensor_id``) enable ``config.cpu_ans_planning``."""
     loader_type = config.transfer_mode
     if type(external_gpu_resident_bytes) is not int or external_gpu_resident_bytes < 0:
         raise OffloadStateBuildError(
@@ -369,6 +434,12 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
                 )
             canonical_by_id[statistic.tensor_id] = statistic
 
+    strategy = resolve_load_strategy(config)
+    strategy_name = type(strategy).__name__
+    ans_tensors = tensors if config.cpu_ans_enabled and config.cpu_ans_planning else None
+    if ans_tensors is not None:
+        # Before the snapshot: the codec, kernels and calibration keep GPU memory the budget must not count.
+        strategy = _ans_planning_strategy(strategy, layer_stats, memory_stats, ans_tensors, config, device_gpu, log)
     snapshot = CUDAMemorySnapshot.capture(device_gpu)
     target_device = device_gpu
     current_gpu_storage = {
@@ -397,23 +468,24 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
         max(0, storage_by_tensor_id[tensor_id].nbytes - statistic.size_bytes)
         for tensor_id, statistic in canonical_by_id.items()
     )
-    strategy_budget = whole_model_budget - resident_bytes - candidate_padding_bytes
+    # The stored budget keeps the codec reserve, so the runtime's CPU-ANS headroom is what the strategy left.
+    codec_bytes = _ans_codec_reserve(config, layer_stats) if config.cpu_ans_enabled else 0
+    strategy_budget = whole_model_budget - resident_bytes - candidate_padding_bytes - codec_bytes
     log.info(
         "FlexTensor storage reservation: whole_model_budget_bytes=%d permanent_resident_bytes=%d "
-        "candidate_padding_bytes=%d strategy_budget_bytes=%d",
+        "candidate_padding_bytes=%d ans_codec_bytes=%d strategy_budget_bytes=%d",
         whole_model_budget,
         resident_bytes,
         candidate_padding_bytes,
+        codec_bytes,
         strategy_budget,
     )
-    strategy = resolve_load_strategy(config)
-    strategy_name = type(strategy).__name__
     if strategy_budget < 0:
         raise OffloadStateBuildError(
             "conservative state resident tensors exceed GPU budget: "
-            f"required={resident_bytes + candidate_padding_bytes} available={whole_model_budget} "
+            f"required={resident_bytes + candidate_padding_bytes + codec_bytes} available={whole_model_budget} "
             f"permanent_resident_bytes={resident_bytes} candidate_padding_bytes={candidate_padding_bytes} "
-            f"strategy={strategy_name} external={external_gpu_resident_bytes}"
+            f"ans_codec_bytes={codec_bytes} strategy={strategy_name} external={external_gpu_resident_bytes}"
         )
 
     normalized_result, selected_ids = _compute_strategy_result(
@@ -424,6 +496,7 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
         loader_type=loader_type,
         canonical_by_id=canonical_by_id,
     )
+    ans_plan = None if ans_tensors is None else _ans_plan(normalized_result, ans_tensors, config, device_gpu)
     normalized_strategy = normalized_result.strategy_map
     block_data = normalized_result.block_data
 
@@ -478,12 +551,12 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
     managed_gpu_resident_bytes = sum(managed_gpu_resident_storage.values())
     if (
         loader_type == "raw_block_transfer"
-        and managed_gpu_resident_bytes + sum(block_sizes.values()) > whole_model_budget
+        and managed_gpu_resident_bytes + sum(block_sizes.values()) + codec_bytes > whole_model_budget
     ):
         raise OffloadStateBuildError(
             "conservative raw state exceeds storage budget: "
             f"resident_bytes={managed_gpu_resident_bytes} slot_bytes={sum(block_sizes.values())} "
-            f"budget_bytes={whole_model_budget}"
+            f"ans_codec_bytes={codec_bytes} budget_bytes={whole_model_budget}"
         )
     log.info(
         "FlexTensor GPU budget resolved: whole_model_budget_bytes=%d managed_gpu_resident_bytes=%d",
@@ -509,4 +582,5 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
         gpu_tensors_names=gpu_tensors_names,
         shm_block_name_map=None,
         gpu_budget_bytes=whole_model_budget,
+        ans_plan=ans_plan,
     )

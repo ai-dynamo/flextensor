@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from flextensor.collectors import LayerStatistics, TensorStatistics
+from flextensor.memory_transfer_interpolator import TransferStats
 
 # =============================================================================
 # Exceptions
@@ -93,6 +94,12 @@ class Strategy(Protocol):
     ) -> StrategyResult:
         """Compute offload strategy.
 
+        .. deprecated:: v0.6.0
+            ``memory_stats`` as a dict is deprecated and will be removed in v0.7.0; strategies will
+            receive a ``MemoryTransferInterpolator`` instead. Built-in strategies already accept both;
+            custom strategies can do the same with
+            ``flextensor.memory_transfer_interpolator.as_interpolator(memory_stats)``.
+
         Args:
             layer_stats: Per-trap statistics containing tensor info and durations.
             memory_stats: Optional dict mapping tensor size (bytes) to transfer time (ms).
@@ -104,3 +111,15 @@ class Strategy(Protocol):
             StrategyResult containing strategy_map and optional block_data.
         """
         ...
+
+
+@runtime_checkable
+class CurveStrategy(Protocol):
+    """A built-in strategy, whose ``memory_stats`` may also be an interpolator such as per-layer CPU-ANS curves."""
+
+    def compute(
+        self,
+        layer_stats: list[LayerStatistics],
+        memory_stats: TransferStats | None = None,
+        max_gpu_mem_bytes: int | None = None,
+    ) -> StrategyResult: ...

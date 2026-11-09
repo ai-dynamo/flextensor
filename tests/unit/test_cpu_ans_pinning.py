@@ -363,7 +363,8 @@ def _zero_selection_warning(total: int, rejections: dict[str, int]) -> str:
     return (
         f"CPU-ANS selected no compressed blocks device=cuda:0 compressed_blocks=0/{total} "
         f"not-smaller={rejections.get('not-smaller', 0)} not-faster={rejections.get('not-faster', 0)} "
-        f"invalid-timing={rejections.get('invalid-timing', 0)} memory={rejections.get('memory', 0)}; "
+        f"invalid-timing={rejections.get('invalid-timing', 0)} memory={rejections.get('memory', 0)} "
+        f"plan={rejections.get('plan', 0)}; "
         "continuing raw offloading. Set cpu_ans_enabled=False or FT_CPU_ANS_ENABLED=false to skip calibration "
         "on future loader builds. Enable INFO logging for flextensor.compression for per-block details."
     )

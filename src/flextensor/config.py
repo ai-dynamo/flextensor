@@ -220,7 +220,7 @@ class OffloadConfig(BaseModel):
     use ``strategy`` for models with shared weights."""
 
     cpu_ans_enabled: bool = Field(default=False)
-    """Experimental, opt-in lossless CPU-ANS for raw-selected blocks, only when strictly faster and smaller.
+    """Experimental, opt-in lossless CPU-ANS for offloaded blocks, only when strictly faster and smaller.
 
     Winners retain compressed CPU backing only. Requires the matching optional
     ``compression`` or ``compression-cu12`` extra, CUDA, a block transfer mode,
@@ -238,16 +238,34 @@ class OffloadConfig(BaseModel):
     """
 
     ans_memory_accounting: bool = Field(default=False)
-    """Apply the remaining configured GPU budget to CPU-ANS codec allocations.
+    """Check each CPU-ANS codec allocation against the GPU budget the plan left.
 
-    By default, codec memory is additional to the weight-placement budget. When a
-    GPU budget is bypassed, a warning explains that total FlexTensor GPU usage may
-    exceed it. No warning is emitted when neither a fraction nor an originating budget is set.
-    Physical-memory safety checks and actual codec-memory reporting always remain enabled.
-    ``True`` restores the existing leftover-headroom check; it does not reserve codec
-    memory during planning. Has no effect when ``cpu_ans_enabled=False``.
+    When a GPU budget applies, the strategy budget always reserves the codec's
+    worst-case GPU footprint before placing weights, so this is a safety check:
+    ``True`` keeps a block raw if its codec allocation would not fit. ``False`` skips
+    the check and warns once; no warning is emitted when neither a fraction nor an
+    originating budget is set. Physical-memory safety checks and actual codec-memory
+    reporting always remain enabled. Has no effect when ``cpu_ans_enabled=False``.
     Release and rebuild an active CPU-ANS manager to change this setting.
     Can also be set via ``FT_ANS_MEMORY_ACCOUNTING=on/off``.
+    Temporary: this setting will be removed in a future release.
+    """
+
+    cpu_ans_planning: bool = Field(default=True)
+    """Plan offloading with the predicted CPU-ANS retrieval cost (the default with CPU-ANS).
+
+    At startup, decode is calibrated on the model's weights and every weight's ratio is
+    sampled; the strategy plans on the cheaper of a raw copy and an ANS upload plus
+    decode, and each offloaded block is set to ANS or raw from its own ratio instead of
+    being timed. Has no effect when ``cpu_ans_enabled=False``.
+
+    Testing switch: ``False`` times every block instead, for comparison. It may be removed
+    in a future release. Set via ``FT_CPU_ANS_PLANNING``.
+    """
+
+    cpu_ans_verify_plan: bool = Field(default=False)
+    """Also measure every planned block's exact ratio and log how the plan differs
+    (requires ``cpu_ans_planning``). Set via ``FT_CPU_ANS_VERIFY_PLAN``.
     """
 
     num_blocks: int = Field(default=4, ge=2)
@@ -276,7 +294,8 @@ class OffloadConfig(BaseModel):
     When set, the strategy switches to *memory mode* and keeps peak GPU usage within this
     budget. At runtime, the fractional budget is capped by actual available GPU memory so
     the strategy never targets more than what is free. CPU-ANS codec allocations are
-    additional unless ``ans_memory_accounting=True``. When ``None``, the strategy operates
+    reserved inside it: the strategy plans weights on the fraction less the codec's
+    worst-case footprint. When ``None``, the strategy operates
     in *latency mode* with no explicit memory constraint. Defaults to ``None``.
     Can also be set via the ``FT_MAX_GPU_MEM_FRACTION`` env var.
     """
@@ -580,6 +599,8 @@ class OffloadConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_cpu_ans(self) -> Self:
+        if self.cpu_ans_verify_plan and not self.cpu_ans_planning:
+            raise ValueError("cpu_ans_verify_plan requires cpu_ans_planning=True")
         if not self.cpu_ans_enabled:
             return self
         if self.transfer_mode not in BLOCK_TRANSFER_MODES or not self.pinned_memory:

@@ -10,9 +10,12 @@ ANS means **Asymmetric Numeral Systems**, the lossless codec provided by nvCOMP.
 This path does **not** quantize, cast, or change model weights.
 
 It is an opt-in extension to the existing `OffloadManager` block loaders, not a
-separate planner or worker. The ordinary raw strategy still chooses which weights
-stay on GPU, which weights are offloaded, their block assignments, and the transfer
-schedule. CPU-ANS can replace only the retrieval of an already-selected raw block.
+separate worker. By default (`cpu_ans_planning=True`), the configured strategy plans
+on the predicted CPU-ANS retrieval cost, so which weights stay on GPU, their block
+assignments, and the transfer schedule can differ from raw-only offloading; see
+[Plan with the ANS cost](#plan-with-the-ans-cost). With `cpu_ans_planning=False`,
+the ordinary raw strategy decides placement and CPU-ANS replaces only the retrieval
+of an already-selected raw block.
 
 **Experimental:** CPU-ANS is an opt-in feature. Validation covers a limited set of
 hardware and software configurations; multi-GPU and full vLLM serving are not fully
@@ -74,7 +77,7 @@ config = ft.OffloadConfig(
     pinned_memory_mode="host_register",
     cpu_ans_enabled=True,
     ans_buffer_bytes=512 << 20,     # 512 MiB maximum compressed GPU staging.
-    ans_memory_accounting=False,   # Default: codec memory is additional to the weight budget.
+    ans_memory_accounting=False,   # Default: no runtime check; the budget already reserves the codec.
 )
 model = ft.offload(model, config=config)
 ```
@@ -91,6 +94,7 @@ export FT_CPU_ANS_ENABLED=true
 export FT_PINNED_MEMORY_MODE=host_register
 export FT_ANS_BUFFER_BYTES=536870912
 export FT_ANS_MEMORY_ACCOUNTING=off  # Default; use on for the remaining-budget check.
+export FT_CPU_ANS_PLANNING=1         # Default; 0 times every block (testing only, may be removed).
 ```
 
 Environment variables are read by `load_config_from_env()` / `load_config()`;
@@ -106,7 +110,8 @@ Raw-only offloading can still fall back to PyTorch pinning with a warning.
 
 ## Understand selection
 
-For **each exact raw-selected block**, CPU-ANS must pass all of these gates:
+For **each exact offloaded block**, CPU-ANS must pass all of these gates (with
+planning, the plan replaces the timing gate in step 3):
 
 1. Encoding and decoding reproduce every original packed byte, including padding.
 2. The compressed payload is **strictly smaller**, including native headers and
@@ -120,7 +125,7 @@ For **each exact raw-selected block**, CPU-ANS must pass all of these gates:
 4. Additional host and GPU resources pass admission checks, including free memory
    and pending resident allocations. With `ans_memory_accounting=True`, codec
    allocations must also fit the configured budget left after residents and output
-   slots. Neither mode changes the raw plan to make compression fit.
+   slots. Admission never changes the offload plan to make compression fit.
 
 Ties, invalid timings, non-smaller payloads, and resource-rejected candidates stay
 raw. Codec errors or mismatched decoded bytes are errors, not performance fallback
@@ -145,6 +150,7 @@ reason per block:
 - `invalid-timing`: either retrieval timing is non-finite, zero, or negative.
 - `memory`: resource admission rejects the candidate, including a calibration
   winner dropped by the final combined-memory check.
+- `plan`: the CPU-ANS plan keeps the block raw.
 
 Raw offloading continues unchanged. The counts sum to `N`; blocks with invalid
 timings are not counted as measured slowdowns. Empty plans and SHM followers that
@@ -157,6 +163,55 @@ selection persists for your workload, set `cpu_ans_enabled=False` or
 and rebuild the loader to apply the change; it does not recover startup time
 already spent. Increasing `ans_buffer_bytes` is not a universal remedy: it can
 reduce decode batches but increases staging-memory pressure.
+
+### Plan with the ANS cost
+
+By default (`cpu_ans_planning=True`), startup calibrates decode speed once on the
+model's weights and samples each weight's compression ratio. The strategy plans
+each trap on the cheaper of a raw copy and an ANS upload plus decode, so it can
+offload more where compression pays off, and each offloaded block is set to ANS or
+raw from that plan instead of the timing comparison in step 3 above. Correctness
+checks are unchanged: every compressed block is still verified byte-exact, and a
+block that fails admission stays raw. If planning cannot run, for example when
+calibration fails, every block is timed instead.
+
+Planning measures two inputs on the GPU before the strategy runs, once per model;
+replans reuse them:
+
+1. **Decode calibration.** Blocks of the model's largest weights, from 1 MiB up to
+   the largest layer, are compressed and retrieved eagerly (no CUDA graph capture).
+   Decode time is the retrieval time minus the raw transfer curve's time for the compressed
+   payload. Sizes up to 256 MiB keep the fastest of two passes; larger sizes, which
+   double up to the largest layer as GPU and host memory allow, are measured once.
+   The fit is a floor up to a knee (one chunk's decode latency), then a line or a
+   flat step where decode past the knee hides behind the upload.
+2. **Ratio sampling.** 1024 chunks of 1 MiB, the codec's chunk size, are spread over
+   each layer's bytes and compressed; only their compressed lengths are kept. Each
+   weight gets the ratio of its own chunks, so any subset of a layer can be priced.
+   Use `cpu_ans_verify_plan` to compare the sampled ratios with exact ones.
+
+The strategy then runs on a per-layer effective transfer curve,
+`min(raw(s), raw(ratio * s) + decode(s))`, at that layer's ratio. Each offloaded
+block is priced at its own ratio and uses ANS only if that is strictly cheaper
+than a raw copy. Blocks restored from a saved profile carry no plan; they are
+planned from their packed bytes in the same way. An in-memory state built with
+planning keeps its plan, even an empty one after failed calibration, and is not
+planned again.
+
+Enable INFO logging to follow the steps: `CPU-ANS decode calibration size=...`
+lists every measured size, `CPU-ANS planning inputs` reports the fitted decode
+model and the time each input took, `CPU-ANS plan` shows how many blocks and GiB
+use ANS, and each block logs `decision=ans reason=plan` or `decision=raw
+reason=plan`. `CPU-ANS planning unavailable, timing every block instead` means
+planning fell back to timing every block.
+
+`cpu_ans_planning=False` (`FT_CPU_ANS_PLANNING=0`) plans raw transfers and times
+every selected block. It is a testing switch for comparison and may be removed in a
+future release. `cpu_ans_verify_plan=True` (`FT_CPU_ANS_VERIFY_PLAN=1`)
+also compresses every planned block exactly, including blocks planned from a saved
+profile, and logs `CPU-ANS plan check` with the
+largest ratio error, how many decisions differ, and the total retrieval-time
+difference; use it for diagnosis only, since it adds startup time.
 
 ## When CPU-ANS helps
 
@@ -182,7 +237,7 @@ Account for the costs: one GPU staging allocation per loader, shared across deco
 batches and sized to the largest required batch, up to `ans_buffer_bytes`, plus
 workspace and descriptors; calibration when building each non-follower CPU-ANS
 loader, including profile reloads; and a potentially higher host-memory peak during
-calibration. Codec GPU memory is additional to the weight budget by default.
+calibration. With a GPU budget, the codec's worst-case GPU memory is reserved from it.
 Shared-memory (SHM) followers reuse the creator's selection rather than calibrating
 again.
 
@@ -190,18 +245,26 @@ Measure repeated, representative end-to-end inference in your deployment.
 
 ## Choose codec budget enforcement
 
-`ans_memory_accounting=False` is the default. The weight and output-slot plan still
-uses `max_gpu_mem_fraction`, but CPU-ANS codec memory is additional. FlexTensor
-warns once per tensor manager when bypassing a resolved GPU budget. Without a
-fraction or an originating GPU budget, no cap is bypassed and no warning is emitted.
+When a GPU budget applies (`max_gpu_mem_fraction` or a vLLM-derived budget), the
+strategy budget first reserves the codec's worst-case GPU footprint, bounded as if
+every layer were one compressed block. This holds for `ft.offload()` and the vLLM
+worker alike, in both modes below. The weight and output-slot plan is smaller by
+that reserve, so the codec fits the budget the plan leaves. The reserve covers
+temporary encoding allocations as well as decoding staging, workspace,
+descriptors, and a safety allowance.
+
+`ans_memory_accounting=False` is the default: codec allocations are not checked
+against the remaining budget at runtime, and FlexTensor warns once per tensor
+manager that the check is off. Without a fraction or an originating GPU budget,
+there is nothing to check and no warning is emitted.
+
+Set `ans_memory_accounting=True` or `FT_ANS_MEMORY_ACCOUNTING=on` to check each
+codec allocation against the budget the plan left. With the reserve this normally
+passes; if it ever does not, the candidate stays raw instead of exceeding the budget.
+The setting is temporary and will be removed in a future release.
+
 Physical-memory checks, pending-resident reservations, host admission, byte-exact
 verification, and actual codec-memory reporting remain enabled in both modes.
-
-Set `ans_memory_accounting=True` or `FT_ANS_MEMORY_ACCOUNTING=on` to retain the
-remaining-budget check. This does **not** reserve codec memory before planning:
-when weights and output slots fill the budget, candidates can still stay raw for
-lack of codec headroom. The check includes temporary encoding allocations as well
-as decoding staging, workspace, descriptors, and a safety allowance.
 
 The policy applies when constructing ordinary, vLLM, and restored-profile loaders.
 Release and rebuild to change it on an active CPU-ANS manager; `set_config` rejects
@@ -232,8 +295,9 @@ all candidates stay raw.
 
 For example, `ans_buffer_bytes=2 << 20` is useful for testing multi-batch operation.
 A smaller limit can reduce staging memory but increase decode launches and change
-which candidates pass the latency gate. It does not change placement or increase
-the available GPU budget.
+which candidates pass the latency gate. It does not increase the available GPU
+budget. With planning, decode calibration runs at this staging limit, so changing it
+can also change placement.
 
 ## Memory ownership and restoration
 
@@ -318,8 +382,8 @@ support.
 
 ## Profiles, shared memory, compilation, and ranks
 
-**Disk profiles:** Existing schema-v3 profiles still describe the raw plan and do
-not contain weights. Saving a CPU-ANS run writes that compatible plan without live
+**Disk profiles:** Existing schema-v3 profiles still describe the offload plan
+(planned with the ANS cost when planning is on) and do not contain weights. Saving a CPU-ANS run writes that compatible plan without live
 compressed descriptors. Reloading with fresh checkpoint weights recalibrates when
 ANS is enabled; the same disk profile also works with ANS disabled.
 Private (non-SHM) loaders also export descriptor-free schema-v3 live state, so

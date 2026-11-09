@@ -13,7 +13,7 @@ from typing import Any, cast
 import numpy as np
 
 from flextensor.collectors import LayerStatistics, TensorStatistics, extract_memory_transfers_from_layer_stats
-from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
+from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator, TransferStats, as_interpolator
 
 from .assignment import AssignmentStrategy, OptimizedRoundRobinAssignment
 from .protocol import BlockStrategyData, StrategyComputeError, StrategyResult
@@ -155,7 +155,9 @@ class GlobalOffloadStrategy:
                 prev_duration = layer_stats[layer_idx - 1].duration
                 if prev_duration > 0:
                     # Calculate max bytes that can be transferred during PREVIOUS layer's compute
-                    transfer_bytes = memory_transfer_interpolator.duration_to_bytes(prev_duration * effective_scale)
+                    transfer_bytes = memory_transfer_interpolator.duration_to_bytes(
+                        prev_duration * effective_scale, label=layer.label
+                    )
                     # Handle infinity (can happen with degenerate interpolator data)
                     max_transfer_bytes = 2**63 - 1 if math.isinf(transfer_bytes) else int(transfer_bytes)
 
@@ -354,7 +356,7 @@ class GlobalOffloadStrategy:
     def compute(
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """
@@ -389,7 +391,7 @@ class GlobalOffloadStrategy:
                 "layer_stats contains transfer timing data from profiling."
             )
 
-        memory_transfer_interpolator = MemoryTransferInterpolator(memory_transfers)
+        memory_transfer_interpolator = as_interpolator(memory_transfers)
 
         # Collect layer data (tensors to be offloaded)
         # When latency_priority=True, caps offload per layer to what fits in scale * compute time
@@ -715,7 +717,7 @@ class GlobalTensorSelectionStrategy:
     def compute(  # noqa: C901
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """Run the core optimizer.
@@ -753,7 +755,7 @@ class GlobalTensorSelectionStrategy:
                 "layer_stats contains transfer timing data from profiling."
             )
 
-        interpolator = MemoryTransferInterpolator(memory_transfers)
+        interpolator = as_interpolator(memory_transfers)
         threshold_bytes = self.threshold_mb * 1024 * 1024
 
         # Pass 1: identify offloadable tensors per layer.
@@ -805,7 +807,7 @@ class GlobalTensorSelectionStrategy:
             effective_window = transfer_window_calc.compute_window(layer_idx, static_offload_sizes, layer_durations_arr)
             fits = False
             if effective_window > 0.0:
-                transfer_time = interpolator.bytes_to_duration(total_layer_offload)
+                transfer_time = interpolator.bytes_to_duration(total_layer_offload, label=layer_stats[layer_idx].label)
                 fits = transfer_time <= effective_window * self.scale_lb * 1.001
 
             if fits:
@@ -964,7 +966,7 @@ class GlobalTensorSelectionStrategy:
                 if offload_size_i > 0.0:
                     effective_dur = transfer_window_calc.compute_window(i, layer_offload_sizes, layer_durations_arr)
                     if effective_dur > 0.0:
-                        transfer_time = interpolator.bytes_to_duration(offload_size_i)
+                        transfer_time = interpolator.bytes_to_duration(offload_size_i, label=layer_labels[i])
                         layer_scale = transfer_time / effective_dur
                         if layer_scale > required_scale:
                             required_scale = layer_scale
@@ -1006,7 +1008,9 @@ class GlobalTensorSelectionStrategy:
                 effective_dur = transfer_window_calc.compute_window(
                     layer_idx, static_offload_sizes, layer_durations_arr
                 )
-                budget = interpolator.duration_to_bytes(effective_dur * target_scale) * 0.995
+                budget = (
+                    interpolator.duration_to_bytes(effective_dur * target_scale, label=layer_labels[layer_idx]) * 0.995
+                )
 
                 current_transfer = 0
                 for idx, tensor in label_to_tensors_asc.get(layer_labels[layer_idx], []):
@@ -1066,7 +1070,9 @@ class GlobalTensorSelectionStrategy:
                 effective_dur = transfer_window_calc.compute_window(
                     layer_idx, static_offload_sizes, layer_durations_arr
                 )
-                max_transfer_bytes = interpolator.duration_to_bytes(effective_dur * scale_ub)
+                max_transfer_bytes = interpolator.duration_to_bytes(
+                    effective_dur * scale_ub, label=layer_labels[layer_idx]
+                )
 
                 layer_tensors = label_to_tensor_indices.get(layer_labels[layer_idx], [])
                 # Sort descending by size (largest first for conservative packing)

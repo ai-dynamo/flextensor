@@ -358,8 +358,9 @@ shared segment instead.
 An optional block retrieval path using nvCOMP's lossless **Asymmetric Numeral
 Systems (ANS)** codec. The canonical compressed payload resides on CPU; retrieval
 transfers compressed bytes to GPU and decodes the original raw block into its
-existing output slot. It changes neither model dtype nor the raw planner's
-placement. A winner must be byte-exact, resource-admitted, strictly smaller, and
+existing output slot. It never changes model dtype. By default (`cpu_ans_planning`)
+the strategy plans placement on the ANS retrieval cost; with planning off, the raw
+planner's placement is unchanged. A winner must be byte-exact, resource-admitted, strictly smaller, and
 strictly faster to retrieve, and retains no persistent raw backup.
 
 See: [Use lossless CPU-ANS offloading](how-to/lossless-compression.md)

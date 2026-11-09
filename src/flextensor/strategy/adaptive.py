@@ -14,7 +14,7 @@ import warnings
 from typing import ClassVar
 
 from flextensor.collectors import LayerStatistics  # noqa: TC001
-from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
+from flextensor.memory_transfer_interpolator import TransferStats, as_interpolator
 from flextensor.strategy.assignment import (
     OptimizedRoundRobinAssignment,
     StrictRoundRobinAssignment,
@@ -29,7 +29,7 @@ from flextensor.strategy.knapsack import (
     KnapsackBlockStrategy,
     KnapsackStrategy,
 )
-from flextensor.strategy.protocol import Strategy, StrategyComputeError, StrategyResult
+from flextensor.strategy.protocol import CurveStrategy, StrategyComputeError, StrategyResult
 from flextensor.strategy.utils import validate_memory_params
 
 logger = logging.getLogger(__name__)
@@ -123,7 +123,7 @@ class AdaptiveStrategy:
     def compute(
         self,
         layer_stats: list[LayerStatistics],
-        memory_stats: dict[int, float] | None = None,
+        memory_stats: TransferStats | None = None,
         max_gpu_mem_bytes: int | None = None,
     ) -> StrategyResult:
         """Run all strategy candidates and return the best result.
@@ -137,7 +137,7 @@ class AdaptiveStrategy:
         Returns:
             :class:`StrategyResult` from the best-scoring candidate.
         """
-        interpolator = MemoryTransferInterpolator(memory_stats) if memory_stats else None
+        interpolator = as_interpolator(memory_stats) if memory_stats else None
         candidates = self._build_candidates(max_gpu_mem_bytes=max_gpu_mem_bytes)
 
         best_result: StrategyResult | None = None
@@ -182,6 +182,15 @@ class AdaptiveStrategy:
             raise RuntimeError("All strategy candidates failed — no result produced")
 
         self._selected_strategy_name = best_score.strategy_name
+        logger.info(
+            "AdaptiveStrategy selected %s; candidates: %s",
+            best_score.strategy_name,
+            ", ".join(
+                f"{score.strategy_name} overhead={score.estimated_overhead * 100:.2f}% "
+                f"peak={score.peak_memory_bytes / 1024**3:.2f}GB valid={score.is_valid}"
+                for score in all_scores
+            ),
+        )
 
         if not best_score.is_valid:
             warnings.warn(
@@ -215,20 +224,20 @@ class AdaptiveStrategy:
     # Candidate construction
     # ------------------------------------------------------------------
 
-    def _build_candidates(self, *, max_gpu_mem_bytes: int | None = None) -> list[tuple[str, Strategy]]:
+    def _build_candidates(self, *, max_gpu_mem_bytes: int | None = None) -> list[tuple[str, CurveStrategy]]:
         """Build the list of ``(name, strategy_instance)`` candidates."""
         if self.loader_type in self.BLOCK_LOADER_TYPES:
             return self._block_candidates(max_gpu_mem_bytes=max_gpu_mem_bytes)
         return self._non_block_candidates()
 
-    def _block_candidates(self, *, max_gpu_mem_bytes: int | None = None) -> list[tuple[str, Strategy]]:
+    def _block_candidates(self, *, max_gpu_mem_bytes: int | None = None) -> list[tuple[str, CurveStrategy]]:
         """Candidates for block-based loaders."""
         scale = self.scale
         threshold_mb = self.threshold_mb
         n_blocks = self.n_blocks
         min_blocks = self.min_blocks
 
-        candidates: list[tuple[str, Strategy]] = [
+        candidates: list[tuple[str, CurveStrategy]] = [
             (
                 "KnapsackBlock",
                 KnapsackBlockStrategy(
@@ -305,7 +314,7 @@ class AdaptiveStrategy:
 
         return candidates
 
-    def _non_block_candidates(self) -> list[tuple[str, Strategy]]:
+    def _non_block_candidates(self) -> list[tuple[str, CurveStrategy]]:
         """Candidates for non-block loaders."""
         return [
             (
