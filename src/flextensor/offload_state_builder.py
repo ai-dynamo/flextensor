@@ -357,9 +357,9 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
     except (TypeError, ValueError) as exc:
         raise OffloadStateBuildError(f"invalid memory transfer benchmark: {exc}") from exc
 
+    log = logger or LOGGER
     name_by_tensor_id = scan_result.name_by_tensor_id
     storage_by_tensor_id = scan_result.storage_by_tensor_id
-    gpu_constant_ids = scan_result.gpu_constant_ids
     canonical_by_id: dict[int, TensorStatistics] = {}
     for layer in layer_stats:
         for statistic in layer.tensors:
@@ -383,18 +383,37 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
             whole_model_budget,
             int(snapshot.total_bytes * config.max_gpu_mem_fraction) - external_gpu_resident_bytes,
         )
+    # Every non-candidate storage stays resident, including unnamed attributes.
+    # Shared registered/unregistered views must reserve their backing only once.
     resident_storage = {
-        storage_by_tensor_id[tensor_id].key: storage_by_tensor_id[tensor_id].nbytes for tensor_id in gpu_constant_ids
+        inspection.key: inspection.nbytes
+        for tensor_id, inspection in storage_by_tensor_id.items()
+        if tensor_id not in canonical_by_id
     }
     resident_bytes = sum(resident_storage.values())
-    strategy_budget = whole_model_budget - resident_bytes
+    # Strategies use logical payload bytes. Reserve excess backing conservatively
+    # even if a candidate is later offloaded; do not alter payload sizes or slots.
+    candidate_padding_bytes = sum(
+        max(0, storage_by_tensor_id[tensor_id].nbytes - statistic.size_bytes)
+        for tensor_id, statistic in canonical_by_id.items()
+    )
+    strategy_budget = whole_model_budget - resident_bytes - candidate_padding_bytes
+    log.info(
+        "FlexTensor storage reservation: whole_model_budget_bytes=%d permanent_resident_bytes=%d "
+        "candidate_padding_bytes=%d strategy_budget_bytes=%d",
+        whole_model_budget,
+        resident_bytes,
+        candidate_padding_bytes,
+        strategy_budget,
+    )
     strategy = resolve_load_strategy(config)
     strategy_name = type(strategy).__name__
     if strategy_budget < 0:
         raise OffloadStateBuildError(
             "conservative state resident tensors exceed GPU budget: "
-            f"required={resident_bytes} available={whole_model_budget} strategy={strategy_name} "
-            f"external={external_gpu_resident_bytes}"
+            f"required={resident_bytes + candidate_padding_bytes} available={whole_model_budget} "
+            f"permanent_resident_bytes={resident_bytes} candidate_padding_bytes={candidate_padding_bytes} "
+            f"strategy={strategy_name} external={external_gpu_resident_bytes}"
         )
 
     normalized_result, selected_ids = _compute_strategy_result(
@@ -457,7 +476,16 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
         if tensor_id not in selected_ids
     }
     managed_gpu_resident_bytes = sum(managed_gpu_resident_storage.values())
-    (logger or LOGGER).info(
+    if (
+        loader_type == "raw_block_transfer"
+        and managed_gpu_resident_bytes + sum(block_sizes.values()) > whole_model_budget
+    ):
+        raise OffloadStateBuildError(
+            "conservative raw state exceeds storage budget: "
+            f"resident_bytes={managed_gpu_resident_bytes} slot_bytes={sum(block_sizes.values())} "
+            f"budget_bytes={whole_model_budget}"
+        )
+    log.info(
         "FlexTensor GPU budget resolved: whole_model_budget_bytes=%d managed_gpu_resident_bytes=%d",
         whole_model_budget,
         managed_gpu_resident_bytes,
@@ -480,4 +508,5 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
         view_tensors_names=view_tensors_names,
         gpu_tensors_names=gpu_tensors_names,
         shm_block_name_map=None,
+        gpu_budget_bytes=whole_model_budget,
     )

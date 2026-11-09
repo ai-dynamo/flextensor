@@ -3,8 +3,10 @@
 <!-- Auto-appended to every page by pymdownx.snippets for tooltip definitions. -->
 <!-- Keep entries sorted alphabetically. See docs/glossary.md for full descriptions. -->
 
+*[ANS]: Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.
 *[assignment strategy]: Algorithm that maps weights to memory blocks for pipelined transfer (e.g., StrictRoundRobinAssignment).
 *[auto trap]: Synonym for forward patching — FlexTensor automatically wraps matched modules' forward methods.
+*[CPU-ANS]: Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.
 *[direct mode]: Trap implementation that routes parameter access through materialized tensors instead of intercepting every PyTorch operation at dispatch time. Lower overhead than indirect mode.
 *[discovery phase]: First active phase — discovers which parameters belong to which traps through module ownership, direct getter access, or PyTorch operation interception.
 *[external caller]: Code outside the root model's forward pass that runs modules of the root model, such as a speculative-decoding draft model.
@@ -29,7 +31,7 @@
 *[release strategy]: Algorithm that decides when to free GPU memory after a trap finishes executing its module.
 *[root model]: The nn.Module that FlexTensor offloads; in vLLM speculative decoding, the target model.
 *[shared module]: A root-model module that an external caller also runs, such as the target model's embedding and LM head in speculative decoding.
-*[source weights]: Original CPU weight copies retained before the first inference loader build so that a strategy replan can rebuild from them. Consumed by a successful rebuild.
+*[source weights]: Original weight values available for a one-shot strategy replan: retained CPU copies on the raw path, or reconstructible canonical backing on the CPU-ANS path.
 *[strategy replan]: Rebuilding the offloading strategy after INFERENCE from timings measured under torch.compile or CUDA graphs, instead of the eager timings collected during profiling.
 *[tensor]: In FlexTensor context, a PyTorch tensor (usually a model parameter or buffer) that can be offloaded between GPU and CPU memory.
 *[tensor data restoration]: Restoring tensor values and bindings before releasing loader-owned storage; original storage identity and device placement are not guaranteed.

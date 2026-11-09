@@ -103,6 +103,65 @@ def test_failed_binding_prevents_inference_and_retry() -> None:
         pool.allocate()
 
 
+def test_unready_lease_requires_allocated_storage() -> None:
+    pool = SharedGpuBlocks(device="cpu", defer_allocation=True)
+    with pytest.raises(RuntimeError, match="storage is unavailable"):
+        pool._acquire_unready(_Owner())
+    assert pool._forward_owner is None and pool._lease_depth == 0
+
+
+@pytest.mark.parametrize("fail_binding", [False, True], ids=["pending", "failed"])
+def test_unready_lease_allows_preparation_and_failed_binding_recovery(fail_binding: bool) -> None:
+    pool = SharedGpuBlocks(device="cpu", defer_allocation=True)
+    owner = _Owner()
+
+    def bind() -> None:
+        with pytest.raises(RuntimeError, match="not ready"):
+            pool.begin_forward(owner)
+        pool._acquire_unready(owner)
+        assert pool._forward_owner is owner
+        pool.end_forward(owner, filled=False)
+        if fail_binding:
+            raise RuntimeError("injected binding failure")
+
+    pool._register_layout("model", 64, bind)
+    if fail_binding:
+        with pytest.raises(RuntimeError, match="injected binding failure"):
+            pool.allocate()
+        with pytest.raises(RuntimeError, match="not ready"):
+            pool.begin_forward(owner)
+        pool._acquire_unready(owner)
+        assert pool._forward_owner is owner
+        pool.end_forward(owner, filled=False)
+    else:
+        pool.allocate()
+        assert pool.begin_forward(owner) is False
+        pool.end_forward(owner, filled=False)
+    assert pool._forward_owner is None and pool._lease_depth == 0
+
+
+def test_unready_lease_excludes_inference_and_requires_explicit_invalidation() -> None:
+    pool = SharedGpuBlocks(device="cpu")
+    pool.ensure_storage(64)
+    inference_owner, preparation_owner = _Owner(), _Owner()
+    pool.begin_forward(inference_owner)
+    pool.mark_filled(inference_owner)
+    with pytest.raises(RuntimeError, match="another lease"):
+        pool._acquire_unready(preparation_owner)
+    pool.end_forward(inference_owner)
+
+    pool._acquire_unready(preparation_owner)
+    assert pool.take_previous_owner() is inference_owner
+    with pytest.raises(RuntimeError, match="another lease"):
+        pool.begin_forward(inference_owner)
+    pool.mark_filled(preparation_owner)
+    pool.end_forward(preparation_owner)
+    assert pool.begin_forward(preparation_owner) is True
+    pool.end_forward(preparation_owner, filled=False)
+    assert pool.begin_forward(preparation_owner) is False
+    pool.end_forward(preparation_owner, filled=False)
+
+
 def test_allocate_without_models_requires_explicit_capacity() -> None:
     with pytest.raises(RuntimeError, match="Register models"):
         SharedGpuBlocks(device="cpu", defer_allocation=True).allocate()

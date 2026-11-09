@@ -312,9 +312,13 @@ _MANAGER_MAP_LOCK = threading.Lock()
 # Config fields consumed by ``_initialize_tensor_manager`` when it constructs
 # the TensorManager. That runs only once per manager, so a later ``set_config``
 # cannot reapply any of them — ``set_config`` warns instead of silently
-# accepting the change. ``skip_discovery`` is handled separately (it raises).
+# accepting the change. ``skip_discovery`` and active CPU-ANS accounting changes
+# are handled separately (they raise).
 _TENSOR_MANAGER_ONESHOT_FIELDS: tuple[str, ...] = (
     "enabled",
+    "cpu_ans_enabled",
+    "ans_buffer_bytes",
+    "ans_memory_accounting",
     "enable_diagnostics",
     "exclude_patterns",
     "gpu_device",
@@ -516,20 +520,22 @@ class OffloadManager:
         honor a new value, ``release()`` the current manager and
         re-``offload()``.
 
-        ``skip_discovery`` is the one field that *raises* rather than warns:
+        ``skip_discovery`` *raises* rather than warns:
         the live ``TensorManager`` would keep its captured value while
         ``self.config.skip_discovery`` reported the new one, and
         ``offload_block()``'s guard reads the live config — so a ``True→False``
         flip would silently permit manual blocks while the manager stays in
-        skip-mode and never captured their tensor mappings. Every other
-        one-shot field emits a ``UserWarning`` naming it.
+        skip-mode and never captured their tensor mappings. Changing
+        ``ans_memory_accounting`` on an active CPU-ANS manager also raises,
+        so the configured policy cannot disagree with its live codec admission.
+        Other one-shot fields emit a ``UserWarning`` naming them.
 
         Args:
             config: OffloadConfig instance with settings
 
         Raises:
-            RuntimeError: If ``skip_discovery`` differs from the value the
-                active ``TensorManager`` captured at first ``offload()``.
+            RuntimeError: If ``skip_discovery`` or active CPU-ANS
+                ``ans_memory_accounting`` differs from its captured value.
 
         Warns:
             UserWarning: If any other one-shot field differs from the value
@@ -550,6 +556,16 @@ class OffloadManager:
                     f"would let offload_block() calls execute under skip-mode "
                     f"internals that never captured their tensor mappings. To "
                     f"honor the new value, call release() and re-offload()."
+                )
+            if (
+                captured.get("enabled", self.config.enabled)
+                and captured.get("cpu_ans_enabled", self.config.cpu_ans_enabled)
+                and captured.get("ans_memory_accounting", self.config.ans_memory_accounting)
+                != config.ans_memory_accounting
+            ):
+                raise RuntimeError(
+                    "OffloadManager.set_config: cannot change ans_memory_accounting on an active CPU-ANS manager. "
+                    "Call release() and re-offload() to apply the new codec admission policy."
                 )
             self._warn_on_one_shot_field_changes(config)
         self.config = config
@@ -630,7 +646,8 @@ class OffloadManager:
         changed = [
             name
             for name in _TENSOR_MANAGER_ONESHOT_FIELDS
-            if _one_shot_value_differs(captured.get(name), getattr(config, name, None))
+            if name != "ans_memory_accounting"  # Checked above; inert without active CPU-ANS.
+            and _one_shot_value_differs(captured.get(name), getattr(config, name, None))
         ]
         if not changed:
             return
@@ -1070,6 +1087,9 @@ class OffloadManager:
                 tensor_manager_load_strategy,
                 pinned_memory=self.config.pinned_memory,
                 pinned_memory_mode=self.config.pinned_memory_mode,
+                cpu_ans_enabled=self.config.cpu_ans_enabled,
+                ans_buffer_bytes=self.config.ans_buffer_bytes,
+                ans_memory_accounting=self.config.ans_memory_accounting,
                 loader_type=self.config.transfer_mode,
                 blocks=self.config.num_blocks,
                 remove_layers_operations=[],
@@ -2159,13 +2179,13 @@ class OffloadManager:
                 to enable the compile-transparent ``pre_compute/post_compute`` custom-op
                 forwards and auto-register the rolling loader at INFERENCE so the
                 caller can apply external per-unit ``torch.compile`` after the eager
-                forwards counted by :attr:`iters_before_inference` (one graph per
-                offloaded unit — not whole-model compile).
+                forwards counted by :attr:`iters_before_inference` (compile each
+                offloaded unit separately — not whole-model compile).
             compile_fn: Optional per-unit compiler. When given, this activates the
                 compiled-offload path (no ``FT_EXTERNAL_COMPILE`` env var needed):
                 FlexTensor patches the offloaded units so the offload barriers are
                 visible to the compiler, and applies ``compile_fn`` to **each
-                offloaded unit** -- one compiled graph per unit
+                offloaded unit separately**; equivalent units can reuse a graph
                 (``lambda m: torch.compile(m, fullgraph=True)``, a Torch-TensorRT
                 compile, an eager passthrough ``lambda m: m``, ...). Compiling at the
                 offload granularity is slot-alias safe by construction: each graph
@@ -2718,11 +2738,19 @@ class OffloadManager:
         owns_shared_reservation = (
             _shared_offload_owner_token is not None and self._shared_offload_owner_token is _shared_offload_owner_token
         )
-        if self._cleanup_blocked and not owns_shared_reservation:
+        retry_ans_cleanup = (
+            self._tensor_manager is not None
+            and getattr(self._tensor_manager, "cpu_ans_enabled", False) is True
+            and self._current_phase is OffloadPhase.INFERENCE
+            and not self._failed_state_takeover_parameter_data
+        )
+        if self._cleanup_blocked and not (owns_shared_reservation or retry_ans_cleanup):
             raise RuntimeError(
                 "Manager cleanup is incomplete; TensorManager resources remain retained and cannot be released safely."
             )
-        if owns_shared_reservation:
+        if owns_shared_reservation or retry_ans_cleanup:
+            # A failed sole-source decode retains its loader. Retry restoration
+            # rather than permanently blocking release of an otherwise live model.
             self._cleanup_blocked = False
         # Undo any compile_fn substitutions and tear down the compiled-offload
         # tail before restoring forwards, so the model is left as it was handed in.

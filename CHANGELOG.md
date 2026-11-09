@@ -14,6 +14,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Added
 
+- Add experimental, opt-in lossless CPU-ANS (`cpu_ans_enabled`, `ans_buffer_bytes`) with byte totals, SHM-only hashing,
+  PyTorch's Triton, and a warning with rejection counts when all candidates stay raw. `ans_memory_accounting=False`
+  warns but allows over-budget codec memory; `True` enforces it. See the [guide](docs/how-to/lossless-compression.md).
 - Add speculative decoding with a draft model (`mtp`, `eagle`, `eagle3`) to the vLLM worker. The draft model stays on
   the GPU and counts against `FT_MAX_GPU_MEM_FRACTION`. Other draft-model methods, such as `draft_model` and `medusa`,
   stop the server before loading with `does not support speculative decoding method=...`.
@@ -28,13 +31,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Changed
 
-- **Breaking:** `pinned_memory_mode` now defaults to `"host_register"` (in-place
-  `cudaHostRegister` pinning, no copy and no power-of-two rounding) instead of
-  `"torch"`, for `OffloadConfig`, `TensorManager` and `ProfileBlockController`.
-  Set `pinned_memory_mode="torch"` or `FT_PINNED_MEMORY_MODE=torch` to restore
-  the previous behavior. On a CUDA host with an unusable cudart binding, it
-  still falls back to `"torch"` with a warning. See
-  [Switch to in-place pinning](docs/how-to/troubleshooting.md#step-3-switch-to-in-place-pinning).
+- **Breaking:** `pinned_memory_mode` now defaults to `"host_register"` (in-place pinning). Set it to `"torch"` or use
+  `FT_PINNED_MEMORY_MODE=torch` for the previous behavior with raw-only offloading. Raw-only offloading warns and falls
+  back if CUDA host registration is unusable; CPU-ANS requires working registration.
 - **Breaking:** Extend modules in place during `offload()`. Until `release()`, use managed forwards and avoid exact-type
   checks and whole-model pickling. Apply or remove pruning and parametrizations before offload or after release;
   see [the lifecycle contract](docs/explanation/phases.md).
@@ -65,6 +64,12 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Fixed
 
+- Preserve scalar and size-one-dimension strides in `raw_block_transfer`, including vLLM's packed integer FP8 scales.
+  Reject misaligned mixed-dtype layouts before packing releases source weights instead of silently corrupting values;
+  use `allocation_block_transfer` for padded alignment.
+- Reserve unique reachable tensor backing storage, including unregistered
+  attributes and conservative candidate padding, before vLLM raw planning.
+  Preserve alias safety, logical payload sizes and strict memory-budget checks.
 - Free the previous loader's pinned host blocks during a compiled strategy replan. With
   `pinned_memory_mode="host_register"`, they stayed pinned until shutdown, so host memory held two copies of the
   offloaded weights.

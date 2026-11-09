@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# In addition to the FlexTensor test group. The native ABI/symbol hints are pinned
+# by src/flextensor/compression/nvcomp_ans.py. This file selects the default CUDA 13
+# runner. For CUDA 12, install the compression-cu12 extra first; test.sh then skips
+# this file. Do not install both nvCOMP wheels.
+# Use the runner's PyTorch-compatible Triton; do not install a second provider.
+nvidia-libnvcomp-cu13==5.3.0.16

@@ -1,0 +1,244 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Native bounded-batch checks; never launch malformed native decode inputs."""
+
+from __future__ import annotations
+
+import gc
+import struct
+from typing import TYPE_CHECKING, Any
+
+import pytest
+import torch
+from beartype.roar import BeartypeCallHintParamViolation
+from torch.multiprocessing.reductions import StorageWeakRef
+
+from flextensor.compression.binding import AnsDecodeBinding, AnsEncodeBinding, ByteRange
+from flextensor.compression.codec import CHUNK_BYTES, Decoder, byte_equal, encode_block, validate_capacity
+from flextensor.compression.nvcomp_ans import AnsLibrary
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+pytestmark = pytest.mark.gpu_sm_min_80
+
+
+def _admit(_size: int) -> None:
+    pass
+
+
+@pytest.fixture(scope="module")
+def library() -> AnsLibrary:
+    return AnsLibrary()
+
+
+@pytest.fixture
+def decode_arguments(library: AnsLibrary) -> Iterator[dict[str, Any]]:
+    """Bind descriptors only; these validation tests never launch native decoding."""
+    stream = torch.cuda.Stream(device="cuda:0")
+    req = library.requirements(1, CHUNK_BYTES)
+    with torch.cuda.stream(stream):
+        arguments = {
+            "library": library,
+            "stream": stream,
+            "encoded": torch.empty(8, dtype=torch.uint8, device=stream.device),
+            "encoded_ranges": (ByteRange(0, 8),),
+            "decoded_sizes": (CHUNK_BYTES,),
+            "output": torch.empty(CHUNK_BYTES, dtype=torch.uint8, device=stream.device),
+            "output_ranges": (ByteRange(0, CHUNK_BYTES),),
+            "workspace": torch.empty(req.decode_temp_bytes, dtype=torch.uint8, device=stream.device),
+            "tables": torch.empty(5, dtype=torch.int64, device=stream.device),
+            "statuses": torch.empty(1, dtype=torch.int32, device=stream.device),
+        }
+    try:
+        yield arguments
+    finally:
+        stream.synchronize()
+
+
+@pytest.mark.parametrize("explicit_none", [False, True], ids=["omitted", "none"])
+def test_decode_binding_requires_caller_check_buffer(decode_arguments: dict[str, Any], explicit_none: bool) -> None:
+    if explicit_none:
+        decode_arguments["checks"] = None
+    error = BeartypeCallHintParamViolation if explicit_none else TypeError
+    with pytest.raises(error, match="checks"):
+        AnsDecodeBinding(**decode_arguments)
+
+
+@pytest.mark.parametrize(
+    "kind,message",
+    [
+        ("device", "contiguous 1D"),
+        ("dtype", "contiguous 1D"),
+        ("shape", "contiguous 1D"),
+        ("length", "check-buffer length"),
+        ("strides", "contiguous 1D"),
+        ("overlap", "must be disjoint"),
+    ],
+)
+def test_decode_binding_validates_check_buffer(decode_arguments: dict[str, Any], kind: str, message: str) -> None:
+    stream = decode_arguments["stream"]
+    with torch.cuda.stream(stream):
+        checks = {
+            "device": torch.zeros(1, dtype=torch.int32, device="cpu"),
+            "dtype": torch.zeros(1, dtype=torch.int64, device=stream.device),
+            "shape": torch.zeros((), dtype=torch.int32, device=stream.device),
+            "length": torch.zeros(2, dtype=torch.int32, device=stream.device),
+            "strides": torch.zeros(4, dtype=torch.int32, device=stream.device)[::2],
+            "overlap": decode_arguments["statuses"],
+        }[kind]
+    with pytest.raises(ValueError, match=message):
+        AnsDecodeBinding(**decode_arguments, checks=checks)
+
+
+def test_decode_binding_keeps_caller_check_buffer(decode_arguments: dict[str, Any]) -> None:
+    with torch.cuda.stream(decode_arguments["stream"]):
+        checks = torch.ones(1, dtype=torch.int32, device=decode_arguments["stream"].device)
+    binding = AnsDecodeBinding(**decode_arguments, checks=checks)
+    assert binding.check_arguments[3] is checks
+    assert any(owner is checks for owner in binding.owners)
+    assert checks.item() == 1  # Constructing another binding must not reset the shared failure flag.
+
+
+@pytest.mark.parametrize("size", [CHUNK_BYTES - 1, 2 << 20, (2 << 20) + 257, 9 * CHUNK_BYTES + 257])
+def test_multibatch_roundtrip_and_graph(size: int, library: AnsLibrary, monkeypatch: pytest.MonkeyPatch) -> None:
+    capacity = 2 << 20
+    stream = torch.cuda.Stream(device="cuda:0")
+    source = torch.zeros(size, dtype=torch.uint8, pin_memory=True)
+    source[-256:] = torch.arange(256, dtype=torch.uint8)  # Every bit pattern, including FP8 NaNs.
+    encode_calls: list[tuple[int, int]] = []
+    original_encode = AnsEncodeBinding.enqueue
+    # Assert the ABI bytes independently of the production options constructor.
+    expected_options = struct.pack("=iiB55x", 0, 10, 32)
+
+    def encode(binding: AnsEncodeBinding) -> None:
+        assert bytes(binding.arguments[8]) == expected_options
+        encode_calls.append((binding.count, binding.owners[1].numel()))
+        original_encode(binding)
+
+    monkeypatch.setattr(AnsEncodeBinding, "enqueue", encode)
+    candidate = encode_block(source, library, stream, capacity, _admit, _admit)
+    assert candidate is not None
+    assert all(count == 1 and output_bytes <= capacity for count, output_bytes in encode_calls)
+    output = torch.empty(size, dtype=torch.uint8, device=stream.device)
+    decoder = Decoder(library, stream, {"b": (candidate, output)}, capacity, _admit)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        groups = decoder.groups["b"]
+        assert sum(binding.count for _, _, binding in groups) == (size + CHUNK_BYTES - 1) // CHUNK_BYTES
+        assert all(staging.numel() <= capacity for _, staging, _ in groups)
+        assert all(binding.check_arguments[3] is decoder.failed for _, _, binding in groups)
+        assert all(any(owner is decoder.failed for owner in binding.owners) for _, _, binding in groups)
+        if size > 2 * CHUNK_BYTES:
+            assert any(binding.count > 1 for _, _, binding in groups)
+        if size > 8 * CHUNK_BYTES:
+            assert len(groups) > 1
+        assert byte_equal(source, decoder.restore("b", _admit))
+        decode_calls = []
+        original_decode = AnsDecodeBinding.enqueue
+
+        def decode(binding: AnsDecodeBinding) -> None:
+            assert bytes(binding.arguments[8]) == expected_options
+            decode_calls.append(binding.count)
+            original_decode(binding)
+
+        monkeypatch.setattr(AnsDecodeBinding, "enqueue", decode)
+        with torch.cuda.graph(graph, stream=stream):
+            decoder.enqueue("b")
+        assert decode_calls == [binding.count for _, _, binding in groups]
+        for _ in range(5):
+            graph.replay()
+            torch.cuda.synchronize(stream.device)
+            decoder.check()
+            assert byte_equal(source, output.cpu())
+    finally:
+        torch.cuda.synchronize(stream.device)
+        graph.reset()
+        decoder.close()
+
+
+def test_host_allocations_ignore_cuda_default_device(library: AnsLibrary) -> None:
+    source = torch.zeros(2 * CHUNK_BYTES + 257, dtype=torch.uint8, device="cpu", pin_memory=True)
+    source[-256:] = torch.arange(256, dtype=torch.uint8, device="cpu")
+    stream = torch.cuda.Stream(device="cuda:0")
+    previous = torch.get_default_device()
+    decoder = None
+    try:
+        torch.set_default_device("cuda")
+        candidate = encode_block(source, library, stream, 2 << 20, _admit, _admit)
+        assert candidate is not None and candidate.payload.device.type == "cpu"
+        output = torch.empty(source.numel(), dtype=torch.uint8, device=stream.device)
+        decoder = Decoder(library, stream, {"b": (candidate, output)}, 2 << 20, _admit)
+        restored = decoder.restore("b", _admit)
+        assert restored.device.type == "cpu"
+        assert byte_equal(restored, source)
+    finally:
+        try:
+            if decoder is not None:
+                decoder.close()
+        finally:
+            torch.set_default_device(previous)
+
+
+def test_decoder_close_releases_every_buffer(library: AnsLibrary) -> None:
+    stream = torch.cuda.Stream(device="cuda:0")
+    source = torch.zeros(CHUNK_BYTES, dtype=torch.uint8, pin_memory=True)
+    candidate = encode_block(source, library, stream, 2 << 20, _admit, _admit)
+    assert candidate is not None
+    decoder = Decoder(
+        library, stream, {"b": (candidate, torch.empty_like(source, device=stream.device))}, 2 << 20, _admit
+    )
+    storages = [StorageWeakRef(tensor.untyped_storage()) for tensor in decoder.buffers]
+    decoder.close()
+    gc.collect()
+    assert all(storage.expired() for storage in storages)
+    assert not decoder.targets and not decoder.groups and decoder.gpu_bytes == 0
+
+
+def test_encode_64_mib_bound_does_not_limit_decode(library: AnsLibrary, monkeypatch: pytest.MonkeyPatch) -> None:
+    size = (65 << 20) + 257
+    source = torch.zeros(size, dtype=torch.uint8, pin_memory=True)
+    stream = torch.cuda.Stream(device="cuda:0")
+    encode_counts = []
+    original = AnsEncodeBinding.enqueue
+
+    def encode(binding: AnsEncodeBinding) -> None:
+        encode_counts.append(binding.count)
+        original(binding)
+
+    monkeypatch.setattr(AnsEncodeBinding, "enqueue", encode)
+    candidate = encode_block(source, library, stream, 512 << 20, _admit, _admit)
+    assert candidate is not None and encode_counts == [64, 2]
+    output = torch.empty(size, dtype=torch.uint8, device=stream.device)
+    decoder = Decoder(library, stream, {"b": (candidate, output)}, 512 << 20, _admit)
+    try:
+        assert [binding.count for _, _, binding in decoder.groups["b"]] == [66]
+        assert byte_equal(source, decoder.restore("b", _admit))
+    finally:
+        decoder.close()
+
+
+def test_incompressible_block_does_not_survive_and_small_capacity_fails_early(library: AnsLibrary) -> None:
+    stream = torch.cuda.Stream(device="cuda:0")
+    source = torch.randint(0, 256, (2 * CHUNK_BYTES + 127,), dtype=torch.uint8).pin_memory()
+    assert encode_block(source, library, stream, 2 << 20, _admit, _admit) is None
+    with pytest.raises(ValueError, match="worst-case aligned"):
+        validate_capacity(library, CHUNK_BYTES + 1)
+
+
+def test_completed_failure_is_sticky_in_inference_but_restoration_can_retry(library: AnsLibrary) -> None:
+    source = torch.zeros(CHUNK_BYTES, dtype=torch.uint8, pin_memory=True)
+    stream = torch.cuda.Stream(device="cuda:0")
+    candidate = encode_block(source, library, stream, 2 << 20, _admit, _admit)
+    assert candidate is not None
+    output = torch.empty(source.numel(), dtype=torch.uint8, device=stream.device)
+    decoder = Decoder(library, stream, {"b": (candidate, output)}, 2 << 20, _admit)
+    try:
+        with torch.cuda.stream(stream):
+            decoder.failed.fill_(1)
+            decoder.enqueue("b")
+        with pytest.raises(RuntimeError, match="unusable"):
+            decoder.check()
+        assert byte_equal(source, decoder.restore("b", _admit))
+    finally:
+        decoder.close()

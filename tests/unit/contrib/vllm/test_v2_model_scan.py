@@ -269,7 +269,10 @@ def test_final_scan_keeps_parameter_with_unregistered_storage_alias_resident(
     assert [[stat.name for stat in layer.tensors] for layer in scan.layer_stats] == [["second.weight"]]
     assert id(transformed.first.weight) in scan.gpu_constant_ids
     assert id(transformed.first.hidden_view) not in scan.name_by_tensor_id
-    assert id(transformed.first.hidden_view) not in scan.storage_by_tensor_id
+    assert (
+        scan.storage_by_tensor_id[id(transformed.first.hidden_view)].key
+        == scan.storage_by_tensor_id[id(transformed.first.weight)].key
+    )
 
 
 @pytest.mark.parametrize("same_object", [True, False], ids=["same-object", "shared-storage"])

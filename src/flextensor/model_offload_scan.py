@@ -40,6 +40,12 @@ class ResolvedUnit:
 
 @dataclass(frozen=True, slots=True)
 class LoadedModelScan:
+    """Value-only scan: registered names, but storage for every reachable tensor.
+
+    Unregistered attributes participate in alias safety and permanent residency,
+    never in the serialized named inventory or the offload candidate statistics.
+    """
+
     layer_stats: list[LayerStatistics]
     name_by_tensor_id: dict[int, str]
     storage_by_tensor_id: dict[int, LiveStorageInfo]
@@ -137,6 +143,12 @@ def _inspect_storages(
             raise ModelOffloadScanError(
                 f"cannot inspect reachable transformed tensor storage: tensor_id={tensor_id}: {exc}"
             ) from exc
+        if tensor.device.type != "cpu" and tensor.device != normalized_device:
+            raise ModelOffloadScanError(
+                "reachable transformed tensor is on an unsupported device: "
+                f"tensor_id={tensor_id} device={tensor.device} target={normalized_device}"
+            )
+        storage_by_tensor_id[tensor_id] = inspection
         tensor_ids_by_storage_key.setdefault(inspection.key, set()).add(tensor_id)
     return storage_by_tensor_id, tensor_ids_by_storage_key
 

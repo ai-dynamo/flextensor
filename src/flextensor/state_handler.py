@@ -31,6 +31,7 @@ from flextensor.tensor_processors import (
     preprocess_model,
 )
 from flextensor.utils import (
+    _compute_packed_byte_layout,
     _parse_dense_tensor_layout,
     _parse_torch_dtype_name,
     _torch_dtype_name,
@@ -158,6 +159,8 @@ class LoaderInputData:
     block_sizes: dict[int, int] = field(default_factory=dict)
     shm_block_name_map: dict[str, str] | None = None
     release_strategy: dict[str, list[TensorStatistics]] = field(default_factory=dict)
+    ans_block_descriptors: dict[str, dict[str, Any]] = field(default_factory=dict)
+    gpu_budget_bytes: int | None = None
 
 
 @dataclass
@@ -172,6 +175,7 @@ class TensorManagerState:
     # Schema version for serialization. Bump when the persisted structure changes.
     # See CHANGELOG.md for version history.
     SCHEMA_VERSION: ClassVar[int] = 3
+    ANS_SCHEMA_VERSION: ClassVar[int] = 4
 
     loader_type: str
     tensor_id_to_name_map: dict[int, str]
@@ -193,6 +197,10 @@ class TensorManagerState:
     # publishing state to followers.
     managed_tensor_dtypes: dict[str, str] = field(default_factory=dict)
     managed_tensor_layouts: dict[str, dict[str, list[int]]] = field(default_factory=dict)
+    # Optional live SHM representation metadata; disk reload still needs checkpoint bytes.
+    ans_block_descriptors: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Runtime-only originating budget, not a stale disk-profile allocation limit.
+    gpu_budget_bytes: int | None = None
     profile_metadata: dict[str, Any] = field(default_factory=dict)
 
     def validate_internal(self) -> None:  # noqa: C901
@@ -287,6 +295,8 @@ class TensorManagerState:
             )
 
         if self.loader_type == "strategy":
+            if self.ans_block_descriptors:
+                raise mismatch("CPU-ANS descriptors require a block loader")
             if self.release_strategy:
                 loaded_names = {stat.name for stats in self.load_strategy.values() for stat in stats}
                 released_names = {stat.name for stats in self.release_strategy.values() for stat in stats}
@@ -313,6 +323,34 @@ class TensorManagerState:
             )
 
         load_labels = set(load_stats)
+        if not isinstance(self.ans_block_descriptors, dict) or set(self.ans_block_descriptors) - load_labels:
+            raise mismatch("CPU-ANS descriptors must reference nonempty transfer labels")
+        if self.ans_block_descriptors:
+            from flextensor.compression.codec import AnsMetadata
+
+            for label, descriptor in self.ans_block_descriptors.items():
+                if not isinstance(descriptor, dict) or set(descriptor) != {"metadata", "sha256", "buffer_bytes"}:
+                    raise mismatch(f"invalid CPU-ANS descriptor for {label}")
+                capacity = descriptor["buffer_bytes"]
+                if type(capacity) is not int or capacity <= 1 << 20:
+                    raise mismatch("invalid CPU-ANS staging capacity")
+                checksum = descriptor["sha256"]
+                if (
+                    not isinstance(checksum, str)
+                    or len(checksum) != 64
+                    or any(c not in "0123456789abcdef" for c in checksum)
+                ):
+                    raise mismatch("invalid CPU-ANS payload checksum")
+                metadata = AnsMetadata.from_dict(descriptor["metadata"])
+                # Controllers pack each tensor_id once, so duplicate stats must not grow the payload.
+                sizes = list({stat.tensor_id: stat.size_bytes for stat in load_stats[label]}.values())
+                original_bytes = (
+                    _compute_packed_byte_layout(sizes)[1]
+                    if self.loader_type == "allocation_block_transfer"
+                    else sum(sizes)
+                )
+                if metadata.original_bytes != original_bytes:
+                    raise mismatch(f"CPU-ANS original size disagrees with packed layout for {label}")
         allocated_labels = [label for labels in self.allocation_ordered.values() for label in labels]
         allocation_counts = Counter(allocated_labels)
         missing_labels = sorted(load_labels - allocation_counts.keys())
@@ -379,7 +417,9 @@ class TensorManagerState:
         stats_list = [ls.model_dump() for ls in self.stats]
 
         return {
-            "version": TensorManagerState.SCHEMA_VERSION,
+            # Old consumers must reject compressed payloads rather than interpreting
+            # compressed SHM as raw. Raw v3 disk profiles remain compatible.
+            "version": self.ANS_SCHEMA_VERSION if self.ans_block_descriptors else self.SCHEMA_VERSION,
             "loader_type": self.loader_type,
             "tensor_id_to_name_map": tensor_id_to_name_map_str,
             "allocation_ordered": allocation_ordered_str,
@@ -396,6 +436,7 @@ class TensorManagerState:
             "shm_block_name_map": self.shm_block_name_map,
             "managed_tensor_dtypes": self.managed_tensor_dtypes,
             "managed_tensor_layouts": self.managed_tensor_layouts,
+            "ans_block_descriptors": self.ans_block_descriptors,
             "profile_metadata": self.profile_metadata,
         }
 
@@ -403,10 +444,14 @@ class TensorManagerState:
     def _validate_schema_version(data: dict[str, Any]) -> None:
         """Ensure the state dict's schema version is supported. Raises ValueError if not."""
         version = data.get("version", 1)
-        if version > TensorManagerState.SCHEMA_VERSION:
+        if type(version) is not int:
+            raise ValueError("State schema version must be an integer")
+        if data.get("ans_block_descriptors") and version != TensorManagerState.ANS_SCHEMA_VERSION:
+            raise ValueError("CPU-ANS descriptors require schema version 4")
+        if version > TensorManagerState.ANS_SCHEMA_VERSION:
             raise ValueError(
                 f"State file schema version {version} is newer than supported "
-                f"version {TensorManagerState.SCHEMA_VERSION}. Upgrade flextensor to load this file."
+                f"version {TensorManagerState.ANS_SCHEMA_VERSION}. Upgrade flextensor to load this file."
             )
         if version < TensorManagerState.SCHEMA_VERSION:
             raise ValueError(
@@ -460,6 +505,7 @@ class TensorManagerState:
             shm_block_name_map=data["shm_block_name_map"],
             managed_tensor_dtypes=data.get("managed_tensor_dtypes", {}),
             managed_tensor_layouts=data.get("managed_tensor_layouts", {}),
+            ans_block_descriptors=data.get("ans_block_descriptors", {}),
             profile_metadata=data.get("profile_metadata", {}),
         )
         state.validate_internal()
@@ -483,6 +529,8 @@ class TensorManagerState:
             block_sizes=self.block_sizes,
             shm_block_name_map=self.shm_block_name_map,
             release_strategy=self.release_strategy,
+            ans_block_descriptors=self.ans_block_descriptors,
+            gpu_budget_bytes=self.gpu_budget_bytes,
         )
 
 
@@ -634,6 +682,11 @@ class TensorManagerStateHandler:
             shm_block_name_map=shm_block_name_map,
             managed_tensor_dtypes=managed_tensor_dtypes,
             managed_tensor_layouts=managed_tensor_layouts,
+            ans_block_descriptors=(
+                block_controller.ans_transfer.export()
+                if tensor_id_to_view_map and getattr(block_controller, "ans_transfer", None) is not None
+                else {}
+            ),
         )
         return tensor_manager_state
 
@@ -1148,6 +1201,10 @@ class TensorManagerStateHandler:
 
         state.validate_internal()
         load_labels = {label for label, stats in state.load_strategy.items() if stats}
+        if not load_from_shm:
+            state.ans_block_descriptors = {}
+        elif state.ans_block_descriptors and not getattr(tm, "cpu_ans_enabled", False):
+            raise ValueError("Compressed SHM requires cpu_ans_enabled=True and the matching codec")
         if manager_uses_shm:
             if not load_from_shm:
                 # Creators publish fresh blocks in the current namespace.
@@ -1463,6 +1520,10 @@ class TensorManagerStateHandler:
             OSError: If the save fails before the file is replaced.
         """
         state_dict = state.to_dict()
+        # Disk profiles contain layout/plan only, never live codec payloads.
+        # Fresh checkpoint loading recalibrates exact blocks in the new runtime.
+        state_dict["ans_block_descriptors"] = {}
+        state_dict["version"] = TensorManagerState.SCHEMA_VERSION
         atomic_write_json(file_path, state_dict)
 
     @staticmethod

@@ -238,7 +238,7 @@ config = OffloadConfig(pinned_memory=False)
 
 `pinned_memory_mode` controls *how* the pinning is done:
 
-- `"host_register"` (default) — `cudaHostRegister`. Pins the existing allocation in place; no copy, no power-of-two rounding. Requires CUDA; on a CUDA host with a broken `cudart` binding, falls back to `"torch"` with a warning. On a CPU-only host, `pinned_memory=True` raises `RuntimeError` at `OffloadManager`/`TensorManager` construction — set `pinned_memory=False` for CPU-only deployments.
+- `"host_register"` (default) — `cudaHostRegister`. Pins the existing allocation in place; no copy, no power-of-two rounding. Requires CUDA; on a CUDA host with a broken `cudart` binding, raw-only offloading falls back to `"torch"` with a warning, but CPU-ANS raises `RuntimeError`. On a CPU-only host, `pinned_memory=True` raises `RuntimeError` at `OffloadManager`/`TensorManager` construction — set `pinned_memory=False` for CPU-only deployments.
 - `"torch"` — `tensor.pin_memory()`. Copies the tensor into a fresh pinned allocation from PyTorch's caching pinned allocator, which rounds the allocation up to the next power of two and can substantially inflate host memory usage.
 
 In both modes, FlexTensor allocates each [host block](../glossary.md#host-block) of one huge page or more itself: the block starts on a huge-page boundary, uses transparent huge pages, and is pinned in place with `cudaHostRegister`. This speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses, and these blocks are not rounded up to a power of two. Smaller blocks are pinned as described for each mode above, so in `"torch"` mode they are still rounded up to a power of two. If the larger blocks land on small pages, FlexTensor logs a warning that names `/sys/kernel/mm/transparent_hugepage/enabled`. In `"torch"` mode on a host without a usable `cudart`, blocks are pinned with `tensor.pin_memory()` instead.
@@ -255,10 +255,16 @@ FT_PINNED_MEMORY_MODE=torch            # PyTorch's pinned allocator
 ```
 
 !!! note "Scope of `pinned_memory_mode`"
-    `pinned_memory_mode` only controls how the **non-SHM allocator path** pins host memory. When `shm_enabled=True` and `pinned_memory=True`, the SHM segment itself is registered in place via `cudaHostRegister` regardless of the mode you choose — POSIX shared-memory buffers can't be re-allocated through PyTorch's pinned allocator. This is why `OffloadConfig(shm_enabled=True, pinned_memory=True, pinned_memory_mode="torch")` already gives you in-place pinning for the SHM segment.
+    `pinned_memory_mode` controls how the **ordinary non-SHM weight and raw-block paths** pin host memory. When `shm_enabled=True` and `pinned_memory=True`, the SHM segment itself is registered in place via `cudaHostRegister` regardless of the mode you choose — POSIX shared-memory buffers can't be re-allocated through PyTorch's pinned allocator. This is why `OffloadConfig(shm_enabled=True, pinned_memory=True, pinned_memory_mode="torch")` already gives you in-place pinning for the SHM segment.
 
-    SHM mappings and the non-SHM `"host_register"` path use `cudaHostRegisterPortable` through
-    `torch.cuda.cudart()`. The non-SHM `"torch"` path pins weights outside blocks with `tensor.pin_memory()` and copies
+    [CPU-ANS compressed payloads](../how-to/lossless-compression.md#pinned-memory-footprint)
+    require `pinned_memory_mode="host_register"` and use page-aligned, in-place
+    registrations to avoid power-of-two rounding. This requirement also applies to
+    SHM creators and followers. CPU-ANS fails if registration is unavailable; it does
+    not fall back to PyTorch pinning.
+
+    SHM mappings, CPU-ANS payloads, and the non-SHM `"host_register"` path use `cudaHostRegisterPortable` through
+    `torch.cuda.cudart()`. The ordinary non-SHM `"torch"` path pins weights outside blocks with `tensor.pin_memory()` and copies
     into a PyTorch-managed pinned allocation. CUDA host registration is process-local, so every
     process that attaches to an SHM segment registers its own mapping and unregisters it during
     teardown. CuPy is not required.
@@ -266,7 +272,7 @@ FT_PINNED_MEMORY_MODE=torch            # PyTorch's pinned allocator
 !!! note "Resolved mode vs. requested mode"
     `OffloadConfig.pinned_memory_mode` always reports the value you set; it never mutates. Two construction-time outcomes can differ from a naive read of the field:
 
-    - **CUDA available, cudart binding broken/missing** — `TensorManager` falls back from `"host_register"` to `"torch"` and emits a `WARNING` log naming the cause; pinning still happens via `torch.Tensor.pin_memory()`.
+    - **CUDA available, cudart binding broken/missing** — for raw-only offloading, `TensorManager` falls back from `"host_register"` to `"torch"` and emits a `WARNING` log naming the cause; pinning still happens via `torch.Tensor.pin_memory()`. CPU-ANS rejects this fallback and raises `RuntimeError` before allocating offload buffers.
     - **CUDA unavailable** — `pinned_memory=True` raises `RuntimeError` at `OffloadManager`/`TensorManager` construction. Offloading without a GPU has no purpose, and silently degrading to pageable transfers would mask the misconfiguration as a perf regression. Set `pinned_memory=False` on intentional CPU-only deployments.
 
 #### GPU Memory Limit
@@ -361,7 +367,17 @@ when the underlying models need to retain those values after release.
 Compiled forwards are supported, but strategy replanning is disabled for shared
 sessions because published blocks must remain fixed. Failed initialization
 publishes the creator error before cleanup when possible. Failed cleanup retains
-the remaining resources so `close()` can be retried.
+the remaining resources so `close()` can be retried. To keep the underlying
+models usable, preserve their weights on close:
+
+```python
+session.close(preserve_models=True)
+```
+
+If block cleanup fails partway through, resolve the reported cause and retry the
+same call on the same session. Already restored weights remain intact, and cleanup
+retries the remaining resource handles rather than reading released blocks. Do not
+switch to discarding models as a workaround when you still need their weights.
 
 If workers were killed before closing, reclaim their resources explicitly with
 [`cleanup_namespace(...)`][flextensor.shared_offload.SharedOffloadSession.cleanup_namespace]:
@@ -530,7 +546,40 @@ FlexTensor supports different transfer strategies:
 | `allocation_block_transfer` | Pre-allocated GPU blocks | Most production workloads |
 | `raw_block_transfer` | Direct memory management | Maximum efficiency |
 
-The default `allocation_block_transfer` provides a good balance of performance and memory efficiency by pre-allocating GPU memory blocks and reusing them across layers.
+Both block loaders pre-allocate GPU buffers and reuse them across transfers. The default
+`allocation_block_transfer` adds padding to align tensor starts to 128-byte boundaries.
+`raw_block_transfer` packs tensor bytes consecutively without padding, so each tensor's start
+must already be a multiple of its element size. For example, a three-byte `uint8` tensor followed
+by a float32 scalar is not valid raw packing: the scalar would start at byte 3 rather than a
+multiple of 4. The raw loader rejects such layouts before packing changes any source weights;
+aligned scalars still work. This requirement applies with or without CPU-ANS.
+
+For mixed-dtype layouts that need padding, select `allocation_block_transfer` explicitly. See
+[raw-loader alignment errors](../how-to/troubleshooting.md#raw-loader-alignment-errors) for an example.
+
+#### Lossless CPU-ANS
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `cpu_ans_enabled` | bool | `False` | Experimental, opt-in compressed CPU backing only for exact raw-selected blocks that are byte-exact, resource-admitted, strictly smaller, and faster to transfer plus decode. Requires pinned block transfers, `pinned_memory_mode="host_register"`, usable CUDA host registration, and the optional compression extra matching the CUDA stack. See [validation limits](../how-to/lossless-compression.md#validation-limits). |
+| `ans_buffer_bytes` | int | `536870912` (512 MiB) | Maximum shared compressed GPU staging per loader, not the block size or total codec memory. Must exceed 1 MiB and fit a worst-case native chunk; larger blocks use multiple batches. |
+| `ans_memory_accounting` | bool | `False` | Apply the remaining configured GPU budget to codec allocations. By default codec memory is additional; when a GPU budget applies (`max_gpu_mem_fraction` or a vLLM-derived budget), a warning names the possible overage, and without one no warning is emitted. Physical-memory checks and actual reporting always remain active. `True` checks leftover headroom; it does not reserve codec memory during planning. Inert without CPU-ANS. |
+
+The raw strategy, GPU residency, block assignment, and transfer schedule remain
+unchanged. An ANS winner retains compressed backing **without a raw backup**;
+rejected candidates stay raw. Startup calibration can temporarily require more
+memory than raw-only setup. Native workspace and descriptors are additional to
+the staging limit and are included in actual codec GPU-memory reporting in both modes.
+Release and rebuild an active CPU-ANS manager before changing `ans_memory_accounting`.
+
+Set these through Python configuration or `FT_CPU_ANS_ENABLED`,
+`FT_ANS_BUFFER_BYTES`, and `FT_ANS_MEMORY_ACCOUNTING=on/off` when using an environment-based configuration loader. CPU-ANS
+also requires the default `pinned_memory_mode="host_register"` / `FT_PINNED_MEMORY_MODE=host_register`;
+an explicit `"torch"` override is rejected when CPU-ANS is enabled. See
+[Use lossless CPU-ANS offloading](../how-to/lossless-compression.md) for installation,
+selection measurements, SHM/profile compatibility, restoration, and qualification
+limits. These options are fixed after manager initialization; release and rebuild
+to change them.
 
 #### Minimum Blocks
 
@@ -710,7 +759,7 @@ For ready-to-use starting configurations covering memory-constrained systems, pe
 | **Core** | `enabled`, `gpu_device` | Set based on deployment |
 | **Memory** | `pinned_memory`, `max_gpu_mem_fraction`, `shm_enabled` | Balance memory vs. performance |
 | **Profiling** | `discovery_iters` (only when `skip_discovery=False`), `profiling_iters` | More iters = more accurate |
-| **Transfer** | `transfer_mode`, `num_blocks`, `min_blocks` | Default works for most cases |
+| **Transfer** | `transfer_mode`, `num_blocks`, `min_blocks`, `cpu_ans_enabled`, `ans_buffer_bytes`, `ans_memory_accounting` | Raw by default; CPU-ANS is opt-in |
 | **Debug** | `enable_diagnostics`, `enable_instrumentation`, `offload_timing` | Only when troubleshooting / measuring |
 
 Start with defaults, measure performance, and tune based on your specific workload characteristics. The profiling system will adapt to your model's actual behavior, so explicit strategy configuration is rarely needed.

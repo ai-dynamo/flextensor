@@ -50,6 +50,9 @@ Each manager holds a reference to the pool. Releasing one leaves other models
 usable; releasing the last drops shared storage and resets the pool for reuse.
 The next allocation is sized from the new layouts, keeping an explicit
 `max_bytes` limit. Retire CUDA graphs before releasing their managers.
+If block cleanup fails partway through, the manager stays attached until its
+remaining blocks are released. Other managers can finish releasing without
+freeing the pool storage that the failed cleanup still needs.
 
 Strategy replan is not supported while using a shared pool. Requests are rejected
 before changing the active loader, so the existing models remain usable. Prepare
@@ -106,6 +109,15 @@ Streaming mode continues transferring weights during inference.
 The claim remains exclusive across partial forwards and repeated decoder steps.
 Keep the entire operation on the acquiring thread and CUDA stream. Competing
 claims currently raise an error; queue concurrent requests in the application.
+
+Always wrap direct partial-model calls, including individual offload units, in a
+claim. Calls that bypass both the proxy and a claim do not establish a complete
+request boundary: a non-first unit can read stale shared weights, while a call
+that misses the last trap can leave the pool reserved. After a failed or abandoned
+direct call has ended, release its manager on the same host thread before handing
+the pool to another model. [CPU-ANS restoration](lossless-compression.md#profiles-shared-memory-compilation-and-ranks)
+drains that loader's pending transfers and clears its abandoned reservation; it
+does not revoke an explicit claim or another model's or thread's reservation.
 
 
 ## Disable private resident weights

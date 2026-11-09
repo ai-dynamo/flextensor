@@ -63,6 +63,11 @@ class AllocationBlock:
         if type(self.memory_alignment) is not int or self.memory_alignment <= 0:
             raise ValueError(f"memory_alignment must be a positive integer, got {self.memory_alignment!r}")
         self.load_from_shm: bool = config.get("load_from_shm", False)
+        # ANS creators select a representation before publishing any shared bytes;
+        # followers use layout-only meta blocks for compressed payloads.
+        self.defer_shm: bool = config.get("defer_shm", False)
+        self.layout_only: bool = config.get("layout_only", False)
+        self.retire_source_pins: bool = config.get("retire_source_pins", False)
         self.shm_ptr: Any = None
         self.c_buf: Any = None
         self.is_memory_creator = True
@@ -82,7 +87,7 @@ class AllocationBlock:
 
     def allocate(self) -> list[torch.Tensor]:
         self._prepare_block()
-        if self.is_memory_creator:
+        if self.is_memory_creator and not self.layout_only:
             self._tensors_to_memory_block()
         self.tensors.clear()
         return self.views
@@ -128,6 +133,8 @@ class AllocationBlock:
                 self.shm_block.close()
                 self.shm_block = None
             lock.close()
+        if self.retire_source_pins and self.block is not None:
+            self.host_pinner.release_registered(self.block)
         self.block = None
         self.views = []
         self.tensors = []
@@ -139,11 +146,13 @@ class AllocationBlock:
             self.memory_alignment,
         )
 
-        self.block = self._make_base_block(tensor_offset, device=self.device, pin_memory=self.pinned_memory)
+        self.block = self._make_base_block(
+            tensor_offset, device="meta" if self.layout_only else self.device, pin_memory=self.pinned_memory
+        )
         self._prepare_views()
 
     def _make_base_block(self, nbytes: int, device: str = "cpu", pin_memory: bool = False) -> torch.Tensor:
-        if self.shm_block_name is not None and device == "cpu":
+        if self.shm_block_name is not None and device == "cpu" and not self.defer_shm:
             # Use shared memory
             # Assume at least 1 GiB/s host registration; tune this if slower hosts appear.
             lock_acquire_timeout = (
@@ -190,6 +199,8 @@ class AllocationBlock:
         for view, tensor in zip(self.views, self.tensors, strict=False):
             view.copy_(tensor)
             if self.release_tensor_memory:
+                if self.retire_source_pins:
+                    self.host_pinner.release_registered(tensor)
                 # Release tensor memory immediately after copying to reduce peak memory
                 # This replaces the underlying storage with an empty tensor while keeping
                 # the same tensor object ID (important for downstream ID-based lookups)

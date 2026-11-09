@@ -16,6 +16,12 @@ governed solely by their own terms, conditions, and licenses.
 | --- | --- |
 | NVIDIA PyTorch Container | <https://catalog.ngc.nvidia.com/orgs/nvidia/containers/pytorch> |
 | NVIDIA vLLM Container | <https://catalog.ngc.nvidia.com/orgs/nvidia/containers/vllm> |
+| NVIDIA nvCOMP (`nvidia-libnvcomp-cu13`) | <https://pypi.org/project/nvidia-libnvcomp-cu13/> |
+| NVIDIA nvCOMP (`nvidia-libnvcomp-cu12`) | <https://pypi.org/project/nvidia-libnvcomp-cu12/> |
+
+The nvCOMP wheels are installed only through the optional `compression` and
+`compression-cu12` extras. They are governed by the NVIDIA nvCOMP Software
+Development Kit License Agreement, not by the Apache License 2.0.
 
 ## Third-Party Container Images
 

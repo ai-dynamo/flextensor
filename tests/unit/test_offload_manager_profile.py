@@ -1143,6 +1143,27 @@ class TestOffloadFromState:
         with pytest.raises(RuntimeError, match="cleanup is incomplete"):
             manager.offload_from_state(model, state, config=OffloadConfig(pinned_memory=False))
 
+    @pytest.mark.parametrize(("manager_ans", "config_ans"), [(True, False), (False, True)])
+    def test_blocked_release_retries_only_for_live_ans_manager(self, manager_ans, config_ans):
+        tensor_manager = MagicMock()
+        tensor_manager.cpu_ans_enabled = manager_ans
+        manager = OffloadManager("ans-release-retry")
+        manager._tensor_manager = tensor_manager
+        manager._current_phase = OffloadPhase.INFERENCE
+        manager._cleanup_blocked = True
+        manager.config = OffloadConfig(
+            transfer_mode="raw_block_transfer", pinned_memory_mode="host_register", cpu_ans_enabled=config_ans
+        )
+
+        if manager_ans:
+            manager.release()
+            tensor_manager.release_memory.assert_called_once()
+            assert manager._tensor_manager is None
+        else:
+            with pytest.raises(RuntimeError, match="cleanup is incomplete"):
+                manager.release()
+            tensor_manager.release_memory.assert_not_called()
+
     def test_postmigration_snapshot_failure_cleans_inactive_manager(self):
         model = SimpleModel()
         state = _state_for_model(model)

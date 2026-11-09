@@ -5,6 +5,8 @@ import re
 import tomllib
 from collections.abc import Iterable
 
+import pytest
+
 
 def _dependency_names(dependencies: Iterable[str | dict[str, str]]) -> set[str]:
     names = set()
@@ -37,6 +39,29 @@ def test_development_dependencies_are_dependency_groups() -> None:
     assert {"include-group": "test"} in dependency_groups["all"]
     assert {"include-group": "dev"} in dependency_groups["all"]
     assert {"include-group": "docs"} in dependency_groups["all"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "dependency"),
+    [
+        ("compression", "nvidia-libnvcomp-cu13==5.3.0.16"),
+        ("compression-cu12", "nvidia-libnvcomp-cu12==5.3.0.16"),
+    ],
+)
+def test_compression_extras_only_add_nvcomp(extra: str, dependency: str) -> None:
+    """Keep PyTorch's Triton provider instead of installing an overlapping distribution."""
+    pyproject_path = pathlib.Path(__file__).parents[2] / "pyproject.toml"
+    pyproject = tomllib.loads(pyproject_path.read_text())
+
+    assert pyproject["project"]["optional-dependencies"][extra] == [dependency]
+
+
+def test_cpu_ans_integration_requirements_only_add_nvcomp() -> None:
+    """The local test runner must also preserve the environment's Triton provider."""
+    requirements_path = pathlib.Path(__file__).parents[2] / "tests/integration/L0_cpu_ans/requirements.txt"
+    dependencies = [line.partition("#")[0].strip() for line in requirements_path.read_text().splitlines()]
+
+    assert [dependency for dependency in dependencies if dependency] == ["nvidia-libnvcomp-cu13==5.3.0.16"]
 
 
 def test_mutmut_targets_cpu_safe_core_logic() -> None:

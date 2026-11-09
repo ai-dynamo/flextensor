@@ -307,9 +307,11 @@ CUDA graphs — instead of the eager timings collected during the
 which returns the number of forwards (or graph replays) to drive; FlexTensor
 measures across them, then rebuilds the strategy and its loader.
 
-A replan can only rebuild while FlexTensor still holds the **source weights**:
-the original CPU weight copies retained before the first inference loader was
-built. A successful rebuild consumes them, so it cannot be repeated.
+A replan can only rebuild while FlexTensor still has access to the **source
+weights**: the original values, not stale rolling GPU-slot contents. Raw offloading
+retains CPU copies before the first inference loader is built; CPU-ANS reconstructs
+those values from canonical raw/compressed backing without a duplicate raw snapshot.
+A successful rebuild consumes this one-shot availability, so it cannot be repeated.
 `OffloadManager.strategy_replan_status` reports whether a replan is available
 and whether it applied.
 
@@ -350,6 +352,17 @@ huge-page boundary, uses transparent huge pages, and is registered in place with
 `cudaHostRegister`, which speeds up host-to-device copies on many hosts, most
 where the IOMMU translates DMA addresses. With SHM, host blocks live in the
 shared segment instead.
+
+### CPU-ANS
+
+An optional block retrieval path using nvCOMP's lossless **Asymmetric Numeral
+Systems (ANS)** codec. The canonical compressed payload resides on CPU; retrieval
+transfers compressed bytes to GPU and decodes the original raw block into its
+existing output slot. It changes neither model dtype nor the raw planner's
+placement. A winner must be byte-exact, resource-admitted, strictly smaller, and
+strictly faster to retrieve, and retains no persistent raw backup.
+
+See: [Use lossless CPU-ANS offloading](how-to/lossless-compression.md)
 
 ### Transfer Window
 

@@ -48,6 +48,18 @@ Repository = "https://github.com/ai-dynamo/flextensor"
 Issues = "https://github.com/ai-dynamo/flextensor/issues"
 Changelog = "https://github.com/ai-dynamo/flextensor/blob/main/CHANGELOG.md"
 
+[project.optional-dependencies]
+# Use PyTorch's matching Triton build. NGC may package it as pytorch-triton;
+# requiring triton here would install a second distribution over the same module.
+compression = [
+    # Pinned ANS ABI and explicit FP8 symbol hints; no model dtype conversion.
+    "nvidia-libnvcomp-cu13==5.3.0.16",
+]
+compression-cu12 = [
+    # Alternative to compression, not an additional extra: the wheels share library paths.
+    "nvidia-libnvcomp-cu12==5.3.0.16",
+]
+
 [dependency-groups]
 test = [
     "mutmut>=3.6.0",
@@ -189,6 +201,9 @@ pytest_add_cli_args_test_selection = [
 managed = true
 # uv pip install gained --group support in 0.6.7; Makefile and downstream CI use it for dependency groups.
 required-version = ">=0.6.7"
+conflicts = [
+    [{ extra = "compression" }, { extra = "compression-cu12" }],
+]
 
 [tool.importlinter]
 root_package = "flextensor"

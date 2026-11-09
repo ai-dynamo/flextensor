@@ -208,6 +208,21 @@ class SharedGpuBlocks:
         """
         if self.defer_allocation and (not self._allocation_started or self._pending_layouts or self._allocation_failed):
             raise RuntimeError("Shared models are not ready; call pool.allocate() after preparing all models")
+        return self._acquire(owner)
+
+    def _acquire_unready(self, owner: Any) -> None:
+        """Lease allocated slots without requiring completed model bindings.
+
+        CPU-ANS uses this during calibration and recovery after failed binding.
+        Normal owner, thread, and stream exclusion still applies. The caller must
+        synchronize its work and release with ``end_forward(filled=False)``;
+        this acquisition does not itself invalidate cached weights on release.
+        """
+        if self._storage is None:
+            raise RuntimeError("Shared GPU storage is unavailable for preparation")
+        self._acquire(owner)
+
+    def _acquire(self, owner: Any) -> bool:
         stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
         thread = threading.get_ident()
         with self._lock:
@@ -269,6 +284,21 @@ class SharedGpuBlocks:
                 self._forward_owner = None
                 self._lease_thread = None
                 self._lease_stream = None
+
+    def _check_restore_owner(self, loader: Any, *, restore_owner: Any) -> None:
+        """Allow restoration only alongside this loader/decoder on the current thread.
+
+        Device synchronization cannot stop a live forward on another thread from
+        submitting more work. Check before the loader changes transfer bookkeeping.
+        The decoder may retain its own lease after a failed synchronization; it must
+        still acquire/reenter that lease before writing slots on a restoration retry.
+        """
+        with self._lock:
+            if self._forward_owner is not None and (
+                (self._forward_owner is not loader and self._forward_owner is not restore_owner)
+                or self._lease_thread != threading.get_ident()
+            ):
+                raise RuntimeError("SharedGpuBlocks: concurrent forwards; another lease is active")
 
     def abort_forward(self, owner: Any, *, release_all: bool = True) -> None:
         """Quiesce an aborted lease before making storage available again."""

@@ -12,6 +12,7 @@ behaviours.
 """
 
 import weakref
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -142,6 +143,58 @@ def test_failed_controller_does_not_detach_other_clients() -> None:
     assert pool.storage is None
 
 
+@pytest.mark.parametrize("ans_enabled", [False, True])
+@pytest.mark.parametrize("fail_commit", [False, True])
+def test_deferred_readiness_is_published_only_after_commit(
+    monkeypatch: pytest.MonkeyPatch, ans_enabled: bool, fail_commit: bool
+) -> None:
+    pool = SharedGpuBlocks(device="cpu", defer_allocation=True)
+    controller, tensors_map = _build_controller(release_tensor_memory=True, pool=pool)
+    rollback = controller._construction_rollback
+    commit = rollback.commit
+    phases: list[str] = []
+
+    def prepare(_stream: object, *, slots_ready: bool) -> None:
+        assert slots_ready and not controller.shared_ready
+        assert rollback._tensor_rollbacks
+        phases.append("prepare")
+
+    if ans_enabled:
+        controller.ans_transfer = Mock(stream=Mock(spec=torch.cuda.Stream), prepare=Mock(side_effect=prepare))
+
+    def bind() -> None:
+        assert not controller.shared_ready
+        assert controller.get_tensor_id_to_view_mapping() is controller.tensor_id_to_view_map
+        assert controller.tensor_id_to_view_map and rollback._tensor_rollbacks
+        phases.append("bind")
+
+    def checked_commit() -> None:
+        assert not controller.shared_ready
+        assert controller._shared_model_binding is None
+        assert rollback._tensor_rollbacks
+        phases.append("commit")
+        if fail_commit:
+            raise RuntimeError("injected commit failure")
+        commit()
+
+    controller.defer_model_binding(bind)
+    monkeypatch.setattr(rollback, "commit", checked_commit)
+    try:
+        if fail_commit:
+            with pytest.raises(RuntimeError, match="injected commit failure"):
+                pool.allocate()
+            assert not controller.shared_ready and rollback._tensor_rollbacks
+            controller.shutdown()
+            assert torch.equal(tensors_map[1], torch.arange(64, dtype=torch.uint8))
+        else:
+            pool.allocate()
+            assert controller.shared_ready and not rollback._tensor_rollbacks
+        assert phases == (["prepare"] if ans_enabled else []) + ["bind", "commit"]
+    finally:
+        controller.shutdown()
+    assert pool.storage is None
+
+
 def test_failed_deferred_binding_can_be_released_and_reused(monkeypatch) -> None:
     pool = SharedGpuBlocks(device="cpu", defer_allocation=True)
     a, _ = _build_controller(release_tensor_memory=False, pool=pool)
@@ -161,9 +214,13 @@ def test_failed_deferred_binding_can_be_released_and_reused(monkeypatch) -> None
     b.shutdown()
 
 
-def test_pool_stays_alive_until_failed_cleanup_is_retried(monkeypatch) -> None:
-    pool = SharedGpuBlocks(device="cpu")
+@pytest.mark.parametrize("deferred", [False, True])
+def test_pool_stays_alive_until_failed_cleanup_is_retried(monkeypatch: pytest.MonkeyPatch, deferred: bool) -> None:
+    pool = SharedGpuBlocks(device="cpu", defer_allocation=deferred)
     controller, _ = _build_controller(release_tensor_memory=False, pool=pool)
+    other, _ = _build_controller(release_tensor_memory=False, pool=pool)
+    if deferred:
+        pool.allocate()
     block = controller._owned_blocks[-1]
     release = block.release
 
@@ -171,12 +228,22 @@ def test_pool_stays_alive_until_failed_cleanup_is_retried(monkeypatch) -> None:
         raise RuntimeError("release failed")
 
     monkeypatch.setattr(block, "release", fail)
-    with pytest.raises(RuntimeError, match="cleanup remains incomplete"):
+    try:
+        with pytest.raises(RuntimeError, match="cleanup remains incomplete"):
+            controller.shutdown()
+        assert pool._clients == {controller._shared_layout_key, other._shared_layout_key}
+        assert controller._owned_blocks == [block]
+        other.schedule_transfer("model.layers.0", non_blocking=False)
+        assert torch.equal(other.tensor_id_to_view_map[1], torch.arange(64, dtype=torch.uint8))
+        other.shutdown()
+        assert pool.storage is not None and pool._clients == {controller._shared_layout_key}
+        monkeypatch.setattr(block, "release", release)
         controller.shutdown()
-    assert pool.storage is not None
-    monkeypatch.setattr(block, "release", release)
-    controller.shutdown()
-    assert pool.storage is None
+        assert pool.storage is None and pool._clients == set()
+    finally:
+        monkeypatch.setattr(block, "release", release)
+        controller.shutdown()
+        other.shutdown()
 
 
 @pytest.mark.skipif(host_pinning._huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001

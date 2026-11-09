@@ -34,6 +34,42 @@ cd flextensor
 pip install .
 ```
 
+## Optional Lossless Compression
+
+**Experimental:** CPU-ANS offloading requires a compatible Linux CUDA environment
+and one pinned nvCOMP variant. See the [validation limits](how-to/lossless-compression.md#validation-limits)
+before deploying it. Choose **one** extra for your CUDA stack:
+
+```bash
+# CUDA 12
+pip install 'flextensor[compression-cu12]'
+# OR CUDA 13
+pip install 'flextensor[compression]'
+```
+
+For a source checkout, use `'.[compression-cu12]'` or `'.[compression]'` instead.
+These install `nvidia-libnvcomp-cu12==5.3.0.16` or
+`nvidia-libnvcomp-cu13==5.3.0.16`, respectively. Do not install both:
+the nvCOMP wheels share library paths, so initialization rejects co-installation.
+Select a compatible CUDA-enabled PyTorch build separately. The extras do not switch
+PyTorch's CUDA build.
+
+CPU-ANS also requires the compatible Triton provided by your PyTorch installation
+or container. The extras do not install Triton separately: some containers ship it
+as `pytorch-triton`, and adding the `triton` distribution can overwrite the same
+Python module and break `torch.compile`. Do not install or upgrade Triton
+independently. For custom PyTorch builds, provide a compatible Triton build.
+
+Install into a new environment when testing rather than changing an existing
+serving stack blindly. See
+[Use lossless CPU-ANS offloading](how-to/lossless-compression.md) for configuration
+and validation limits. Ordinary raw offloading does not require this extra.
+
+The nvCOMP wheels are not part of FlexTensor and are governed by the NVIDIA nvCOMP
+Software Development Kit License Agreement, not by the Apache License 2.0. Review
+those terms before installing either extra. See
+[External Materials](https://github.com/ai-dynamo/flextensor/blob/main/EXTERNAL_MATERIALS.md).
+
 ## Development Installation
 
 For development, install with all dependency groups:

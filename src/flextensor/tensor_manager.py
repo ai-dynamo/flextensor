@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 
 import psutil
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from flextensor._logging import ensure_diagnostics_visible, get_diagnostics_logger
+from flextensor.allocation_block import AllocationBlock
 from flextensor.benchmark_tensor_mode import BenchmarkReplace, NoOpBenchmark, TensorBenchmarkMode
 from flextensor.collectors import (
     IterativeLayerStatistics,
@@ -276,6 +278,9 @@ class TensorManager:
         max_gpu_mem_fraction: float | None = None,
         profile_mode: ProfileMode = "view",
         *,
+        cpu_ans_enabled: bool = False,
+        ans_buffer_bytes: int = 512 << 20,
+        ans_memory_accounting: bool = False,
         _direct_mode: bool = True,
         _use_trace_tensor: bool = False,
         _rearrange_transfers: bool = False,
@@ -300,9 +305,10 @@ class TensorManager:
             pinned_memory_mode: How to pin CPU tensors when ``pinned_memory=True``.
                 ``"host_register"`` (default) uses ``cudaHostRegister`` to pin in place
                 (no copy, lower peak host RAM); ``"torch"`` uses
-                :meth:`torch.Tensor.pin_memory` (fresh pinned copy). On a CUDA host whose cudart binding is broken or
-                missing, the requested mode falls back to ``"torch"`` with a WARNING
-                log naming the cause. On a CPU-only host, ``pinned_memory=True``
+                :meth:`torch.Tensor.pin_memory` (fresh pinned copy). On a CUDA host whose
+                cudart binding is broken or missing, raw offloading falls back to
+                ``"torch"`` with a WARNING log naming the cause. CPU-ANS requires
+                ``"host_register"`` and rejects that fallback. On a CPU-only host, ``pinned_memory=True``
                 raises ``RuntimeError`` at construction — set ``pinned_memory=False``
                 for CPU-only deployments. SHM segments built with
                 ``pinned_memory=True`` register in place regardless of this setting;
@@ -345,6 +351,11 @@ class TensorManager:
                   that rewrite tensor arguments per call, without patching the
                   model. Significant overhead, not torch.compile-compatible; only
                   valid with ``loader_type='strategy'``.
+            cpu_ans_enabled: Opt in to measured, compressed-only CPU-ANS block backing.
+                Requires pinned block transfers and usable ``pinned_memory_mode="host_register"``.
+            ans_buffer_bytes: Maximum compressed GPU staging bytes, shared by the loader.
+            ans_memory_accounting: Check codec allocations against remaining configured GPU headroom.
+                Defaults to False; physical-memory checks and actual memory reporting always remain active.
             _direct_mode: Internal — runtime family. ``True`` (default) uses the
                 model-patching runtime across warmup/profile/inference; ``False``
                 uses the indirect ``TorchFunctionMode`` runtime (requires
@@ -389,7 +400,23 @@ class TensorManager:
         self.release_tensors = True
         self.pinned_memory = pinned_memory
         self.pinned_memory_mode = pinned_memory_mode
+        if type(ans_buffer_bytes) is not int or ans_buffer_bytes <= 1 << 20:
+            raise ValueError("ans_buffer_bytes must be strictly greater than 1 MiB")
+        if cpu_ans_enabled and (loader_type not in BLOCK_TRANSFER_MODES or not pinned_memory):
+            raise ValueError("CPU-ANS requires pinned block transfers")
+        if cpu_ans_enabled and pinned_memory_mode != "host_register":
+            raise ValueError("CPU-ANS requires pinned_memory_mode='host_register'")
+        self.cpu_ans_enabled = cpu_ans_enabled
+        self.ans_buffer_bytes = ans_buffer_bytes
+        self.ans_memory_accounting = ans_memory_accounting
+        self._ans_memory_accounting_warned = False
+        self._ans_replan_available = False
         self.host_pinner: HostPinner = make_host_pinner(pinned_memory, pinned_memory_mode)
+        if cpu_ans_enabled and self.host_pinner.registry is None:
+            raise RuntimeError(
+                "CPU-ANS requires pinned_memory_mode='host_register', but CUDA host registration is unavailable; "
+                "PyTorch pinning fallback is not supported"
+            )
         self._benchmark_cls: type[TensorBenchmarkMode] = BenchmarkReplace if _use_trace_tensor else NoOpBenchmark
         if profile_mode not in _PROFILE_MODES:
             raise ValueError(f"Invalid profile_mode={profile_mode!r}; expected one of {_PROFILE_MODES!r}.")
@@ -540,7 +567,11 @@ class TensorManager:
         would read loader rolling-buffer views and corrupt the model, so it is
         refused — see :attr:`~flextensor.OffloadManager.strategy_replan_status`.
         """
-        return bool(self._first_loader_non_destructive or self._replan_source_data)
+        return bool(
+            self._first_loader_non_destructive
+            or self._replan_source_data
+            or getattr(self, "_ans_replan_available", False)
+        )
 
     def clear_replan_state(self) -> None:
         """Drop replan arming and any retained source-weight snapshot.
@@ -552,6 +583,7 @@ class TensorManager:
         """
         self._first_loader_non_destructive = False
         self._replan_source_data = {}
+        self._ans_replan_available = False
         self._replan_failed_reason = None
 
     @property
@@ -1143,6 +1175,15 @@ class TensorManager:
                 pre-replan loader). Ignored by the ``strategy`` loader.
         """
         self.trap_class = self._select_infer_trap_class()
+        if getattr(self, "cpu_ans_enabled", False):
+            from flextensor.compression.codec import validate_capacity
+            from flextensor.compression.nvcomp_ans import AnsLibrary
+
+            if self.device_gpu.type != "cuda":
+                raise ValueError("CPU-ANS requires a CUDA output device")
+            # Reject missing codecs or impossible chunk capacities before any
+            # destructive packing. No optional native import on the raw path.
+            validate_capacity(AnsLibrary(), self.ans_buffer_bytes)
 
         # Release profile-time rescuer pins before the inference loader takes over.
         if self.tensor_layer_loader is not None:
@@ -1236,23 +1277,29 @@ class TensorManager:
             )
         self._log_inference_diagnostics(block_data)
 
-        self._build_first_inference_loader(
-            lambda release: self._create_loader(loader_data, prepare_state=False, release_tensor_memory=release)
-        )
+        def build(release_tensor_memory: bool) -> None:
+            self._create_loader(loader_data, prepare_state=False, release_tensor_memory=release_tensor_memory)
+            if getattr(self, "cpu_ans_enabled", False):
+                controller = self.tensor_layer_loader.allocation_controller
+                self.tensor_manager_state.ans_block_descriptors = controller.ans_transfer.export()
+
+        self._build_first_inference_loader(build)
 
     def _build_first_inference_loader(self, build: Callable[[bool], None]) -> None:
         """Consume the one-shot replan arm and retain source weights only after a successful build."""
-        release_tensor_memory = not self._first_loader_non_destructive
+        # CPU-ANS restores offloaded originals from canonical backing, so it always releases sources.
+        release_tensor_memory = not self._first_loader_non_destructive or getattr(self, "cpu_ans_enabled", False)
         try:
             build(release_tensor_memory)
             if self._first_loader_non_destructive:
                 # Snapshot before prepare_final_model repoints params onto rolling views.
-                self._replan_source_data = {tid: self.tensors_map[tid].data for tid in self.tensors_map}
+                self._capture_replan_sources()
         except Exception:
             if self._first_loader_non_destructive:
                 # Also drop an earlier cycle's snapshot: replan's guard keys off this being
                 # non-empty and would rebuild from weights that no longer match the model.
                 self._replan_source_data = {}
+                self._ans_replan_available = False
                 logger.warning(
                     "FlexTensor: non-destructive first-loader arm consumed by a failed loader build or "
                     "source-weight snapshot; any subsequent build runs destructively, and a compiled "
@@ -1362,34 +1409,90 @@ class TensorManager:
             label_to_block_id,
             host_pinner=self.host_pinner,
             release_tensor_memory=release_tensor_memory,
+            retain_rollback=getattr(self, "cpu_ans_enabled", False),
         )
 
-        self.tensor_layer_loader = tensor_loader_class(
-            self.stats,
-            self.device_gpu,
-            label_to_block_id,
-            transfer_to_compute_map,
-            allocation_controller=block_controller,
-            offload_timing_collector=self._make_offload_timing_collector(),
-            piecewise_prefetch_policy=self._make_piecewise_prefetch_policy(),
-            unique_resident=unique_resident,
-            gpu_blocks=None,
-            pipelined_fill=pipelined_fill,
-        )
-
-        if prepare_state:
-            self.tensor_manager_state = self.prepare_tensor_manager_state(
-                self.loader_type,
-                allocation_ordered,
-                label_to_size_map,
-                block_sizes,
-                self.load_strategy,
-                {},  # release_strategy is empty for block loaders
-                label_to_block_id,
+        try:
+            self._configure_cpu_ans(block_controller, data)
+            self.tensor_layer_loader = tensor_loader_class(
                 self.stats,
+                self.device_gpu,
+                label_to_block_id,
                 transfer_to_compute_map,
-                shm_block_name_map=None,
+                allocation_controller=block_controller,
+                offload_timing_collector=self._make_offload_timing_collector(),
+                piecewise_prefetch_policy=self._make_piecewise_prefetch_policy(),
+                unique_resident=unique_resident,
+                gpu_blocks=None,
+                pipelined_fill=pipelined_fill,
             )
+            if prepare_state:
+                self.tensor_manager_state = self.prepare_tensor_manager_state(
+                    self.loader_type,
+                    allocation_ordered,
+                    label_to_size_map,
+                    block_sizes,
+                    self.load_strategy,
+                    {},  # release_strategy is empty for block loaders
+                    label_to_block_id,
+                    self.stats,
+                    transfer_to_compute_map,
+                    shm_block_name_map=None,
+                )
+        except BaseException as primary_error:
+            if getattr(self, "cpu_ans_enabled", False):
+                self.tensor_layer_loader = None
+                block_controller.abort_construction(primary_error)
+            raise
+        block_controller.commit_construction()
+
+    def _configure_cpu_ans(self, controller: Any, data: LoaderInputData) -> None:
+        if not getattr(self, "cpu_ans_enabled", False):
+            if self.load_from_shm and data.ans_block_descriptors:
+                raise ValueError("Compressed SHM requires cpu_ans_enabled=True")
+            return
+        from flextensor.compression.runtime import CpuAnsTransfer
+        from flextensor.tensor_processors import compute_reachable_tensor_map
+
+        mapped = set(controller.get_tensor_id_to_view_mapping())
+        # Keep slots and residency unchanged; count entire surviving storages
+        # once, including resident buffers/views not represented by statistics.
+        tensors = compute_reachable_tensor_map(self.model) if self.model is not None else self.tensors_map
+        resident_storages = {}
+        future_storages = {}
+        for tid, tensor in tensors.items():
+            if tid in mapped:
+                continue
+            storage = tensor.untyped_storage()
+            key = (tensor.device, StorageWeakRef(storage))
+            resident_storages[key] = storage.nbytes()
+            if tensor.device != self.device_gpu:
+                future_storages[key] = storage.nbytes()
+        budget = data.gpu_budget_bytes
+        if self._max_gpu_mem_fraction is not None:
+            total_bytes = torch.cuda.get_device_properties(self.device_gpu).total_memory
+            fraction_budget = int(total_bytes * self._max_gpu_mem_fraction)
+            budget = fraction_budget if budget is None else min(budget, fraction_budget)
+        if budget is not None:
+            budget = max(0, budget - sum(resident_storages.values()) - controller.get_gpu_memory_bytes())
+            if not self.ans_memory_accounting:
+                if not self._ans_memory_accounting_warned:
+                    logger.warning(
+                        "ans_memory_accounting=False: total FlexTensor GPU usage may exceed the GPU budget "
+                        "(max_gpu_mem_fraction when set). Physical-memory checks and actual codec-memory reporting "
+                        "remain enabled. Set ans_memory_accounting=True to enforce the remaining codec budget."
+                    )
+                    self._ans_memory_accounting_warned = True
+                budget = None
+        future_resident = sum(future_storages.values())
+        controller.ans_transfer = CpuAnsTransfer(
+            controller,
+            self.ans_buffer_bytes,
+            budget,
+            follower=self.load_from_shm,
+            descriptors=data.ans_block_descriptors if self.load_from_shm else None,
+            future_resident_bytes=future_resident,
+        )
 
     def _make_offload_timing_collector(self) -> OffloadTimingCollector:
         """Return an offload timing collector (disabled no-op when timing is off)."""
@@ -1506,11 +1609,13 @@ class TensorManager:
             shm_owner=self.shm_owner,
             host_pinner=self.host_pinner,
             release_tensor_memory=release_tensor_memory,
+            defer_shm=getattr(self, "cpu_ans_enabled", False),
+            compressed_labels=frozenset(data.ans_block_descriptors) if self.load_from_shm else frozenset(),
             shared_gpu_blocks=self.gpu_blocks,
         )
-
         tensor_layer_loader = None
         try:
+            self._configure_cpu_ans(block_controller, data)
             tensor_layer_loader = tensor_loader_class(
                 self.stats,
                 self.device_gpu,
@@ -1668,6 +1773,13 @@ class TensorManager:
             )
         )
 
+    def _capture_replan_sources(self) -> None:
+        if getattr(self, "cpu_ans_enabled", False):
+            self._ans_replan_available = True
+            self._replan_source_data = {}
+        else:
+            self._replan_source_data = {tid: self.tensors_map[tid].data for tid in self.tensors_map}
+
     def _compute_strategy_and_build_loader(
         self,
         *,
@@ -1746,6 +1858,7 @@ class TensorManager:
             if isinstance(block_sizes, list):
                 block_sizes = dict(enumerate(block_sizes))
             loader_data = LoaderInputData(
+                gpu_budget_bytes=max_gpu_mem_bytes,
                 allocation_ordered=self.block_data.allocation_ordered,
                 label_to_block_id=self.block_data.label_to_block_id,
                 transfer_to_compute_map=self.block_data.transfer_to_compute_map,
@@ -1808,6 +1921,9 @@ class TensorManager:
         Restores true CPU weights before the destructive rebuild, not stale
         loader-1 rolling-buffer views.
         """
+        if getattr(self, "_ans_replan_available", False):
+            self._restore_block_loader_tensor_data()
+            return
         restored = 0
         for tid, original in self._replan_source_data.items():
             param = self.tensors_map.get(tid)
@@ -1855,7 +1971,7 @@ class TensorManager:
         if not self.stats:
             logger.warning("FlexTensor re-plan: no layer statistics available; cannot re-plan.")
             return False
-        if not self._replan_source_data:
+        if not self._replan_source_data and not getattr(self, "_ans_replan_available", False):
             logger.warning(
                 "FlexTensor re-plan: original-weight snapshot is missing "
                 "(_first_loader_non_destructive was not armed before the first build, or the "
@@ -1890,7 +2006,8 @@ class TensorManager:
         expect_gpu_blocks = self.loader_type in {"allocation_block_transfer", "raw_block_transfer"}
         try:
             problems = self._release_loader_blocks(old_loader, expect_gpu_blocks=expect_gpu_blocks)
-        except TransferStreamSynchronizationError as error:
+        except Exception as error:
+            # Only synchronization and CPU-ANS teardown failures propagate; both stop the rebuild.
             self._orphaned_loaders.append((old_loader, expect_gpu_blocks))
             self._replan_failed_reason = f"{type(error).__name__}: {error}"
             raise
@@ -1931,6 +2048,7 @@ class TensorManager:
         # into the new blocks and emptied); drop the snapshot so the host memory
         # it pinned can be reclaimed.
         self._replan_source_data = {}
+        self._ans_replan_available = False
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1941,6 +2059,7 @@ class TensorManager:
 
         Best-effort: a loader that fails again is dropped, since shutdown() is the
         last chance to free it and there is nothing further to retry against.
+        Synchronization and CPU-ANS teardown failures keep the remaining loaders for a retry.
         """
         if not self._orphaned_loaders:
             return
@@ -1949,7 +2068,7 @@ class TensorManager:
             # Missing block-release hooks must still count as failures on retry.
             try:
                 problems = self._release_loader_blocks(loader, expect_gpu_blocks=expect_gpu_blocks)
-            except TransferStreamSynchronizationError:
+            except Exception:
                 self._orphaned_loaders.extend(pending[index:])
                 raise
             if problems:
@@ -1960,11 +2079,24 @@ class TensorManager:
                     "; ".join(problems),
                 )
 
-    def _release_loader_blocks(self, loader: Any, *, expect_gpu_blocks: bool) -> list[str]:
+    def _release_loader_blocks(  # noqa: C901 - strict CPU-ANS teardown and best-effort release share one contract.
+        self, loader: Any, *, expect_gpu_blocks: bool
+    ) -> list[str]:
         """Release CPU/GPU blocks; return failures, including missing required hooks.
 
-        ``expect_gpu_blocks`` requires a GPU release hook. Synchronization errors propagate."""
+        ``expect_gpu_blocks`` requires a GPU release hook. Synchronization errors propagate, and so do
+        CPU-ANS teardown errors: its compressed backing is the only source copy."""
         if loader is None:
+            return []
+
+        controller = getattr(loader, "allocation_controller", None)
+        if (
+            isinstance(controller, (AllocationBlockController, RawBlockController))
+            and getattr(controller, "ans_transfer", None) is not None
+        ):
+            # Do not start a new generation after a failed sole-source teardown.
+            loader.shutdown()
+            controller.release_gpu_blocks()
             return []
 
         problems = []
@@ -2398,6 +2530,12 @@ class TensorManager:
 
     def _restore_block_loader_tensor_data(self) -> None:
         controller = getattr(self.tensor_layer_loader, "allocation_controller", None)
+        if (
+            isinstance(controller, (AllocationBlockController, RawBlockController))
+            and getattr(controller, "ans_transfer", None) is not None
+        ):
+            self._restore_ans_block_loader(controller)
+            return
         if isinstance(controller, AllocationBlockController):
             views_by_label = {label: block.views for label, block in controller.block_map_cpu.items()}
         elif isinstance(controller, RawBlockController):
@@ -2435,6 +2573,42 @@ class TensorManager:
                     )
                     set_tensor_data(tensor, restored_data)
 
+    def _restore_ans_block_loader(  # noqa: C901 - quiescing, recovery, and rebinding form one source handoff.
+        self, controller: RawBlockController | AllocationBlockController
+    ) -> None:
+        ans = controller.ans_transfer
+        if ans is None:
+            raise RuntimeError("CPU-ANS backing is not available")
+        # Restore only after all output consumers have finished. The decoder uses
+        # the same slots and must not be blocked by this loader's abandoned lease.
+        if self.device_gpu.type == "cuda":
+            torch.cuda.synchronize(self.device_gpu)
+        loader = self._runtime_preallocated_loader()
+        if loader is not None:
+            loader._quiesce_for_source_restore()  # noqa: SLF001 - manager owns the source-restoration boundary.
+        if isinstance(controller, AllocationBlockController) and not controller.shared_ready:
+            # No model binding or ANS source retirement happened before pool allocation.
+            # On a failed deferred bind, the retained construction ledger performs recovery.
+            controller.restore_deferred_sources()
+            return
+        for label in ans.layouts:
+            pending = set()
+            for tid in controller.label_to_cpu_tensor_id_map[label]:
+                current = get_tensor_data(self.tensors_map[tid])
+                loader_view = controller.tensor_id_to_view_map[tid]
+                if current.untyped_storage()._cdata == loader_view.untyped_storage()._cdata:  # noqa: SLF001
+                    pending.add(tid)
+            if not pending:
+                continue  # Already restored during a previous, interrupted handoff.
+            views = ans.cpu_views(label)
+            block = controller.block_map_cpu.get(label)
+            shared_raw = isinstance(block, AllocationBlock) and block.shm_block is not None
+            for tid, source in zip(controller.label_to_cpu_tensor_id_map[label], views, strict=True):
+                if tid in pending:
+                    restored = source.clone(memory_format=torch.preserve_format) if shared_raw else source
+                    set_tensor_data(self.tensors_map[tid], restored)
+            del views, source
+
     def _discard_block_loader_tensor_data(self) -> None:
         """Detach managed tensors from loader-owned storage without copying values.
 
@@ -2455,6 +2629,11 @@ class TensorManager:
             if current_storage == loader_storage:
                 discarded_data = torch.empty(0, dtype=current_data.dtype, device=current_data.device)
                 set_tensor_data(tensor, discarded_data)
+
+        if isinstance(controller, AllocationBlockController):
+            # Deferred ANS recovery must not reconstruct an explicitly discarded model.
+            # Cancel it only after every loader-backed tensor has been detached.
+            controller.cancel_construction_recovery()
 
     def _restore_owned_module_classes(self) -> None:
         """Remove this manager's getters, keeping failed restorations available for retry."""
@@ -2694,6 +2873,9 @@ class TensorManager:
                 refreshed_tensors_map[tensor_id] = replacement
             self.tensors_map = refreshed_tensors_map
 
+    def _bind_deferred_view_model(self, model: Any, controller: AllocationBlockController) -> None:
+        self._prepare_view_model_from_id_to_view_map(model, controller.get_tensor_id_to_view_mapping())
+
     def prepare_view_model(
         self, model: torch.nn.Module | dict[str, object] | ModelDict | None
     ) -> torch.nn.Module | dict[str, object] | ModelDict | None:
@@ -2702,9 +2884,7 @@ class TensorManager:
             block_controller = self.tensor_layer_loader.allocation_controller
             if isinstance(block_controller, AllocationBlockController) and not block_controller.shared_ready:
                 block_controller.defer_model_binding(
-                    lambda: self._prepare_view_model_from_id_to_view_map(
-                        new_model, block_controller.get_tensor_id_to_view_mapping()
-                    )
+                    lambda: self._bind_deferred_view_model(new_model, block_controller)
                 )
             else:
                 tensor_id_to_view_map = block_controller.get_tensor_id_to_view_mapping()

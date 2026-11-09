@@ -16,7 +16,7 @@ from flextensor import host_pinning
 from flextensor import tensor_manager as tm_module
 from flextensor.collectors import TensorStatistics
 from flextensor.core.transfer import TransferStreamSynchronizationError
-from flextensor.host_pinning import HostPinRegistry
+from flextensor.host_pinning import HostPinner, HostPinRegistry
 from flextensor.loaders import (
     PreallocatedBatchTransferTensorLoader,
     PreallocatedBatchTransferTensorLoaderReordered,
@@ -65,6 +65,66 @@ def test_host_register_mode_creates_registry(_fake_cudart_available) -> None:
     will dispatch to ``cudaHostRegister`` instead of ``tensor.pin_memory()``."""
     tm = _make_manager(pinned_memory_mode="host_register")
     assert isinstance(tm.host_pin_registry, HostPinRegistry)
+
+
+@pytest.mark.parametrize("loader_type", ["allocation_block_transfer", "raw_block_transfer"])
+@pytest.mark.parametrize("use_shm", [False, True])
+def test_ans_rejects_torch_before_pinner_construction(
+    loader_type: str, use_shm: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = MagicMock(return_value=HostPinner())
+    monkeypatch.setattr(tm_module, "make_host_pinner", factory)
+    with pytest.raises(ValueError, match="pinned_memory_mode='host_register'"):
+        _make_manager(cpu_ans_enabled=True, pinned_memory_mode="torch", loader_type=loader_type, use_shm=use_shm)
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("explicit_mode", [False, True])
+@pytest.mark.parametrize("loader_type", ["allocation_block_transfer", "raw_block_transfer"])
+@pytest.mark.parametrize("use_shm", [False, True])
+def test_ans_accepts_host_register(
+    _fake_cudart_available: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    explicit_mode: bool,
+    loader_type: str,
+    use_shm: bool,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "Event", MagicMock())
+    kwargs = {"pinned_memory_mode": "host_register"} if explicit_mode else {}
+    tm = _make_manager(cpu_ans_enabled=True, loader_type=loader_type, use_shm=use_shm, **kwargs)
+    try:
+        assert tm.cpu_ans_enabled and tm.pinned_memory_mode == "host_register"
+        assert isinstance(tm.host_pin_registry, HostPinRegistry)
+    finally:
+        tm.shutdown()
+
+
+@pytest.mark.parametrize("ans_enabled", [False, True])
+@pytest.mark.parametrize("explicit_mode", [False, True])
+def test_unavailable_registration_only_allows_raw_fallback(
+    ans_enabled: bool, explicit_mode: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: None)
+    monkeypatch.setattr(host_pinning, "_host_register_unavailability_reason", lambda: ("injected unavailable", None))
+    events = MagicMock()
+    monkeypatch.setattr(torch.cuda, "Event", events)
+    kwargs = {"pinned_memory_mode": "host_register"} if explicit_mode else {}
+    if ans_enabled:
+        with pytest.raises(RuntimeError, match=r"CPU-ANS requires.*host_register.*unavailable"):
+            _make_manager(cpu_ans_enabled=True, **kwargs)
+        events.assert_not_called()
+    else:
+        tm = _make_manager(**kwargs)
+        assert tm.host_pin_registry is None
+        tm.shutdown()
+    assert "injected unavailable" in caplog.text
+
+
+def test_ans_rejects_factory_returning_torch_pinner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tm_module, "make_host_pinner", lambda *_args: HostPinner())
+    with pytest.raises(RuntimeError, match=r"CPU-ANS requires.*host_register.*unavailable"):
+        _make_manager(cpu_ans_enabled=True, pinned_memory_mode="host_register")
 
 
 def test_invalid_mode_raises() -> None:

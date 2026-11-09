@@ -73,8 +73,8 @@ class OffloadConfig(BaseModel):
 
     - ``"host_register"`` (default) — ``cudaHostRegister``: pins the existing
       allocation in place (no copy, lower peak host memory). Requires a
-      loadable CUDA runtime; falls back to ``"torch"`` with a ``WARNING`` if
-      the runtime is unusable.
+      loadable CUDA runtime. If the runtime is unusable, raw-only offloading
+      falls back to ``"torch"`` with a ``WARNING``; CPU-ANS raises ``RuntimeError``.
     - ``"torch"`` — :meth:`torch.Tensor.pin_memory`: copies the tensor into a
       fresh pinned allocation.
 
@@ -88,10 +88,12 @@ class OffloadConfig(BaseModel):
     Has no effect when ``pinned_memory=False``.
     Can also be set via the ``FT_PINNED_MEMORY_MODE`` env var.
 
-    .. note:: Only controls the non-SHM allocator path. When
+    .. note:: Controls ordinary non-SHM weights and raw blocks. When
         ``shm_enabled=True`` *and* the SHM segment is built with
         ``pinned_memory=True``, that segment is registered in place via
-        ``cudaHostRegister`` regardless of this mode.
+        ``cudaHostRegister`` regardless of this mode. CPU-ANS requires
+        ``"host_register"`` and uses the same pinning backend for its
+        page-aligned compressed payloads; it fails if registration is unavailable.
 
     .. note:: Records the requested value and never mutates. Two
         construction-time outcomes can diverge from a naive read of this
@@ -99,7 +101,8 @@ class OffloadConfig(BaseModel):
 
         - **CUDA available, cudart binding broken/missing** —
           :class:`~flextensor.tensor_manager.TensorManager` falls back from
-          ``"host_register"`` to ``"torch"`` and emits a ``WARNING``.
+          ``"host_register"`` to ``"torch"`` and emits a ``WARNING`` for
+          raw offloading. CPU-ANS rejects that fallback with ``RuntimeError``.
         - **CUDA unavailable** — constructing
           :class:`~flextensor.tensor_manager.TensorManager` with
           ``pinned_memory=True`` raises ``RuntimeError``. Set
@@ -216,6 +219,37 @@ class OffloadConfig(BaseModel):
     ``raw_block_transfer``) do not support shared tensors between layers;
     use ``strategy`` for models with shared weights."""
 
+    cpu_ans_enabled: bool = Field(default=False)
+    """Experimental, opt-in lossless CPU-ANS for raw-selected blocks, only when strictly faster and smaller.
+
+    Winners retain compressed CPU backing only. Requires the matching optional
+    ``compression`` or ``compression-cu12`` extra, CUDA, a block transfer mode,
+    ``pinned_memory=True`` and ``pinned_memory_mode="host_register"`` with usable
+    CUDA host registration. Multi-GPU and full vLLM serving are not fully qualified;
+    see the CPU-ANS guide's validation limits before production use.
+    Can also be set via ``FT_CPU_ANS_ENABLED``.
+    """
+
+    ans_buffer_bytes: int = Field(default=512 << 20, gt=1 << 20, strict=True)
+    """Maximum compressed GPU staging bytes shared by a loader (default 512 MiB).
+
+    Must exceed 1 MiB and hold one native worst-case aligned chunk. Larger blocks
+    use multiple batched calls. Decode workspace is additional. Set via ``FT_ANS_BUFFER_BYTES``.
+    """
+
+    ans_memory_accounting: bool = Field(default=False)
+    """Apply the remaining configured GPU budget to CPU-ANS codec allocations.
+
+    By default, codec memory is additional to the weight-placement budget. When a
+    GPU budget is bypassed, a warning explains that total FlexTensor GPU usage may
+    exceed it. No warning is emitted when neither a fraction nor an originating budget is set.
+    Physical-memory safety checks and actual codec-memory reporting always remain enabled.
+    ``True`` restores the existing leftover-headroom check; it does not reserve codec
+    memory during planning. Has no effect when ``cpu_ans_enabled=False``.
+    Release and rebuild an active CPU-ANS manager to change this setting.
+    Can also be set via ``FT_ANS_MEMORY_ACCOUNTING=on/off``.
+    """
+
     num_blocks: int = Field(default=4, ge=2)
     """Number of memory blocks for block transfer loaders.
 
@@ -241,7 +275,8 @@ class OffloadConfig(BaseModel):
 
     When set, the strategy switches to *memory mode* and keeps peak GPU usage within this
     budget. At runtime, the fractional budget is capped by actual available GPU memory so
-    the strategy never targets more than what is free. When ``None``, the strategy operates
+    the strategy never targets more than what is free. CPU-ANS codec allocations are
+    additional unless ``ans_memory_accounting=True``. When ``None``, the strategy operates
     in *latency mode* with no explicit memory constraint. Defaults to ``None``.
     Can also be set via the ``FT_MAX_GPU_MEM_FRACTION`` env var.
     """
@@ -541,6 +576,16 @@ class OffloadConfig(BaseModel):
                 raise ValueError("keep_resident_weights=False requires load_strategy=None or a unique-slot strategy")
             if getattr(self.load_strategy, "max_stall_ms", None) is not None:
                 raise ValueError("keep_resident_weights=False cannot satisfy max_stall_ms by keeping weights resident")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_cpu_ans(self) -> Self:
+        if not self.cpu_ans_enabled:
+            return self
+        if self.transfer_mode not in BLOCK_TRANSFER_MODES or not self.pinned_memory:
+            raise ValueError("cpu_ans_enabled requires pinned_memory=True and a block transfer_mode")
+        if self.pinned_memory_mode != "host_register":
+            raise ValueError("cpu_ans_enabled requires pinned_memory_mode='host_register'")
         return self
 
     @model_validator(mode="after")

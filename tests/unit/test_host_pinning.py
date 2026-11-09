@@ -1020,6 +1020,34 @@ class TestHostPinnerAllocate:
         if zeroed:
             assert int(block.count_nonzero()) == 0
 
+    @pytest.mark.parametrize("mode", ["torch", "host_register", "disabled"])
+    @pytest.mark.parametrize("zeroed", [False, True])
+    def test_small_block_ignores_non_cpu_default_device(
+        self, fake_cudart: _FakeCudart, monkeypatch: pytest.MonkeyPatch, mode: str, zeroed: bool
+    ) -> None:
+        pinner = {
+            "torch": HostPinner(),
+            "host_register": HostPinner(HostPinRegistry()),
+            "disabled": NoOpHostPinner(),
+        }[mode]
+        copied: list[torch.Tensor] = []
+        monkeypatch.setattr(torch.Tensor, "pin_memory", lambda tensor: copied.append(tensor) or tensor.clone())
+        try:
+            with torch.device("meta"):
+                block = pinner.allocate(4096, zeroed=zeroed)
+            assert block.device.type == "cpu"
+            assert block.dtype == torch.uint8 and block.numel() == 4096
+            if zeroed:
+                assert int(block.count_nonzero()) == 0
+            if mode == "host_register":
+                assert fake_cudart.register_calls == [(block.untyped_storage().data_ptr(), 4096, 1)]
+            else:
+                assert not fake_cudart.register_calls
+            assert len(copied) == (1 if mode == "torch" else 0)
+        finally:
+            pinner.release_all()
+        assert not fake_cudart.registered
+
     def test_torch_mode_pins_with_pin_memory(self, monkeypatch):
         pinned = torch.zeros(_HUGE_PAGE or 4096, dtype=torch.uint8)
         monkeypatch.setattr(torch.Tensor, "pin_memory", lambda _self: pinned)

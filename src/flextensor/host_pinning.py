@@ -511,7 +511,11 @@ class HostPinner:
             self._block_registry.pin_in_place(block)
             _check_huge_page_backing(block, huge_page_bytes)
             return block
-        block = torch.zeros(nbytes, dtype=torch.uint8) if zeroed else torch.empty(nbytes, dtype=torch.uint8)
+        block = (
+            torch.zeros(nbytes, dtype=torch.uint8, device="cpu")
+            if zeroed
+            else torch.empty(nbytes, dtype=torch.uint8, device="cpu")
+        )
         return self.pin(block)
 
     def release(self, block: torch.Tensor) -> None:
@@ -532,6 +536,19 @@ class HostPinner:
         if tensor.is_meta or tensor.numel() == 0:
             return True
         return tensor.is_pinned()
+
+    def release_registered(self, tensor: torch.Tensor) -> None:
+        """Retire this pinner's registration before replacing a CPU backing.
+
+        PyTorch-pinned allocations are released by dropping tensor ownership;
+        they must not be passed to ``cudaHostUnregister``. Failed manual
+        unregisters retain ownership and raise so callers can retry safely.
+        """
+        if self._registry is None or tensor.device.type != "cpu":
+            return
+        ptr = tensor.untyped_storage().data_ptr()
+        if self._registry.is_registered(ptr) and not self._registry.release(ptr):
+            raise RuntimeError(f"Could not unregister replaced host backing at {ptr:#x}; retry cleanup")
 
     def is_pinned(self, tensor: torch.Tensor) -> bool:
         """Whether ``tensor`` is currently pinned by this pinner.

@@ -4,8 +4,9 @@
 """Tensor recovery for failed destructive allocation-block construction."""
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Generic, TypeVar
 
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
@@ -15,6 +16,7 @@ from flextensor.collectors import TensorStatistics
 from flextensor.utils import set_tensor_data
 
 LOGGER = logging.getLogger(__name__)
+_Block = TypeVar("_Block")
 
 
 @dataclass
@@ -39,22 +41,27 @@ class _ConstructionTensorSnapshot:
 
 
 @dataclass(frozen=True)
-class _ConstructionBlockRollback:
-    block: AllocationBlock
+class _ConstructionBlockRollback(Generic[_Block]):
+    block: _Block
     tensor_snapshots: tuple[_ConstructionTensorSnapshot, ...]
 
 
-class ConstructionRollback:
+class ConstructionRollback(Generic[_Block]):
     """Own tensor recovery until a transfer loader takes over the allocation blocks."""
 
     def __init__(self) -> None:
-        self._tensor_rollbacks: list[_ConstructionBlockRollback] = []
+        self._tensor_rollbacks: list[_ConstructionBlockRollback[_Block]] = []
         # Weak references preserve storage identity without retaining source allocations.
         self._storage_snapshots: dict[StorageWeakRef, _ConstructionStorageSnapshot] = {}
+        self._replacement_sources: dict[_Block, Callable[[], list[torch.Tensor]]] = {}
+
+    def replace_source(self, block: _Block, restore: Callable[[], list[torch.Tensor]]) -> None:
+        """Recover from the selected representation after retiring raw block views."""
+        self._replacement_sources[block] = restore
 
     def record(
         self,
-        block: AllocationBlock,
+        block: _Block,
         strategy: list[TensorStatistics],
         tensors_map: Mapping[int, torch.Tensor],
     ) -> None:
@@ -86,7 +93,7 @@ class ConstructionRollback:
             )
         self._tensor_rollbacks.append(_ConstructionBlockRollback(block=block, tensor_snapshots=tuple(snapshots)))
 
-    def restore(self, *, attempts: int) -> list[AllocationBlock]:
+    def restore(self, *, attempts: int) -> list[_Block]:
         """Retry restoration and return blocks still needed by pending tensors."""
         for _attempt in range(attempts):
             if not self._tensor_rollbacks:
@@ -99,12 +106,17 @@ class ConstructionRollback:
                 LOGGER.warning("Tensor restoration cleanup failed", exc_info=True)
                 break
         self._storage_snapshots.clear()
-        return [rollback.block for rollback in self._tensor_rollbacks]
+        pending = [rollback.block for rollback in self._tensor_rollbacks]
+        self._replacement_sources = {
+            block: restore for block, restore in self._replacement_sources.items() if block in pending
+        }
+        return pending
 
     def commit(self) -> None:
         """Discard recovery state after a successful ownership handoff."""
         self._tensor_rollbacks.clear()
         self._storage_snapshots.clear()
+        self._replacement_sources.clear()
 
     @staticmethod
     def _tensor_matches_snapshot(snapshot: _ConstructionTensorSnapshot) -> bool:
@@ -170,18 +182,26 @@ class ConstructionRollback:
 
     def _restore_released_tensors(
         self,
-        rollbacks: list[_ConstructionBlockRollback],
-    ) -> list[_ConstructionBlockRollback]:
+        rollbacks: list[_ConstructionBlockRollback[_Block]],
+    ) -> list[_ConstructionBlockRollback[_Block]]:
         """Restore released source storage, retaining blocks whose data is still needed."""
-        pending: list[_ConstructionBlockRollback] = []
+        pending: list[_ConstructionBlockRollback[_Block]] = []
         for rollback in rollbacks:
             block_failed = False
+            source_views: list[torch.Tensor] | None = None
             for index, snapshot in enumerate(rollback.tensor_snapshots):
                 if self._tensor_matches_snapshot(snapshot):
                     continue
                 try:
-                    view = rollback.block.views[index]
-                    self._restore_tensor_from_view(snapshot, view)
+                    if source_views is None:
+                        restore = self._replacement_sources.get(rollback.block)
+                        if restore is not None:
+                            source_views = restore()
+                        elif isinstance(rollback.block, AllocationBlock):
+                            source_views = rollback.block.views
+                        else:
+                            raise RuntimeError("No canonical source is available for block construction rollback")
+                    self._restore_tensor_from_view(snapshot, source_views[index])
                 except BaseException:
                     block_failed = True
                     LOGGER.warning("Failed to restore source tensor during construction rollback", exc_info=True)

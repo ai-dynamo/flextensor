@@ -49,6 +49,7 @@ nav:
       - Configure for Common Scenarios: how-to/configure-for-common-scenarios.md
       - Exclude Patterns: how-to/exclude-patterns.md
       - torch.compile: how-to/torch-compile.md
+      - Lossless CPU-ANS: how-to/lossless-compression.md
       - Shared GPU Buffers: how-to/shared-gpu-blocks.md
   - Reference:
       - Overview: api/index.md

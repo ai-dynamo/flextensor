@@ -4,7 +4,7 @@
 """Unit tests for the ``offload(compile_fn=...)`` surface.
 
 Covers the CPU-only pieces of the compiled-offload path: which units
-``compile_fn`` is applied to (one compiled graph per offloaded unit, derived from
+``compile_fn`` is applied to (one compile target per offloaded unit, derived from
 the patched modules; resident modules left eager; nested patched units skipped in
 favour of their outermost patched ancestor), in-place substitution, and the
 warm -> measure -> re-plan tail state machine used by
@@ -60,14 +60,14 @@ def manager() -> Iterator[OffloadManager]:
 
 # -- target resolution -----------------------------------------------------
 #
-# One compiled graph per offloaded unit: targets are derived straight from
+# Compile each offloaded unit separately: targets are derived straight from
 # ``manager._patched_modules`` (the modules FlexTensor offloaded), not from any
 # block-container heuristic or ``compile_targets`` glob. That makes each graph read
 # exactly one rolling slot -> slot-alias safe by construction.
 
 
 @pytest.mark.parametrize("attr", ["blocks", "transformer_blocks", "layers"])
-def test_one_graph_per_offloaded_unit(manager: OffloadManager, attr: str) -> None:
+def test_targets_each_offloaded_unit(manager: OffloadManager, attr: str) -> None:
     model = _model_with(attr, n=3)
     manager._model = model  # noqa: SLF001
     manager._patched_modules = list(getattr(model, attr))  # noqa: SLF001
@@ -181,10 +181,10 @@ def test_apply_compile_fn_skips_unit_when_callable_raises(manager: OffloadManage
 
 # -- dynamo recompile-limit bump -------------------------------------------
 #
-# Every offloaded unit shares one patched forward code object specialized per unit
-# on the closed-over offload-unit name, so a stack of >8 units would blow Dynamo's default recompile
-# limit (a hard error under fullgraph=True). Compiled offload raises the limits to
-# fit the unit count automatically -- no caller ceremony.
+# Equal offloaded units can share a graph through their tensor-index dispatch.
+# Different bodies or Python-attribute guards can still require one graph per unit
+# and exceed Dynamo's default limit (a hard error under fullgraph=True). Compiled
+# offload raises the limits to fit that worst case automatically.
 
 
 def test_bump_dynamo_limits_raises_to_fit_units() -> None:

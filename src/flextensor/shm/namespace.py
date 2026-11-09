@@ -62,6 +62,9 @@ def compute_shm_namespace(
         "max_gpu_mem_bytes": resolved_bytes,
         "manager_name": manager_name,
     }
+    if config.cpu_ans_enabled:
+        hash_input["cpu_ans_format"] = "nvcomp-5.3.0.16-fp8_e4m3-32-v1"
+        hash_input["ans_buffer_bytes"] = config.ans_buffer_bytes
     if config.load_strategy is not None:
         hash_input["strategy"] = type(config.load_strategy).__name__
 

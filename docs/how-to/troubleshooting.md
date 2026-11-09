@@ -324,10 +324,10 @@ config = OffloadConfig(
 )
 ```
 
-This keeps the performance benefit of pinned memory (non-blocking DMA) while removing the peak-RAM spike. On a CUDA host with a broken `cudart` binding, falls back to `"torch"` with a warning. On a CPU-only host, `pinned_memory=True` raises at `TensorManager` construction time — offloading without a GPU has no purpose, and silently degrading would mask the misconfiguration as a perf regression. Set `pinned_memory=False` on CPU-only hosts.
+This keeps the performance benefit of pinned memory (non-blocking DMA) while removing the peak-RAM spike. On a CUDA host with a broken `cudart` binding, raw-only offloading falls back to `"torch"` with a warning; CPU-ANS instead fails initialization. On a CPU-only host, `pinned_memory=True` raises at `TensorManager` construction time — offloading without a GPU has no purpose, and silently degrading would mask the misconfiguration as a perf regression. Set `pinned_memory=False` on CPU-only hosts.
 
-!!! note "SHM segments are already pinned in place"
-    `pinned_memory_mode` only affects the non-SHM allocator path. When `shm_enabled=True`, the SHM segment itself is always registered in place via `cudaHostRegister` (regardless of mode), because POSIX shared-memory buffers can't be re-allocated through PyTorch's pinned allocator. Switching to `"host_register"` mode is what lets the *non-SHM* per-layer blocks avoid the doubling described above.
+!!! note "SHM and CPU-ANS pinning requirements"
+    `pinned_memory_mode` controls ordinary non-SHM weights and raw blocks. When `shm_enabled=True` and `pinned_memory=True`, the SHM segment itself is always registered in place via `cudaHostRegister` (regardless of mode), because POSIX shared-memory buffers can't be re-allocated through PyTorch's pinned allocator. CPU-ANS requires `pinned_memory_mode="host_register"` (or `FT_PINNED_MEMORY_MODE=host_register`), including SHM creators and followers, and registers page-aligned compressed payloads. It fails if registration is unavailable rather than falling back to PyTorch pinning. See [CPU-ANS pinned-memory footprint](lossless-compression.md#pinned-memory-footprint) for cache trimming and memory-accounting limits.
 
 !!! note "Pinning `RuntimeError` from `cudaHostRegister` or `tensor.pin_memory()`"
     Pinning is strict at every site that pins host memory — model preparation (`preprocess_model`), warmup, profiling, and benchmark passes. The first failure aborts the offending phase with a `RuntimeError` that names the operation, pointer, size, and cudart rc. Common causes:
@@ -340,8 +340,8 @@ This keeps the performance benefit of pinned memory (non-blocking DMA) while rem
 
     - Raise the lock budget — `ulimit -l unlimited` (or `LimitMEMLOCK=infinity` for systemd units, `--ulimit memlock=-1` for Docker).
     - Reduce pinned footprint — narrow `include_patterns` (or add `exclude_patterns`) to offload fewer modules.
-    - Switch modes — `pinned_memory_mode="torch"` uses PyTorch's allocator instead of `cudaHostRegister`, but it still locks pages so it doesn't relieve `RLIMIT_MEMLOCK`; only worth trying when the failure is specific to in-place registration.
-    - Disable pinning entirely — `pinned_memory=False`. Loses non-blocking transfer overlap but lets the pipeline run.
+    - Switch modes — with CPU-ANS disabled, `pinned_memory_mode="torch"` uses PyTorch's allocator for ordinary non-SHM weights and raw blocks instead of `cudaHostRegister`, but it still locks pages so it doesn't relieve `RLIMIT_MEMLOCK`; only worth trying when the failure is specific to in-place registration. This does not switch the allocator for SHM. CPU-ANS does not support `"torch"` mode.
+    - Disable pinning entirely — `pinned_memory=False`. Loses non-blocking transfer overlap but lets the pipeline run. CPU-ANS must also be disabled (`cpu_ans_enabled=False`).
 
 ### Step 4: Disable pinned memory as a last resort
 
@@ -356,6 +356,34 @@ config = OffloadConfig(
 !!! warning "Performance trade-off"
     Unpinned memory can be swapped (preventing OOM) but disables asynchronous DMA, making CPU↔GPU transfers slower.
 ---
+
+## Raw-Loader Alignment Errors
+
+**Problem**: `raw_block_transfer` raises a `ValueError` naming a tensor's byte offset and required alignment.
+
+**Cause**: The raw loader packs tensors without padding. A tensor's starting byte offset must be divisible by its
+`element_size()`. A three-byte `uint8` tensor followed by a float32 scalar would put the scalar at byte 3, which
+is not divisible by 4. The loader rejects the layout before packing changes or releases any source weights.
+Correctly aligned scalars and size-one dimensions remain supported.
+
+**Solution**: Select the allocation-block loader, which inserts alignment padding without changing tensor dtypes
+or values. Preserve your other settings when creating the replacement configuration:
+
+```python
+from flextensor import OffloadConfig
+
+config = OffloadConfig(
+    transfer_mode="allocation_block_transfer",
+    # ... your other settings
+)
+```
+
+Release any existing offload session before starting again with the replacement configuration. If you restore
+from a saved raw-loader profile, generate a new profile using `allocation_block_transfer` rather than reusing
+the raw layout. Padding can increase block sizes and transfer bytes. FlexTensor does not switch loaders
+implicitly, and enabling CPU-ANS does not remove the raw loader's alignment requirement.
+
+See [transfer modes](../explanation/configuration.md#transfer-modes) for the packing differences.
 
 ## Fix CUDA Device Mismatch Errors
 

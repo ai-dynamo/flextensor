@@ -5,10 +5,10 @@ import os
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from functools import partial
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -35,6 +35,9 @@ from flextensor.strategy_operations import find_transfers_for_preload
 
 from .collectors import IterativeLayerStatistics, LayerStatistics, TensorStatistics
 from .utils import _DEFAULT_PACKED_TENSOR_ALIGNMENT_BYTES, clear_and_delete_tensor, delete_tensor, is_dense_layout
+
+if TYPE_CHECKING:
+    from flextensor.compression.runtime import CpuAnsTransfer
 
 LOGGER = logging.getLogger(__name__)
 
@@ -903,6 +906,24 @@ class TensorStrategyLoader(Loader):
         self.scheduled_transfers.clear()
 
 
+def _validate_raw_tensor_alignment(tensor: torch.Tensor, offset_bytes: int, context: str) -> None:
+    """Reject byte offsets that cannot be represented as typed storage offsets."""
+    element_size = tensor.element_size()
+    if offset_bytes % element_size:
+        raise ValueError(
+            f"raw_block_transfer {context}: {tensor.dtype} at byte offset {offset_bytes} requires a multiple of "
+            f"{element_size} bytes; use transfer_mode='allocation_block_transfer' for aligned packing"
+        )
+
+
+def _validate_raw_tensor_layout(tensors: Iterable[tuple[str, torch.Tensor]]) -> None:
+    """Check a whole unpadded block before packing can change any source tensor."""
+    offset_bytes = 0
+    for context, tensor in tensors:
+        _validate_raw_tensor_alignment(tensor, offset_bytes, context)
+        offset_bytes += tensor.numel() * tensor.element_size()
+
+
 @instrumentable
 class RawBlockController:
     def __init__(
@@ -916,10 +937,12 @@ class RawBlockController:
         *,
         host_pinner: HostPinner,
         release_tensor_memory: bool = True,
-    ):
-        self.block_map_cpu = {}
-        self.block_map_cpu_sizes = {}
-        self.block_map_gpu = {}
+        retain_rollback: bool = False,
+    ) -> None:
+        self.ans_transfer = cast("CpuAnsTransfer | None", None)
+        self.block_map_cpu: dict[str, torch.Tensor] = {}
+        self.block_map_cpu_sizes: dict[str, int] = {}
+        self.block_map_gpu: dict[int, torch.Tensor] = {}
         self.device_cpu = "cpu"
         self.device_gpu = device_gpu
         self.label_to_block_id = label_to_block_id
@@ -929,11 +952,37 @@ class RawBlockController:
         # re-plan's first (non-destructive) build must pass False so originals
         # survive for the subsequent destructive rebuild.
         self.release_tensor_memory = release_tensor_memory
+        self._construction_rollback = ConstructionRollback[str]() if retain_rollback else None
+        self.block_meta_map: dict[str, list[tuple[int, int, torch.Size, torch.dtype, tuple[int, ...]]]] = {}
+        self.label_to_cpu_tensor_id_map: dict[str, list[int]] = {}
+        self.gpu_block_view_map: dict[str, torch.Tensor] = {}
+        self.label_to_tensor_views_map: dict[str, list[torch.Tensor]] = {}
+        self.tensor_id_to_view_map: dict[int, torch.Tensor] = {}
+        try:
+            self._allocate_blocks(label_to_size_map, block_sizes, tensors_map, strategy_map)
+        except BaseException as primary_error:
+            if self._construction_rollback is not None:
+                self.abort_construction(primary_error)
+            raise
 
-        # Process each layer: allocate block, copy tensors, release tensors
-        # This interleaved approach reduces peak memory compared to allocating all blocks upfront
-        self.block_meta_map = {}
-        self.label_to_cpu_tensor_id_map = {}
+    def _allocate_blocks(
+        self,
+        label_to_size_map: dict[str, int],
+        block_sizes: dict[int, int],
+        tensors_map: Mapping[int, torch.Tensor],
+        strategy_map: dict[str, list[TensorStatistics]],
+    ) -> None:
+        # Validate every label before allocating/pinning blocks or releasing any
+        # source. Use the same deduplicated order for validation and packing.
+        unique_strategies = {
+            label: {info.tensor_id: info for info in strategy} for label, strategy in strategy_map.items()
+        }
+        for label, unique in unique_strategies.items():
+            _validate_raw_tensor_layout(
+                (f"label {label!r} tensor {info.name!r}", tensors_map[tensor_id]) for tensor_id, info in unique.items()
+            )
+
+        # Process each layer: allocate block, copy tensors, release tensors.
         for label, strategy in strategy_map.items():
             if len(strategy) == 0:
                 continue
@@ -944,23 +993,14 @@ class RawBlockController:
             self.block_map_cpu[label] = block
             self.block_map_cpu_sizes[label] = block.size(0)
 
-            # Collect tensors for this layer
-            tensors_list = []
-            tensor_ids_list = []
-            # TODO: after consolidating stats, remove unique_tensor_ids
-            unique_tensor_ids = set()
-            for tensor_info in strategy:
-                tensor_id = tensor_info.tensor_id
-                if tensor_id in unique_tensor_ids:
-                    continue
-                unique_tensor_ids.add(tensor_id)
-                tensor = tensors_map[tensor_id]
-                tensors_list.append(tensor)
-                tensor_ids_list.append(tensor_id)
+            tensor_ids_list = list(unique_strategies[label])
+            tensors_list = [tensors_map[tensor_id] for tensor_id in tensor_ids_list]
 
-            # combine_tensors copies tensor data to block and optionally releases
-            meta = self.combine_tensors(tensors_list, block)
-            self.block_meta_map[label] = meta
+            self.block_meta_map[label] = []
+            if self._construction_rollback is not None and self.release_tensor_memory:
+                self._construction_rollback.record(label, strategy, tensors_map)
+                self._construction_rollback.replace_source(label, partial(self.cpu_views, label))
+            self.combine_tensors(tensors_list, block, metadata=self.block_meta_map[label])
             self.label_to_cpu_tensor_id_map[label] = tensor_ids_list
 
         # Allocate GPU blocks after all CPU blocks are populated
@@ -969,7 +1009,7 @@ class RawBlockController:
             self.block_map_gpu[block_id] = block
 
         self.gpu_block_view_map = {}
-        for label, block_id in label_to_block_id.items():
+        for label, block_id in self.label_to_block_id.items():
             gpu_block = self.block_map_gpu[block_id]
             cpu_block_size = self.block_map_cpu_sizes[label]
             gpu_block_view = gpu_block[:cpu_block_size]
@@ -978,14 +1018,14 @@ class RawBlockController:
         self.prepare_tensor_id_to_view_mapping()
 
     def prepare_tensor_id_to_view_mapping(self) -> None:
-        self.label_to_tensor_views_map: dict[str, list[torch.Tensor]] = {}
+        self.label_to_tensor_views_map = {}
         for label, meta in self.block_meta_map.items():
             block_id = self.label_to_block_id[label]
             gpu_block = self.block_map_gpu[block_id]
             tensor_views = self.reconstruct_original_shapes(gpu_block, meta)
             self.label_to_tensor_views_map[label] = tensor_views
 
-        self.tensor_id_to_view_map: dict[int, torch.Tensor] = {}
+        self.tensor_id_to_view_map = {}
         for label, views in self.label_to_tensor_views_map.items():
             tensor_ids = self.label_to_cpu_tensor_id_map[label]
             for tensor_id, view in zip(tensor_ids, views, strict=False):
@@ -995,8 +1035,12 @@ class RawBlockController:
         self,
         tensors: list[torch.Tensor],
         combined: torch.Tensor,
+        *,
+        metadata: list[tuple[int, int, torch.Size, torch.dtype, tuple[int, ...]]] | None = None,
     ) -> list[tuple[int, int, torch.Size, torch.dtype, tuple[int, ...]]]:
-        metadata = []
+        _validate_raw_tensor_layout((f"tensor {index}", tensor) for index, tensor in enumerate(tensors))
+        if metadata is None:
+            metadata = []
         current_idx = 0
         for tensor in tensors:
             tensor_shape = tensor.shape
@@ -1009,12 +1053,13 @@ class RawBlockController:
             start_idx = current_idx
             end_idx = current_idx + nbytes
 
-            if tensor.is_contiguous():
+            if tensor.is_contiguous() and tensor.dim() > 0 and tensor.stride(-1) == 1:
                 byte_tensor = tensor.view(torch.uint8).flatten()
             elif is_dense_layout(tensor):
-                # Dense non-C-contiguous (e.g. Fortran-contiguous from
-                # weight.t()): access raw storage bytes so the original
-                # memory layout is preserved in the combined block.
+                # Dense layouts include scalars and contiguous tensors whose
+                # size-one last dimension has a non-unit stride. dtype view()
+                # rejects those, just as it rejects column-major weight.t().
+                # Read physical storage bytes without changing the layout.
                 offset_bytes = tensor.storage_offset() * element_size
                 byte_tensor = torch.empty(0, dtype=torch.uint8, device=tensor.device)
                 byte_tensor.set_(tensor.untyped_storage(), offset_bytes, (nbytes,))  # type: ignore[call-overload]
@@ -1030,6 +1075,8 @@ class RawBlockController:
             current_idx = end_idx
 
             if getattr(self, "release_tensor_memory", True):
+                if getattr(self, "_construction_rollback", None) is not None:
+                    self.host_pinner.release_registered(tensor)
                 tensor.data = torch.empty(0, device="cpu", dtype=tensor_dtype)
 
         return metadata
@@ -1052,8 +1099,9 @@ class RawBlockController:
         """
         ust = combined_tensor.untyped_storage()
         reconstructed = []
-        for start_idx, _end_idx, original_shape, dtype, original_strides in metadata:
+        for index, (start_idx, _end_idx, original_shape, dtype, original_strides) in enumerate(metadata):
             t = torch.empty(0, dtype=dtype, device=combined_tensor.device)
+            _validate_raw_tensor_alignment(t, start_idx, f"tensor {index}")
             storage_offset_elems = start_idx // t.element_size()
             t.set_(ust, storage_offset_elems, original_shape, original_strides)
             reconstructed.append(t)
@@ -1064,12 +1112,48 @@ class RawBlockController:
         return self.tensor_id_to_view_map
 
     def schedule_transfer(self, label: str, non_blocking: bool = True) -> None:
+        if self.ans_transfer is not None and self.ans_transfer.enqueue(label):
+            return
         cpu_block = self.block_map_cpu[label]
         gpu_block_view = self.gpu_block_view_map[label]
         gpu_block_view.copy_(cpu_block, non_blocking=non_blocking)
 
+    def cpu_views(self, label: str) -> list[torch.Tensor]:
+        """Read true source values, including during a failed ANS handoff."""
+        if label in self.block_map_cpu:
+            # Calibration can fail before a selected candidate is bound. Raw
+            # remains authoritative until the retirement transaction completes.
+            return self.reconstruct_original_shapes(self.block_map_cpu[label], self.block_meta_map[label])
+        if self.ans_transfer is not None:
+            return self.ans_transfer.cpu_views(label)
+        raise RuntimeError(f"No canonical CPU source remains for {label}")
+
+    def commit_construction(self) -> None:
+        if self._construction_rollback is not None:
+            self._construction_rollback.commit()
+
+    def abort_construction(self, primary_error: BaseException) -> None:
+        try:
+            self.shutdown()
+        except BaseException as cleanup_error:
+            primary_error.__dict__["_flextensor_cleanup_controller"] = self
+            primary_error.add_note(f"Raw-block cleanup remains retryable: {cleanup_error}")
+
     def shutdown(self) -> None:
-        """Release any resources associated with this controller."""
+        """Release resources only after pending construction recovery succeeds."""
+        ans = getattr(self, "ans_transfer", None)
+        rollback = getattr(self, "_construction_rollback", None)
+        if ans is not None:
+            ans.synchronize()
+        if rollback is not None:
+            pending = rollback.restore(attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS)
+            if pending:
+                raise RuntimeError(f"Raw-block construction recovery remains incomplete for {pending}")
+        if ans is not None:
+            ans.close()
+        if rollback is not None:
+            for raw in self.block_map_cpu.values():
+                self.host_pinner.release_registered(raw)
         for block in self.block_map_cpu.values():
             self.host_pinner.release(block)
         self.block_map_cpu.clear()
@@ -1102,7 +1186,7 @@ class RawBlockController:
         total_bytes = 0
         for block in self.block_map_gpu.values():
             total_bytes += block.numel() * block.element_size()
-        return total_bytes
+        return total_bytes + (self.ans_transfer.gpu_bytes if self.ans_transfer is not None else 0)
 
 
 @instrumentable
@@ -1122,8 +1206,11 @@ class AllocationBlockController:
         shm_owner: FlexibleSharedMemory | None = None,
         host_pinner: HostPinner,
         release_tensor_memory: bool = True,
+        defer_shm: bool = False,
+        compressed_labels: frozenset[str] = frozenset(),
         shared_gpu_blocks: SharedGpuBlocks | None = None,
     ) -> None:
+        self.ans_transfer = cast("CpuAnsTransfer | None", None)
         self.block_map_cpu = {}  # label to cpu block
         self.label_to_cpu_tensor_id_map = {}
         self.device_cpu = "cpu"
@@ -1154,7 +1241,7 @@ class AllocationBlockController:
         self.release_tensor_memory = release_tensor_memory
         # Every successfully returned block enters this sole ownership ledger.
         self._owned_blocks: list[AllocationBlock] = []
-        self._construction_rollback = ConstructionRollback()
+        self._construction_rollback = ConstructionRollback[AllocationBlock]()
 
         try:
             if shared_gpu_blocks is not None:
@@ -1178,6 +1265,9 @@ class AllocationBlockController:
                     if shm_prefix is not None and label not in self.shm_block_name_map:
                         self.shm_block_name_map[label] = shm_prefix
                     block = allocation_manager.block()
+                    block.defer_shm = defer_shm and not attach_existing
+                    block.retire_source_pins = defer_shm
+                    block.layout_only = attach_existing and label in compressed_labels
                     # Record ownership before allocation or map publication:
                     # allocate() is where CPU SHM is created/attached and may
                     # fail after acquiring the handle.
@@ -1333,9 +1423,14 @@ class AllocationBlockController:
             raise RuntimeError("Deferred binding requires a shared pool")
         self._bind_shared_gpu_slots(allocation_ordered, self.shared_gpu_blocks)
         self._project_gpu_views(label_to_block_id)
+        if self.ans_transfer is not None:
+            if self.ans_transfer.stream is None:
+                raise RuntimeError("Deferred ANS transfer stream is unavailable")
+            self.ans_transfer.prepare(self.ans_transfer.stream, slots_ready=True)
         if self._shared_model_binding is not None:
             self._shared_model_binding()
             self._shared_model_binding = None
+        self._construction_rollback.commit()
         self.shared_ready = True
 
     def _shared_slot_layout(
@@ -1450,12 +1545,28 @@ class AllocationBlockController:
         return self.tensor_id_to_view_map
 
     def schedule_transfer(self, label: str, non_blocking: bool = True) -> None:
+        if self.ans_transfer is not None and self.ans_transfer.enqueue(label):
+            return
         cpu_block = self.block_map_cpu[label]
         gpu_block_view = self.gpu_block_view_map[label]
         cpu_block.copy_to(gpu_block_view, non_blocking=non_blocking)
 
     def commit_construction(self) -> None:
-        """Discard rollback metadata after a transfer loader assumes ownership."""
+        """Keep deferred ANS recovery until the pool binds its final GPU targets."""
+        if self.shared_ready or self.ans_transfer is None:
+            self._construction_rollback.commit()
+
+    def restore_deferred_sources(self) -> None:
+        """Restore sources before deferred binding completes, retaining buffers on failure.
+
+        Raises:
+            RuntimeError: If recovery is incomplete; retry before releasing buffers.
+        """
+        if self._construction_rollback.restore(attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS):
+            raise RuntimeError("Deferred CPU-ANS source recovery is incomplete; retry before releasing buffers")
+
+    def cancel_construction_recovery(self) -> None:
+        """Cancel recovery only after every discarded loader-backed tensor is detached."""
         self._construction_rollback.commit()
 
     def abort_construction(self, primary_error: BaseException | None = None) -> None:
@@ -1468,16 +1579,24 @@ class AllocationBlockController:
             raise
 
     def shutdown(self) -> None:
+        if self.ans_transfer is not None:
+            self.ans_transfer.synchronize()
         if self.shared_gpu_blocks is not None:
             self.shared_gpu_blocks._unregister_layout(self._shared_layout_key)  # noqa: SLF001
         self._shared_model_binding = None
         protected_blocks = self._construction_rollback.restore(attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS)
+        if self.ans_transfer is not None:
+            # A pending compressed restore still needs every decoder/output owner.
+            if protected_blocks:
+                raise RuntimeError("CPU-ANS construction recovery is incomplete; retry before releasing buffers")
+            self.ans_transfer.close()
         protected_block_ids = {id(block) for block in protected_blocks}
         failed_releases = self._release_blocks(
             [block for block in self._owned_blocks if id(block) not in protected_block_ids],
             attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS,
         )
         self._owned_blocks = [*protected_blocks, *failed_releases]
+        # Released blocks have no views; retries must use the ownership ledger, not stale lookup maps.
         self._clear_allocation_maps()
         if self._owned_blocks:
             raise RuntimeError(
@@ -1513,7 +1632,7 @@ class AllocationBlockController:
                 continue
             seen_ptrs.add(ptr)
             total_bytes += gpu_block_view.untyped_storage().nbytes()
-        return total_bytes
+        return total_bytes + (self.ans_transfer.gpu_bytes if self.ans_transfer is not None else 0)
 
 
 class PreallocatedLoader(Loader):
@@ -1579,6 +1698,31 @@ class PreallocatedLoader(Loader):
         if gpu_blocks is not None:
             gpu_blocks.detach_owner(self)
         self.allocation_controller.shutdown()
+
+    def _quiesce_for_source_restore(self) -> None:
+        """Retire implicit forward state after output consumers have synchronized.
+
+        Called only at a source-restoration boundary, not between partial forwards.
+        An explicit claim still owns the model; restoration must wait for its exit.
+        """
+        pool = self.gpu_blocks
+        if pool is not None:
+            if self._memory_claim_depth:
+                raise RuntimeError("Cannot restore CPU-ANS weights during an active memory claim; exit the claim first")
+            pool._check_restore_owner(  # noqa: SLF001 - validates the internal source handoff.
+                self, restore_owner=self.allocation_controller.ans_transfer
+            )
+        # A previous shutdown attempt may have closed the runtime after restoring
+        # every tensor but before controller cleanup completed. Do not join it again.
+        if self._transfer_runtime.is_active:
+            self._transfer_runtime.join()
+        if isinstance(self, (PreallocatedBatchTransferTensorLoader, PreallocatedBatchTransferTensorLoaderReordered)):
+            self.scheduled_transfers.clear()
+        self.piecewise_prefetch_policy.reset()
+        if pool is not None:
+            # Direct calls that miss the last trap can stack implicit leases.
+            # abort_forward is owner-specific: never revoke a foreign reservation.
+            pool.abort_forward(self, release_all=True)
 
     def claim_memory(self, *, prepare_weights: bool = True) -> Any:
         """Hold shared storage, optionally filling full-model weights before entry."""
@@ -1815,6 +1959,12 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
         self.transfer_stream = self._transfer_runtime.transfer_stream
         self.scheduled_transfers: dict[str, TransferTicket] = {}
         self._compute_to_block_ids = _compute_to_block_ids(label_to_block_id, transfer_to_compute_map)
+        ans = getattr(allocation_controller, "ans_transfer", None)
+        if ans is not None:
+            ans.prepare(
+                self.transfer_stream,
+                slots_ready=isinstance(allocation_controller, RawBlockController) or allocation_controller.shared_ready,
+            )
 
         self.first_layer_label: str | None = None
         self.last_layer_label: str | None = None
@@ -2026,6 +2176,12 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         self._last_ticket_by_trigger: dict[str, TransferTicket] = {}
         self._compute_to_block_ids = _compute_to_block_ids(label_to_block_id, transfer_to_compute_map)
         self._preloaded_compute_labels: set[str] = set()
+        ans = getattr(allocation_controller, "ans_transfer", None)
+        if ans is not None:
+            ans.prepare(
+                self.transfer_stream,
+                slots_ready=isinstance(allocation_controller, RawBlockController) or allocation_controller.shared_ready,
+            )
 
         # Track iteration boundary for CUDA graph capture
         self.first_layer_label: str | None = None

@@ -15,8 +15,9 @@ There are two paths, in order of preference:
 | **`compile_fn` on `offload()`** | Default — compiled offload with break-free custom ops |
 | **`external_compile=True` + external compile** | Your pipeline already calls `torch.compile` outside FlexTensor |
 
-Under offload, compile **one offloaded unit per graph**. Do not guess a
-container such as `model.layers` — use [`offload_units()`](../api/offload-manager.md#flextensor.offload_manager.OffloadManager.offload_units)
+Under offload, compile **each offloaded unit separately**. Equivalent units can
+reuse the same compiled graph; each invocation still covers only one unit. Do not
+guess a container such as `model.layers` — use [`offload_units()`](../api/offload-manager.md#flextensor.offload_manager.OffloadManager.offload_units)
 (same set `compile_fn` wraps). GPU-resident islands are
 [`resident_units()`](../api/offload-manager.md#flextensor.offload_manager.OffloadManager.resident_units).
 Whole-model `torch.compile` is not supported for correct output: rolling GPU
@@ -145,6 +146,13 @@ Both `request_strategy_replan()` variants enforce these conditions: when
 is in flight or already failed. `can_request` is not sufficient for the
 CUDA-graph variant below, which adds requirements it does not cover.
 
+With [CPU-ANS](lossless-compression.md) enabled, the same replan eligibility and
+one-shot lifecycle apply. Source availability means the original values can be
+reconstructed from the loader's canonical raw/compressed backing; no raw snapshot
+is retained beside ANS winners. At rebuild, FlexTensor restores those bytes, runs
+the ordinary raw planner, and reevaluates compression for the new exact blocks.
+Published SHM sessions remain non-replannable.
+
 ## CUDA graphs: ``request_strategy_replan(manual_update_state=True)``
 
 After CUDA-graph capture, arm the same replan helper used for external
@@ -215,7 +223,7 @@ window you care about, after each ``graph.replay()`` call
 
 FlexTensor does not constrain which `backend=` / `mode=` you pass to
 ``torch.compile``. The hard constraints are ordering (offload first) and
-granularity (one graph per offloaded unit under compiled offload).
+granularity (compile each offloaded unit separately, even when units reuse a graph).
 
 ## Limits
 

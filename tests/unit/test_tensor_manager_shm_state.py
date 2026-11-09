@@ -12,16 +12,21 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from torch import nn
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from flextensor.allocation_block import AllocationBlock
 from flextensor.collectors import LayerStatistics, TensorStatistics
+from flextensor.compression.binding import ByteRange
+from flextensor.compression.codec import AnsMetadata
 from flextensor.helpers import NoOpTensorManager
 from flextensor.host_pinning import HostPinner, NoOpHostPinner
 from flextensor.loaders import AllocationBlockController
 from flextensor.offload_manager import TensorManagerProtocol
 from flextensor.shm.flexible_shm import FlexibleSharedMemory
 from flextensor.state_handler import LoaderInputData, TensorManagerState, TensorManagerStateHandler
+from flextensor.strategy import NthLayerStrategy
 from flextensor.tensor_manager import TensorManager
+from flextensor.utils import _compute_packed_byte_layout
 
 
 class _RestoreModel(nn.Module):
@@ -138,6 +143,50 @@ def test_follower_restore_accepts_complete_block_names_without_aliasing_caller()
     assert manager.tensor_manager_state.shm_block_name_map == state.shm_block_name_map
     assert manager.tensor_manager_state.shm_block_name_map is not state.shm_block_name_map
     assert manager.load_from_shm is True
+
+
+def test_raw_follower_rejects_compressed_state_before_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _RestoreModel()
+    model.left = nn.Parameter(torch.arange(6.0)[1:3])
+    model.right = nn.Parameter(torch.arange(8.0)[2:5])
+    tensors = {id(tensor): tensor for tensor in model.parameters()}
+    values = {tid: tensor.detach().clone() for tid, tensor in tensors.items()}
+    storages = {tid: StorageWeakRef(tensor.untyped_storage()) for tid, tensor in tensors.items()}
+    offsets = {tid: tensor.storage_offset() for tid, tensor in tensors.items()}
+    state = _state(shm_block_name_map={"left": "block_0", "right": "block_1"})
+    _, packed_bytes = _compute_packed_byte_layout([state.load_strategy["left"][0].size_bytes])
+    metadata = AnsMetadata(packed_bytes, 8, (ByteRange(0, 8),), 8)
+    state.ans_block_descriptors = {
+        "left": {"metadata": metadata.to_dict(), "sha256": "0" * 64, "buffer_bytes": 2 << 20}
+    }
+    state.validate_internal()
+    original_state = copy.deepcopy(state)
+    monkeypatch.setattr(torch.cuda, "Event", MagicMock())
+    manager = TensorManager("cpu", NthLayerStrategy(1), pinned_memory=False, use_shm=True)
+    manager.tensors_map = tensors.copy()
+    installed_state = _state()
+    manager.tensor_manager_state = installed_state
+    preprocess = MagicMock(side_effect=AssertionError("Rejected state must not preprocess weights"))
+    monkeypatch.setattr("flextensor.state_handler.preprocess_model", preprocess)
+    set_model = MagicMock(wraps=manager.set_model)
+    monkeypatch.setattr(manager, "set_model", set_model)
+    try:
+        with pytest.raises(ValueError, match="Compressed SHM requires cpu_ans_enabled=True and the matching codec"):
+            TensorManagerStateHandler(manager).restore_state(model, state, load_from_shm=True)
+        assert state == original_state
+        assert manager.tensor_manager_state is installed_state and installed_state == _state()
+        assert not manager.load_from_shm and manager.model is None
+        assert manager.tensors_map.keys() == tensors.keys()
+        assert {id(tensor) for tensor in model.parameters()} == tensors.keys()
+        for tid, tensor in tensors.items():
+            assert manager.tensors_map[tid] is tensor and tensor.requires_grad
+            assert StorageWeakRef(tensor.untyped_storage()) == storages[tid]
+            assert tensor.storage_offset() == offsets[tid]
+            torch.testing.assert_close(tensor, values[tid], rtol=0, atol=0, check_stride=True)
+        preprocess.assert_not_called()
+        set_model.assert_not_called()
+    finally:
+        manager.shutdown()
 
 
 @pytest.mark.parametrize("load_from_shm", [False, True])
