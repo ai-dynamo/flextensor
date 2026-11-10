@@ -349,9 +349,9 @@ def _ans_planning_strategy(
     return AnsPlannedStrategy(strategy, decode=inputs.decode, ratios=inputs.ratios)
 
 
-def _ans_codec_reserve(config: OffloadConfig, layer_stats: list[LayerStatistics]) -> int:
+def _ans_codec_reserve(config: OffloadConfig, layer_stats: list[LayerStatistics], device_gpu: torch.device) -> int:
     try:
-        return ans_codec_reserve_bytes(config.ans_buffer_bytes, layer_stats)
+        return ans_codec_reserve_bytes(config.ans_buffer_bytes, layer_stats, device_gpu)
     except (OSError, RuntimeError, ValueError) as error:
         raise OffloadStateBuildError(f"CPU-ANS codec footprint unavailable: {error}") from error
 
@@ -469,7 +469,7 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
         for tensor_id, statistic in canonical_by_id.items()
     )
     # The stored budget keeps the codec reserve, so the runtime's CPU-ANS headroom is what the strategy left.
-    codec_bytes = _ans_codec_reserve(config, layer_stats) if config.cpu_ans_enabled else 0
+    codec_bytes = _ans_codec_reserve(config, layer_stats, device_gpu) if config.cpu_ans_enabled else 0
     strategy_budget = whole_model_budget - resident_bytes - candidate_padding_bytes - codec_bytes
     log.info(
         "FlexTensor storage reservation: whole_model_budget_bytes=%d permanent_resident_bytes=%d "

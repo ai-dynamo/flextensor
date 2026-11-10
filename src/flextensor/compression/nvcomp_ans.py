@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Lazy, version-pinned nvCOMP 5.3 ANS ABI; no system-library fallback."""
+"""Lazy, version-pinned nvCOMP 6 ANS ABI; no system-library fallback."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 from typing import Any, ClassVar
 
 LOGGER = logging.getLogger(__name__)
-_WHEEL_VERSION = "5.3.0.16"
+_WHEEL_VERSION = "6.0.0.12"
 _CUDA_VARIANTS = {"nvidia-libnvcomp-cu12": 12, "nvidia-libnvcomp-cu13": 13}
 
 
@@ -30,7 +30,7 @@ def _installed_package() -> tuple[str, str, str]:
     if not installed:
         raise NvcompError(
             "Install one optional compression dependency: "
-            "nvidia-libnvcomp-cu12==5.3.0.16 or nvidia-libnvcomp-cu13==5.3.0.16"
+            "nvidia-libnvcomp-cu12==6.0.0.12 or nvidia-libnvcomp-cu13==6.0.0.12"
         )
     if len(installed) != 1:
         raise NvcompError(
@@ -43,15 +43,28 @@ def _installed_package() -> tuple[str, str, str]:
         raise NvcompError(f"Unqualified nvCOMP wheel: {name}=={version}; expected {_WHEEL_VERSION}")
     # Even stdlib discovery can return an importlib_metadata backport object.
     # Keep provider-specific classes inside this runtime-checked boundary.
-    return name, version, str(package.locate_file("nvidia/libnvcomp/lib64/libnvcomp.so.5"))
+    return name, version, str(package.locate_file("nvidia/libnvcomp/lib64/libnvcomp.so.6"))
 
 
-class _Options(ct.Structure):
+class _EncodeOptions(ct.Structure):
     _fields_: ClassVar = [
-        ("algorithm_or_backend", ct.c_int),
+        ("algorithm", ct.c_int),
         ("data_type", ct.c_int),
         ("max_sub_chunk_count", ct.c_uint8),
-        ("reserved", ct.c_char * 55),
+        ("states_per_lane", ct.c_uint8),
+        ("histogram_reduction_log2", ct.c_uint8),
+        ("reserved", ct.c_char * 53),
+    ]
+
+
+class _DecodeOptions(ct.Structure):
+    _fields_: ClassVar = [
+        ("backend", ct.c_int),
+        ("data_type", ct.c_int),
+        ("max_sub_chunk_count", ct.c_uint8),
+        ("states_per_lane", ct.c_uint8),
+        ("skip_validate", ct.c_uint8),
+        ("reserved", ct.c_char * 53),
     ]
 
 
@@ -63,16 +76,17 @@ class _Properties(ct.Structure):
     _fields_: ClassVar = [("version", ct.c_uint32), ("cudart_version", ct.c_uint32)]
 
 
-def native_options() -> _Options:
-    """Return fresh FP8 E4M3 / max-32 hints matching the serialized CPU-ANS representation.
+def native_options() -> tuple[_EncodeOptions, _DecodeOptions]:
+    """Return fresh encode/decode FP8 E4M3 / max-32 hints; never cast model values.
 
-    Only native symbol interpretation is selected; model values are never cast.
-    Algorithm/backend and reserved bytes stay zero for the pinned nvCOMP 5.3 ABI.
+    Zero defaults select two encode states, inferred decode states, an exact
+    histogram and enabled validation. Reserved bytes stay zero for the pinned v6 ABI.
     """
-    result = _Options()
-    result.data_type = 10
-    result.max_sub_chunk_count = 32
-    return result
+    encode, decode = _EncodeOptions(), _DecodeOptions()
+    for options in (encode, decode):
+        options.data_type = 9
+        options.max_sub_chunk_count = 32
+    return encode, decode
 
 
 @dataclass(frozen=True)
@@ -102,8 +116,14 @@ class AnsLibrary:
     def __init__(self) -> None:
         if ct.sizeof(ct.c_void_p) != 8 or ct.sizeof(ct.c_size_t) != 8:
             raise NvcompError("ANS requires a 64-bit pointer/size_t ABI")
-        if ct.sizeof(_Options) != 64 or _Options.reserved.offset != 9 or ct.sizeof(_Alignments) != 24:
-            raise NvcompError("Unexpected legacy ANS structure layout")
+        if (
+            any(
+                ct.sizeof(options) != 64 or options.reserved.offset != 11
+                for options in (_EncodeOptions, _DecodeOptions)
+            )
+            or ct.sizeof(_Alignments) != 24
+        ):
+            raise NvcompError("Unexpected nvCOMP 6 ANS structure layout")
         self.package_name, self.package_version, self.path = _installed_package()
         try:
             self._lib = ct.CDLL(self.path)
@@ -113,10 +133,10 @@ class AnsLibrary:
             self.check(properties_fn(ct.byref(properties)), "nvcompGetProperties")
             self.version, self.cudart_version = int(properties.version), int(properties.cudart_version)
             expected_cuda = _CUDA_VARIANTS[self.package_name]
-            if self.version != 5300 or self.cudart_version // 1000 != expected_cuda:
+            if self.version != 6000 or self.cudart_version // 1000 != expected_cuda:
                 raise NvcompError(
                     f"Unqualified native nvCOMP/CUDA: {self.version}/{self.cudart_version}; "
-                    f"{self.package_name} requires nvCOMP 5300 / CUDA {expected_cuda}"
+                    f"{self.package_name} requires nvCOMP 6000 / CUDA {expected_cuda}"
                 )
             self._bind()
         except (OSError, AttributeError) as error:
@@ -137,23 +157,25 @@ class AnsLibrary:
 
     def _bind(self) -> None:
         pointer, size, size_out = ct.c_void_p, ct.c_size_t, ct.POINTER(ct.c_size_t)
-        for direction in ("Compress", "Decompress"):
+        for direction, options in (("Compress", _EncodeOptions), ("Decompress", _DecodeOptions)):
             alignment = self._function(
-                f"nvcompBatchedANS{direction}GetRequiredAlignments", [_Options, ct.POINTER(_Alignments)]
+                f"nvcompBatchedANS{direction}GetRequiredAlignments", [options, ct.POINTER(_Alignments)]
             )
             temporary = self._function(
-                f"nvcompBatchedANS{direction}GetTempSizeAsync", [size, size, _Options, size_out, size]
+                f"nvcompBatchedANS{direction}GetTempSize", [size, size, options, size_out, size, pointer]
             )
             setattr(self, "_encode_alignment" if direction == "Compress" else "_decode_alignment", alignment)
             setattr(self, "_encode_temp" if direction == "Compress" else "_decode_temp", temporary)
-        self._max_output = self._function("nvcompBatchedANSCompressGetMaxOutputChunkSize", [size, _Options, size_out])
+        self._max_output = self._function(
+            "nvcompBatchedANSCompressGetMaxOutputChunkSize", [size, _EncodeOptions, size_out]
+        )
         self._encode = self._function(
             "nvcompBatchedANSCompressAsync",
-            [pointer, pointer, size, size, pointer, size, pointer, pointer, _Options, pointer, pointer],
+            [pointer, pointer, size, size, pointer, size, pointer, pointer, _EncodeOptions, pointer, pointer],
         )
         self._decode = self._function(
             "nvcompBatchedANSDecompressAsync",
-            [pointer, pointer, pointer, pointer, size, pointer, size, pointer, _Options, pointer, pointer],
+            [pointer, pointer, pointer, pointer, size, pointer, size, pointer, _DecodeOptions, pointer, pointer],
         )
 
     def check(self, status: int, operation: str) -> None:
@@ -163,23 +185,29 @@ class AnsLibrary:
             text = detail.decode("utf-8", errors="replace") if detail else "unknown status"
             raise NvcompError(f"{operation}: {status} ({text})")
 
-    def requirements(self, num_chunks: int, chunk_bytes: int) -> AnsRequirements:
-        """Query this exact executed batch geometry, including short tails."""
+    def requirements(self, num_chunks: int, chunk_bytes: int, *, stream: int) -> AnsRequirements:
+        """Query the exact batch geometry on its execution stream, including short tails."""
         if type(num_chunks) is not int or not 0 < num_chunks <= (1 << 63) - 1:
             raise ValueError("ANS chunk count must be a positive int64")
         if type(chunk_bytes) is not int or not 0 < chunk_bytes <= 1 << 24:
             raise ValueError("ANS chunks must contain 1..16777216 bytes")
         if num_chunks * chunk_bytes > (1 << 63) - 1:
             raise ValueError("ANS total chunk bytes overflow")
-        encode, decode = native_options(), native_options()
+        if type(stream) is not int or not 0 <= stream < 1 << 64:
+            raise ValueError("ANS stream must be a CUDA stream pointer")
+        encode, decode = native_options()
         ea, da = _Alignments(), _Alignments()
         output, et, dt = ct.c_size_t(), ct.c_size_t(), ct.c_size_t()
         self.check(self._encode_alignment(encode, ct.byref(ea)), "ANS encode alignment")
         self.check(self._decode_alignment(decode, ct.byref(da)), "ANS decode alignment")
         self.check(self._max_output(chunk_bytes, encode, ct.byref(output)), "ANS maximum output")
         total = num_chunks * chunk_bytes
-        self.check(self._encode_temp(num_chunks, chunk_bytes, encode, ct.byref(et), total), "ANS encode workspace")
-        self.check(self._decode_temp(num_chunks, chunk_bytes, decode, ct.byref(dt), total), "ANS decode workspace")
+        self.check(
+            self._encode_temp(num_chunks, chunk_bytes, encode, ct.byref(et), total, stream), "ANS encode workspace"
+        )
+        self.check(
+            self._decode_temp(num_chunks, chunk_bytes, decode, ct.byref(dt), total, stream), "ANS decode workspace"
+        )
         if not 0 < output.value <= 1 << 25:
             raise NvcompError("Native ANS output bound exceeds decoder limits")
         for alignment in (ea, da):

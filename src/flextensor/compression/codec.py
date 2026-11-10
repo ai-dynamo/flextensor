@@ -45,11 +45,11 @@ def byte_equal(left: torch.Tensor, right: torch.Tensor) -> bool:
     return left.numel() == right.numel() and not _MEMCMP(left.data_ptr(), right.data_ptr(), left.numel())
 
 
-def validate_capacity(library: AnsLibrary, capacity: int) -> int:
+def validate_capacity(library: AnsLibrary, capacity: int, *, stream: int) -> int:
     """Return the aligned native worst-case chunk size, or reject the capacity."""
     if type(capacity) is not int or capacity <= CHUNK_BYTES:
         raise ValueError("ans_buffer_bytes must be strictly greater than 1 MiB")
-    req = library.requirements(1, CHUNK_BYTES)
+    req = library.requirements(1, CHUNK_BYTES, stream=stream)
     stride = aligned(req.max_output_chunk_bytes, max(req.encode_alignment.output, req.decode_alignment.input))
     if capacity < stride:
         raise ValueError(f"ans_buffer_bytes={capacity} cannot hold one worst-case aligned ANS chunk ({stride} bytes)")
@@ -92,8 +92,8 @@ class AnsMetadata:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "version": 1,
-            "codec": "nvcomp-5.3.0.16-fp8_e4m3-32",
+            "version": 2,
+            "codec": "nvcomp-6.0.0.12-fp8_e4m3-32",
             "chunk_bytes": CHUNK_BYTES,
             "original_bytes": self.original_bytes,
             "payload_bytes": self.payload_bytes,
@@ -108,10 +108,12 @@ class AnsMetadata:
             not isinstance(value, dict)
             or set(value) != keys
             or type(value["version"]) is not int
-            or value["version"] != 1
-            or value["codec"] != "nvcomp-5.3.0.16-fp8_e4m3-32"
+            or value["version"] != 2
+            or value["codec"] != "nvcomp-6.0.0.12-fp8_e4m3-32"
         ):
-            raise ValueError("Unsupported CPU-ANS representation")
+            raise ValueError(
+                "Unsupported CPU-ANS representation; rebuild from checkpoint weights in a fresh SHM namespace"
+            )
         if (
             type(value["chunk_bytes"]) is not int
             or value["chunk_bytes"] != CHUNK_BYTES
@@ -167,12 +169,12 @@ class DecodeFootprint:
     chunks: int = 0
 
     @classmethod
-    def of(cls, library: AnsLibrary, metadata: AnsMetadata, capacity: int) -> DecodeFootprint:
+    def of(cls, library: AnsLibrary, metadata: AnsMetadata, capacity: int, *, stream: int) -> DecodeFootprint:
         staging = workspace = 0
         decoded = metadata.decoded
         for batch in decode_batches(metadata, capacity):
             sizes = decoded[batch.first : batch.first + batch.count]
-            req = library.requirements(batch.count, max(r.size for r in sizes))
+            req = library.requirements(batch.count, max(r.size for r in sizes), stream=stream)
             if metadata.alignment != req.decode_alignment.input:
                 raise ValueError("ANS representation alignment disagrees with native library")
             staging = max(staging, batch.size)
@@ -191,15 +193,16 @@ class DecodeFootprint:
         return self.staging + self.workspace + self.chunks * 44 + 4
 
 
-def codec_gpu_bytes(library: AnsLibrary, capacity: int, block_sizes: Iterable[int]) -> int:
+def codec_gpu_bytes(library: AnsLibrary, capacity: int, block_sizes: Iterable[int], *, stream: int) -> int:
     """Upper bound on GPU bytes CPU-ANS keeps live while preparing and serving these raw blocks.
 
     Preparation encodes one batch at a time and then binds one decoder over the
     compressed blocks; the two never coexist, so the bound is the larger one.
+    Native resource queries use the caller's CUDA stream on the target device.
     """
-    stride = validate_capacity(library, capacity)
+    stride = validate_capacity(library, capacity, stream=stream)
     batch = min(ENCODE_BATCH_BYTES // CHUNK_BYTES, capacity // stride)
-    encode = library.requirements(batch, CHUNK_BYTES)
+    encode = library.requirements(batch, CHUNK_BYTES, stream=stream)
     output_stride = aligned(
         encode.max_output_chunk_bytes, max(encode.encode_alignment.output, encode.decode_alignment.input)
     )
@@ -207,7 +210,7 @@ def codec_gpu_bytes(library: AnsLibrary, capacity: int, block_sizes: Iterable[in
     chunks = sum(-(-size // CHUNK_BYTES) for size in block_sizes)
     # Each encoded chunk occupies at least one aligned unit of the staging buffer.
     batch_chunks = max(1, min(chunks, capacity // encode.decode_alignment.input))
-    workspace = library.requirements(batch_chunks, CHUNK_BYTES).decode_temp_bytes
+    workspace = library.requirements(batch_chunks, CHUNK_BYTES, stream=stream).decode_temp_bytes
     decoding = DecodeFootprint(capacity, workspace, chunks).gpu_bytes
     return max(encoding, decoding) + ADMISSION_SLACK_BYTES
 
@@ -237,7 +240,7 @@ def encode_block(
         raise ValueError("ANS requires a packed CPU byte vector")
     if not source.numel():
         return None
-    stride = validate_capacity(library, capacity)
+    stride = validate_capacity(library, capacity, stream=stream.cuda_stream)
     batch_chunks = min(ENCODE_BATCH_BYTES // CHUNK_BYTES, capacity // stride)
     pieces: list[torch.Tensor] = []
     ranges: list[ByteRange] = []
@@ -247,7 +250,7 @@ def encode_block(
         for begin in range(0, source.numel(), batch_chunks * CHUNK_BYTES):
             end = min(begin + batch_chunks * CHUNK_BYTES, source.numel())
             inputs = tuple(ByteRange(i - begin, min(CHUNK_BYTES, end - i)) for i in range(begin, end, CHUNK_BYTES))
-            req = library.requirements(len(inputs), max(r.size for r in inputs))
+            req = library.requirements(len(inputs), max(r.size for r in inputs), stream=stream.cuda_stream)
             count = len(inputs)
             output_stride = aligned(
                 req.max_output_chunk_bytes, max(req.encode_alignment.output, req.decode_alignment.input)
@@ -358,7 +361,7 @@ class Decoder:
             chunks += len(block.metadata.encoded)
             for batch in plans[label]:
                 decoded = block.metadata.decoded[batch.first : batch.first + batch.count]
-                req = library.requirements(batch.count, max(r.size for r in decoded))
+                req = library.requirements(batch.count, max(r.size for r in decoded), stream=stream.cuda_stream)
                 if block.metadata.alignment != req.decode_alignment.input:
                     raise ValueError("ANS representation alignment disagrees with native library")
                 workspace_size = max(workspace_size, req.decode_temp_bytes)

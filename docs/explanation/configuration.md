@@ -394,8 +394,9 @@ and lock-directory view (`TMPDIR`). Cleanup uses the ownership journal and
 heartbeat leases, without creating a coordinator, loading models, or probing
 PIDs across containers. Killed participants' leases expire after 30 seconds.
 `timeout` bounds waiting across all requested managers; zero attempts cleanup
-immediately. Missing generations are a no-op. Unknown protocols or malformed
-metadata raise an error without guessing resource ownership. Earlier managers
+immediately. Missing generations are a no-op. Cleanup also retires generations
+left by FlexTensor 0.5 (SHM protocol v4). Other protocols or malformed metadata
+raise an error without guessing resource ownership. Earlier managers
 may already be removed if a later one fails; retrying is safe. Stable setup-lock
 files remain to preserve synchronization. A supervisor or operator must run
 cleanup if the entire serving launcher is killed.
@@ -443,7 +444,7 @@ state object remains unchanged.
 
 ##### Low-level SHM protocol and ownership
 
-SHM protocol v4 stores `INITIALIZING`, `READY`, or `FAILED` in the coordination
+SHM protocol v5 stores `INITIALIZING`, `READY`, or `FAILED` in the coordination
 header. The creator calls
 [`ShmCoordinator.notify_ready()`][flextensor.shm.coordinator.ShmCoordinator.notify_ready]
 after publication, or [`mark_failed(error)`][flextensor.shm.coordinator.ShmCoordinator.mark_failed]
@@ -453,8 +454,8 @@ a published failure raises [`ShmCreatorFailedError`][flextensor.shm.coordinator.
 and an expired creator heartbeat during initialization raises
 [`ShmCreatorDiedError`][flextensor.shm.coordinator.ShmCreatorDiedError].
 The timeout includes coordination-lock acquisition; `None` has no overall wait limit.
-All participants must use the same FlexTensor and protocol versions. Restart them
-together when upgrading from v3.
+All participants must use the same FlexTensor and protocol versions. Do not mix
+binaries within a live generation.
 
 Heartbeat identities distinguish individual participants, including separate handles
 in the same process. [`ShmCoordinator.memory_owner`][flextensor.shm.coordinator.ShmCoordinator.memory_owner]

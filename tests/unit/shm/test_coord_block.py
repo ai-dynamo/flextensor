@@ -76,6 +76,31 @@ class TestCoordBlockHeader:
                 expected_protocol=1,
             )
 
+    @pytest.mark.parametrize("protocol_version", [4, 5])
+    def test_version_mismatch_with_regeneration_guidance(self, protocol_version: int) -> None:
+        """An older release gets recovery guidance even when the protocol also differs."""
+        header = CoordBlockHeader(
+            flextensor_version="0.5.0",
+            protocol_version=protocol_version,
+            creator_pid=1,
+            state=CoordinatorState.READY,
+        )
+        buf = bytearray(COORD_HEADER_SIZE)
+        header.write_to(buf)
+        loaded = CoordBlockHeader.read_from(buf)
+        with pytest.raises(RuntimeError, match=r"FlexTensor version mismatch.*checkpoint weights.*fresh SHM namespace"):
+            loaded.validate(expected_version="0.6.0", expected_protocol=5)
+
+    def test_protocol_v4_rejected_by_v5_with_regeneration_guidance(self) -> None:
+        header = CoordBlockHeader(
+            flextensor_version=flextensor.__version__,
+            protocol_version=4,
+            creator_pid=1,
+            state=CoordinatorState.READY,
+        )
+        with pytest.raises(RuntimeError, match=r"SHM protocol version mismatch.*fresh SHM namespace"):
+            header.validate(expected_version=flextensor.__version__, expected_protocol=5)
+
     def test_protocol_mismatch_raises(self):
         """Mismatched protocol version raises clear error."""
         header = CoordBlockHeader(

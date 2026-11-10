@@ -44,8 +44,8 @@ def test_development_dependencies_are_dependency_groups() -> None:
 @pytest.mark.parametrize(
     ("extra", "dependency"),
     [
-        ("compression", "nvidia-libnvcomp-cu13==5.3.0.16"),
-        ("compression-cu12", "nvidia-libnvcomp-cu12==5.3.0.16"),
+        ("compression", "nvidia-libnvcomp-cu13==6.0.0.12"),
+        ("compression-cu12", "nvidia-libnvcomp-cu12==6.0.0.12"),
     ],
 )
 def test_compression_extras_only_add_nvcomp(extra: str, dependency: str) -> None:
@@ -61,7 +61,7 @@ def test_cpu_ans_integration_requirements_only_add_nvcomp() -> None:
     requirements_path = pathlib.Path(__file__).parents[2] / "tests/integration/L0_cpu_ans/requirements.txt"
     dependencies = [line.partition("#")[0].strip() for line in requirements_path.read_text().splitlines()]
 
-    assert [dependency for dependency in dependencies if dependency] == ["nvidia-libnvcomp-cu13==5.3.0.16"]
+    assert [dependency for dependency in dependencies if dependency] == ["nvidia-libnvcomp-cu13==6.0.0.12"]
 
 
 def test_mutmut_targets_cpu_safe_core_logic() -> None:

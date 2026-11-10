@@ -190,9 +190,11 @@ class SharedOffloadSession:
         CUDA initialization, model loading, or replacement generation is used.
 
         ``timeout`` bounds waiting across all managers; zero makes one immediate
-        attempt per manager. Missing generations are a no-op. Unknown/malformed
-        metadata fails closed; earlier managers may already have been removed,
-        so retrying after an error is safe. Stable setup-lock files are retained.
+        attempt per manager. Missing generations are a no-op. Generations left
+        by FlexTensor 0.5 (SHM protocol v4) are retired too. Other protocols
+        and malformed metadata fail closed; earlier managers may already have
+        been removed, so retrying after an error is safe. Stable setup-lock
+        files are retained.
         """
         namespace, timeout = _normalize_shared_offload_options(namespace, timeout)
         session = SharedOffloadSession(namespace)

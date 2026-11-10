@@ -16,6 +16,7 @@ import pytest
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from flextensor import host_pinning
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.compression import runtime
 from flextensor.compression.codec import Decoder
@@ -384,7 +385,11 @@ def test_compressed_pinned_bytes_follow_payload_size(kind: str, monkeypatch: pyt
         assert set(ans.blocks) == {"ans"}
         payload = ans.blocks["ans"].payload
         assert payload.device.type == "cpu" and payload.is_pinned()
-        assert payload.data_ptr() % mmap.PAGESIZE == 0
+        allocation_bytes = runtime.aligned(payload.numel(), mmap.PAGESIZE)
+        assert payload.untyped_storage().nbytes() == allocation_bytes
+        huge_page_bytes = host_pinning._huge_page_bytes()
+        if huge_page_bytes and allocation_bytes >= huge_page_bytes:
+            assert payload.data_ptr() % huge_page_bytes == 0
         registry = ans._payload_pinner.registry
         assert registry is not None and registry.is_registered(payload.data_ptr())
         assert ans._payload_pinner is controller.host_pinner
@@ -395,7 +400,7 @@ def test_compressed_pinned_bytes_follow_payload_size(kind: str, monkeypatch: pyt
         )
         held = host_stats()["allocated_bytes.current"] - baseline
         small_raw_pinned = 2 * mmap.PAGESIZE
-        assert held + registered <= payload.numel() + mmap.PAGESIZE + small_raw_pinned
+        assert held + registered <= allocation_bytes + mmap.PAGESIZE + small_raw_pinned
         assert held + registered < raw_bytes * 0.6  # This fixture compresses to about half.
         assert held == 0
         # Every steady-state transfer still uses the prepared payload/decoder.

@@ -55,9 +55,9 @@ class NvcompChunkSizer:
     def __init__(self, library: AnsLibrary, stream: torch.cuda.Stream, batch_chunks: int = 64) -> None:
         self.library, self.stream, self.device = library, stream, stream.device
         self.batch_chunks = batch_chunks
-        requirements = library.requirements(batch_chunks, CHUNK_BYTES)
-        self.stride = aligned(requirements.max_output_chunk_bytes, requirements.encode_alignment.output)
         with torch.cuda.device(self.device), torch.cuda.stream(stream):
+            requirements = library.requirements(batch_chunks, CHUNK_BYTES, stream=stream.cuda_stream)
+            self.stride = aligned(requirements.max_output_chunk_bytes, requirements.encode_alignment.output)
             self.encoded = torch.empty(batch_chunks * self.stride, dtype=torch.uint8, device=self.device)
             self.workspace = torch.empty(requirements.encode_temp_bytes, dtype=torch.uint8, device=self.device)
             self.tables = torch.empty(batch_chunks * 4, dtype=torch.int64, device=self.device)

@@ -3,7 +3,12 @@
 
 """Tests for SHM namespace computation."""
 
+import hashlib
+import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from flextensor.config import OffloadConfig
 from flextensor.shm.namespace import (
@@ -105,10 +110,35 @@ class TestComputeShmNamespace:
         ns2 = compute_shm_namespace("/models/qwen", config, manager_name="default")
         assert ns1 == ns2
 
-    def test_protocol_version_is_integer(self):
-        """SHM_PROTOCOL_VERSION is a positive integer."""
-        assert isinstance(SHM_PROTOCOL_VERSION, int)
-        assert SHM_PROTOCOL_VERSION >= 1
+    @pytest.mark.parametrize("planning", [False, True])
+    def test_ans_namespace_includes_codec_identity_and_raw_namespace_is_unchanged(self, planning: bool) -> None:
+        """Freeze the public format keys independently of the namespace implementation."""
+        raw = OffloadConfig(max_gpu_mem_fraction=None, cpu_ans_planning=planning)
+        canonical = {
+            "model_path": str(Path("/models/qwen").resolve()),
+            "include_patterns": sorted(raw.include_patterns),
+            "exclude_patterns": sorted(raw.exclude_patterns),
+            "max_gpu_mem_bytes": None,
+            "manager_name": "default",
+        }
+
+        def namespace(values: dict) -> str:
+            encoded = json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
+            return "ft_" + hashlib.sha256(encoded).hexdigest()[:8]
+
+        assert compute_shm_namespace("/models/qwen", raw) == namespace(canonical)
+        ans = raw.model_copy(update={"cpu_ans_enabled": True})
+        canonical.update(cpu_ans_format="nvcomp-6.0.0.12-fp8_e4m3-32-v2", ans_buffer_bytes=ans.ans_buffer_bytes)
+        if planning:
+            canonical["cpu_ans_planning"] = True
+        current = compute_shm_namespace("/models/qwen", ans)
+        assert current == namespace(canonical)
+        assert current != compute_shm_namespace(
+            "/models/qwen", ans.model_copy(update={"cpu_ans_planning": not planning})
+        )
+        canonical["cpu_ans_format"] = "unsupported-codec-format"
+        assert current != namespace(canonical)
+        assert SHM_PROTOCOL_VERSION == 5
 
     def test_same_fraction_different_total_mem_different_namespace(self):
         """Same fraction on different GPU SKUs produces different namespaces."""

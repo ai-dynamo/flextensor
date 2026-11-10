@@ -49,7 +49,7 @@ def test_capacity_is_strictly_greater_than_mib_and_integer(capacity: object) -> 
     with pytest.raises(ValidationError):
         OffloadConfig(ans_buffer_bytes=capacity)
     with pytest.raises((ValueError, BeartypeCallHintParamViolation)):
-        validate_capacity(Mock(spec=AnsLibrary), capacity)
+        validate_capacity(Mock(spec=AnsLibrary), capacity, stream=0)
 
 
 def test_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -190,10 +190,10 @@ def test_worst_case_capacity() -> None:
     alignment = Alignment(8, 8, 256)
     library = Mock(spec=AnsLibrary)
     library.requirements.return_value = AnsRequirements(CHUNK_BYTES + 9, 100, 200, alignment, alignment)
-    assert validate_capacity(library, CHUNK_BYTES + 16) == CHUNK_BYTES + 16
-    library.requirements.assert_called_with(1, CHUNK_BYTES)
+    assert validate_capacity(library, CHUNK_BYTES + 16, stream=123) == CHUNK_BYTES + 16
+    library.requirements.assert_called_with(1, CHUNK_BYTES, stream=123)
     with pytest.raises(ValueError, match="worst-case aligned"):
-        validate_capacity(library, CHUNK_BYTES + 15)
+        validate_capacity(library, CHUNK_BYTES + 15, stream=123)
 
 
 def _metadata(count: int = 10, chunk_size: int = 700_001, *, tail: int = 257) -> AnsMetadata:
@@ -210,7 +210,7 @@ def test_decode_groups_use_actual_spans_and_exact_tail() -> None:
     assert metadata.decoded[-1].size == 257
     assert metadata.decoded[-1].offset == 9 * CHUNK_BYTES
     data = metadata.to_dict()
-    assert data["codec"] == "nvcomp-5.3.0.16-fp8_e4m3-32" and data["version"] == 1
+    assert data["codec"] == "nvcomp-6.0.0.12-fp8_e4m3-32" and data["version"] == 2
     assert AnsMetadata.from_dict(data) == metadata
 
 
@@ -224,10 +224,12 @@ def test_decode_not_limited_to_encoder_64_mib_geometry() -> None:
     "change",
     [
         {"codec": "another-codec"},
-        {"codec": "nvcomp-5.3.0.16-byte-32"},
-        {"codec": "nvcomp-5.3.0.16-float16-32"},
-        {"codec": "nvcomp-5.3.0.16-fp8_e4m3-64"},
-        {"version": 2},
+        {"codec": "nvcomp-6.0.0.12-byte-32"},
+        {"codec": "nvcomp-6.0.0.12-float16-32"},
+        {"codec": "nvcomp-6.0.0.12-fp8_e4m3-64"},
+        {"codec": "nvcomp-6.0.0.13-fp8_e4m3-32"},
+        {"version": 1},
+        {"version": 3},
         {"version": True},
         {"chunk_bytes": 512},
         {"chunk_bytes": float(CHUNK_BYTES)},
@@ -272,7 +274,7 @@ def test_bindings_reject_options_before_buffer_validation(direction: str) -> Non
         "workspace": buffer,
         "tables": torch.empty(4 if direction == "encode" else 5, dtype=torch.int64),
         "statuses": torch.empty(1, dtype=torch.int32),
-        "options": nvcomp_ans._Options(),
+        "options": nvcomp_ans.native_options()[0 if direction == "encode" else 1],
     }
     if direction == "encode":
         arguments.update(source=buffer, source_ranges=ranges)
@@ -652,10 +654,10 @@ def test_export_descriptors_only_for_shm(use_shm: bool | None, follower: bool, m
         hasher.assert_not_called()
 
 
-def test_live_v4_disk_v3_compatibility(tmp_path: Path) -> None:
+def test_live_v5_disk_v3_compatibility(tmp_path: Path) -> None:
     state = _state()
     state.validate_internal()
-    assert state.to_dict()["version"] == 4
+    assert state.to_dict()["version"] == 5
     assert TensorManagerState.from_dict(state.to_dict()).ans_block_descriptors == state.ans_block_descriptors
     file = tmp_path / "raw-plan.json"
     TensorManagerStateHandler.save_to_file(file, state)
@@ -663,10 +665,19 @@ def test_live_v4_disk_v3_compatibility(tmp_path: Path) -> None:
     assert disk["version"] == 3 and disk["ans_block_descriptors"] == {}
     assert state.ans_block_descriptors  # Saving a disk profile never mutates live SHM metadata.
     assert TensorManagerStateHandler.load_from_file(file).ans_block_descriptors == {}
-    old_consumer_payload = copy.deepcopy(state.to_dict())
-    old_consumer_payload["version"] = 3
-    with pytest.raises(ValueError, match="require schema version 4"):
-        TensorManagerState.from_dict(old_consumer_payload)
+    for version in (3, 4):
+        unsupported_schema = copy.deepcopy(state.to_dict())
+        unsupported_schema["version"] = version
+        with pytest.raises(ValueError, match=r"require schema version 5; rebuild.*fresh SHM namespace"):
+            TensorManagerState.from_dict(unsupported_schema)
+
+
+@pytest.mark.parametrize("change", [{"codec": "unsupported-codec"}, {"version": 1}])
+def test_unsupported_ans_representation_rejected_before_state_adoption(change: dict[str, object]) -> None:
+    data = _state().to_dict()
+    data["ans_block_descriptors"]["a"]["metadata"].update(change)
+    with pytest.raises(ValueError, match=r"Unsupported CPU-ANS representation; rebuild.*fresh SHM namespace"):
+        TensorManagerState.from_dict(data)
 
 
 def test_raw_import_does_not_load_native_codec() -> None:
@@ -940,7 +951,7 @@ def test_offload_strategy_budget_reserves_the_codec_like_state_planning(
     assert manager._reserve_ans_codec(4 << 30) == (3 << 30 if cpu_ans else 4 << 30)
     assert manager._reserve_ans_codec(None) is None
     if cpu_ans:
-        reserve.assert_called_once_with(manager.ans_buffer_bytes, manager.stats)
+        reserve.assert_called_once_with(manager.ans_buffer_bytes, manager.stats, manager.device_gpu)
         with pytest.raises(RuntimeError, match="ans_codec_bytes=1073741824"):
             manager._reserve_ans_codec(1 << 30)
     else:

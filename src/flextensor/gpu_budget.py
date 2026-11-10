@@ -185,16 +185,22 @@ def compute_strategy_invisible_permanent_gpu_bytes(
     return total_bytes, count
 
 
-def ans_codec_reserve_bytes(ans_buffer_bytes: int, layer_stats: Iterable[LayerStatistics]) -> int:
+def ans_codec_reserve_bytes(
+    ans_buffer_bytes: int, layer_stats: Iterable[LayerStatistics], device_gpu: torch.device
+) -> int:
     """GPU bytes the CPU-ANS codec may need, bounded by treating every layer as one ANS block.
 
     Subtracted from a strategy budget, so the codec fits the budget the strategy leaves.
+    Query native resources on the target device's current stream, not the ambient device.
     """
     from flextensor.compression.codec import codec_gpu_bytes
     from flextensor.compression.nvcomp_ans import AnsLibrary
 
     sizes = [sum(tensor.size_bytes for tensor in layer.tensors) for layer in layer_stats]
-    return codec_gpu_bytes(AnsLibrary(), ans_buffer_bytes, sizes)
+    with torch.cuda.device(device_gpu):
+        return codec_gpu_bytes(
+            AnsLibrary(), ans_buffer_bytes, sizes, stream=torch.cuda.current_stream(device_gpu).cuda_stream
+        )
 
 
 def reserve_strategy_invisible_gpu_budget(

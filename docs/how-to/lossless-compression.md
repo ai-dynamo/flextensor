@@ -25,8 +25,8 @@ workload before production use. See [Validation limits](#validation-limits).
 ## Requirements
 
 - A compatible Linux CUDA 12 or CUDA 13 environment, and an immutable inference model.
-- Exactly one of `nvidia-libnvcomp-cu12==5.3.0.16` or
-  `nvidia-libnvcomp-cu13==5.3.0.16`. The optional `compression-cu12` and `compression`
+- Exactly one of `nvidia-libnvcomp-cu12==6.0.0.12` or
+  `nvidia-libnvcomp-cu13==6.0.0.12`. The optional `compression-cu12` and `compression`
   extras supply the CUDA 12 and CUDA 13 variants, respectively.
   Initialization checks the exact wheel version, native ABI (the library's binary
   interface), and that the native CUDA major matches the wheel. It does not search
@@ -75,7 +75,7 @@ config = ft.OffloadConfig(
     transfer_mode="allocation_block_transfer",
     pinned_memory=True,
     pinned_memory_mode="host_register",
-    cpu_ans_enabled=True,
+    cpu_ans_enabled=True,          # Large private payloads automatically request transparent huge pages.
     ans_buffer_bytes=512 << 20,     # 512 MiB maximum compressed GPU staging.
     ans_memory_accounting=False,   # Default: no runtime check; the budget already reserves the codec.
 )
@@ -283,7 +283,10 @@ all candidates stay raw.
   because it passes the public lower bound; setup rejects insufficient capacity.
 - Native uncompressed chunks remain **1 MiB**, with an exact short final chunk and
   at most **32 subchunks**. FP8 E4M3 is a byte-symbol hint, **not FP8 quantization**.
-  Matching hints are supplied to native resource queries and launches.
+  Matching hints are supplied to native resource queries and launches. The pinned
+  nvCOMP 6 defaults use two encode states per lane and an exact histogram; decode
+  infers the state count and retains per-chunk validation. These are fixed internal
+  options, not additional user settings.
 - Decode packs as many consecutive encoded chunks as fit, then submits **one
   batched nvCOMP call per staging batch**. Blocks larger than staging use multiple
   batches into the same existing raw-sized GPU output slot.
@@ -321,13 +324,15 @@ pinned allocator can round allocations up to a power of two and retain freed blo
 For example, a 4 MiB raw block compressed to just over 2 MiB can still occupy a
 4 MiB pinned allocation, before counting cached raw and scratch blocks.
 
-Private CPU-ANS payloads avoid this overhead: FlexTensor allocates page-aligned CPU
-mappings and registers them with `cudaHostRegisterPortable`, using the controller's
-existing host-pin registry just like raw `"host_register"` offloading. CPU-ANS
-requires that mode for both retained raw blocks and compressed payloads.
-The payload's locked size is its compressed length rounded
-up to a system page, so large winners' pinned-memory savings approach their byte
-compression ratio. Shared payloads use the existing registered SHM mappings.
+Private CPU-ANS payloads avoid this overhead by using the same host allocator as
+raw blocks and registering with `cudaHostRegisterPortable`. Transparent huge pages
+are larger memory pages managed by the Linux kernel. Allocations of at least one
+huge page are huge-page aligned and request transparent huge pages when supported;
+actual backing depends on the kernel. Smaller allocations use ordinary CPU storage.
+CPU-ANS requires `"host_register"` for retained raw blocks and compressed payloads.
+Allocations are rounded to a system page; an unaligned allocation can lock one extra
+boundary page. Large winners' pinned-memory savings approach their byte compression
+ratio. Shared payloads use the existing registered SHM mappings.
 Rejected, replaced, and closed private payloads are unregistered after transfers
 finish; failed synchronization or cleanup retains ownership for retry.
 
@@ -349,8 +354,8 @@ statistics do **not** include manually registered private or shared mappings.
 
 Startup can temporarily hold the raw source, compressed candidate, verification
 copy, and bounded codec scratch. Host admission accounts for page-rounded private
-payloads and conservatively for PyTorch pinned-allocation rounding against available
-system/container memory; shared publication additionally checks `/dev/shm`.
+payloads plus one boundary page, and for PyTorch pinned-allocation rounding against
+available system/container memory; shared publication additionally checks `/dev/shm`.
 For each finite cgroup limit, including ancestor limits, admission subtracts inactive
 file cache from usage: `inactive_file` on cgroup v2 or `total_inactive_file` on v1,
 bounded by reported usage. This estimates reclaimable checkpoint page cache; it does
@@ -396,14 +401,16 @@ The creator chooses and publishes one raw or compressed shared payload per block
 Followers attach those same bytes and allocate only their own device-local codec
 resources. They do not retain a private compressed cache or a raw backup.
 
-Live SHM state containing compressed blocks uses **state schema v4**, distinct from
-the existing **SHM coordination protocol v4**. Descriptors validate codec identity,
-original size, encoded ranges, staging capacity, and payload checksum. A follower
+Live SHM state containing compressed blocks uses **state schema v5** and the
+**SHM coordination protocol v5**. Compressed descriptors use representation version
+2 and identify nvCOMP `6.0.0.12`. Unsupported representations are rejected with
+instructions to rebuild. Descriptors validate codec identity, original size,
+encoded ranges, staging capacity, and payload checksum. A follower
 must enable CPU-ANS with `pinned_memory_mode="host_register"`, use the creator's
-staging capacity, and admit its device-local resources. Older or raw-only consumers
-must not interpret compressed SHM as raw.
-Upgrade sharing workers together and start a fresh namespace; do not mix binaries
-within a live generation. Creator timings are not evidence of a speedup on a
+staging capacity, and admit its device-local resources. Raw-only consumers must
+not interpret compressed SHM as raw. All sharing workers in one namespace must
+use the same FlexTensor version; do not mix binaries within a live generation.
+Creator timings are not evidence of a speedup on a
 follower with different hardware or load. Shared sessions still disallow replanning
 of published blocks.
 
@@ -456,28 +463,27 @@ restrictions still apply.
 
 ### Validation limits
 
-Validation is limited to the following single-GPU configurations. Compute capability
-(SM) identifies the GPU architecture; it does not imply coverage of every GPU in that family.
+nvCOMP 6 validation is limited to the following single-GPU configurations. Compute
+capability (SM) identifies the GPU architecture, not every GPU in that family.
 
 | GPU | PyTorch / Triton | nvCOMP wheel / native CUDA build | Validation scope |
 | --- | --- | --- | --- |
-| SM 8.9 | 2.10.0+cu128 / 3.6.0 | `nvidia-libnvcomp-cu12==5.3.0.16` / 12.9 | Partial: native codec and core lifecycle, profiles, SHM follower, compiled replan, and graph replay. The host-register-only requirement and complete shared-pool lifecycle are not qualified on this stack. |
-| SM 8.9 | 2.13.0+cu130 / 3.7.1 | `nvidia-libnvcomp-cu13==5.3.0.16` / 13.3 | Partial: native codec and core lifecycle, profiles, SHM follower, compiled replan, and graph replay. |
-| RTX PRO 6000 Blackwell (SM 12.0) | 2.13.0+cu130 / 3.7.1 | `nvidia-libnvcomp-cu13==5.3.0.16` / 13.3 | CPU-ANS GPU suite: codec, ownership, restoration, profiles, SHM, compiled replan, graphs, host registration, and immediate/deferred shared pools. |
+| RTX PRO 6000 Blackwell (SM 12.0) | 2.13.0+cu130 / 3.7.1 | `nvidia-libnvcomp-cu13==6.0.0.12` / 13.4 | 133 CPU-ANS GPU tests: codec, ownership, restoration, profiles, SHM, compiled replan, graphs, host registration, and immediate/deferred shared pools. |
+| RTX PRO 6000 Blackwell (SM 12.0) | 2.13.0+cu130 / 3.7.1 | `nvidia-libnvcomp-cu12==6.0.0.12` / 12.9 | The same 133 CPU-ANS GPU tests, with the CUDA 12 nvCOMP library alongside the CUDA 13 PyTorch build. |
 
-Core lifecycle checks cover mixed raw/ANS backing and exact restoration. The
-SM 12.0 checks also cover same-model release and re-offload with actual compressed
-blocks, retry after interrupted restoration, CUDA-default-device allocations,
-page-aligned payload accounting, and rejection of PyTorch-mode CPU-ANS. Shared-pool
-checks include deferred discard, output-slot readiness, restoration after partial
-raw retirement, and cleanup after failed or repeated partial direct forwards without
-revoking live claims. **CUDA-12 coverage remains partial**; it does not qualify the
-host-registration and shared-pool lifecycle tested on the SM 12.0 CUDA-13 stack.
+Core lifecycle checks cover mixed raw/ANS backing, byte-exact restoration, short
+chunk tails, and repeated graph replay. They also cover same-model release and
+re-offload with actual compressed blocks, retry after interrupted restoration,
+CUDA-default-device allocations, page-rounded payload accounting, huge-page alignment
+for large private payloads, and rejection of PyTorch-mode CPU-ANS. Shared-pool checks
+include deferred discard, output-slot readiness, restoration after partial raw
+retirement, and cleanup after failed or repeated partial direct forwards without
+revoking live claims.
 
-These runs used NVIDIA driver 595.91.07; they do not establish compatibility with
-all CUDA minor versions or older drivers. Synthetic lifecycle tests use
-deterministic timing decisions; separate tests use real retrieval timings.
-Neither is a broad performance qualification.
+Both runs used NVIDIA driver 595.99.02 and PyTorch's CUDA 13.0 build. They do not
+qualify CUDA-12 PyTorch stacks, other GPU architectures, or older drivers.
+Synthetic lifecycle tests use deterministic timing decisions; separate tests use
+real retrieval timings. Neither is a broad performance qualification.
 
 **Real TP=2, non-default multi-GPU devices, and full vLLM serving/graph combinations
 remain pending qualification on suitable runners.** The single-GPU checks do not

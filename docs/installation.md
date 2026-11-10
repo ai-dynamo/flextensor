@@ -48,9 +48,10 @@ pip install 'flextensor[compression]'
 ```
 
 For a source checkout, use `'.[compression-cu12]'` or `'.[compression]'` instead.
-These install `nvidia-libnvcomp-cu12==5.3.0.16` or
-`nvidia-libnvcomp-cu13==5.3.0.16`, respectively. Do not install both:
-the nvCOMP wheels share library paths, so initialization rejects co-installation.
+These install `nvidia-libnvcomp-cu12==6.0.0.12` or
+`nvidia-libnvcomp-cu13==6.0.0.12`, respectively.
+Do not install both: the nvCOMP wheels share library paths, so initialization rejects
+co-installation. The separate `nvidia-nvcomp-*` Python integration is not required.
 Select a compatible CUDA-enabled PyTorch build separately. The extras do not switch
 PyTorch's CUDA build.
 

@@ -53,11 +53,11 @@ Changelog = "https://github.com/ai-dynamo/flextensor/blob/main/CHANGELOG.md"
 # requiring triton here would install a second distribution over the same module.
 compression = [
     # Pinned ANS ABI and explicit FP8 symbol hints; no model dtype conversion.
-    "nvidia-libnvcomp-cu13==5.3.0.16",
+    "nvidia-libnvcomp-cu13==6.0.0.12",
 ]
 compression-cu12 = [
     # Alternative to compression, not an additional extra: the wheels share library paths.
-    "nvidia-libnvcomp-cu12==5.3.0.16",
+    "nvidia-libnvcomp-cu12==6.0.0.12",
 ]
 
 [dependency-groups]

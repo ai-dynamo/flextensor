@@ -151,7 +151,8 @@ def test_budget_excludes_gpu_memory_kept_by_ans_planning(
         return inner
 
     monkeypatch.setattr(offload_state_builder, "_ans_planning_strategy", plan)
-    monkeypatch.setattr(offload_state_builder, "_ans_codec_reserve", lambda *_args: 32)
+    reserve = Mock(return_value=32)
+    monkeypatch.setattr(offload_state_builder, "ans_codec_reserve_bytes", reserve)
     state = bootstrap_module.state_builder.build_conservative_state(
         scan_model(bootstrap_module, model),
         OffloadConfig(
@@ -163,10 +164,11 @@ def test_budget_excludes_gpu_memory_kept_by_ans_planning(
             cpu_ans_planning=True,
             pinned_memory_mode="host_register",
         ),
-        torch.device("cuda:0"),
+        torch.device("cuda:1"),
         memory_stats={64: 0.1},
         tensors={},
     )
+    assert reserve.call_count == 1 and reserve.call_args.args[2] == torch.device("cuda:1")
     # The strategy leaves the codec's footprint free; the stored budget keeps it as runtime CPU-ANS headroom.
     assert state.gpu_budget_bytes == 224
     assert strategy.budgets == [192]

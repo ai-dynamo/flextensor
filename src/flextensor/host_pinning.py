@@ -508,15 +508,23 @@ class HostPinner:
         huge_page_bytes = _huge_page_bytes()
         if self._block_registry is not None and huge_page_bytes and nbytes >= huge_page_bytes:
             block = _huge_page_buffer(nbytes, huge_page_bytes)
-            self._block_registry.pin_in_place(block)
-            _check_huge_page_backing(block, huge_page_bytes)
-            return block
+            try:
+                self._block_registry.pin_in_place(block)
+                _check_huge_page_backing(block, huge_page_bytes)
+                return block
+            except BaseException as error:
+                error.__dict__["_host_allocation_owner"] = block
+                raise
         block = (
             torch.zeros(nbytes, dtype=torch.uint8, device="cpu")
             if zeroed
             else torch.empty(nbytes, dtype=torch.uint8, device="cpu")
         )
-        return self.pin(block)
+        try:
+            return self.pin(block)
+        except BaseException as error:
+            error.__dict__["_host_allocation_owner"] = block
+            raise
 
     def release(self, block: torch.Tensor) -> None:
         """Unregister a block returned by :meth:`allocate` before dropping it early.

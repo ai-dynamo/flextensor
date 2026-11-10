@@ -18,8 +18,12 @@ from flextensor.shm.coord_block import CoordBlockHeader
 from flextensor.shm.coordinator import DEFAULT_KEEP_ALIVE_SECONDS
 from flextensor.shm.flexible_shm import FlexibleSharedMemory, KeepAliveDict
 from flextensor.shm.multiprocess_condition import SharedMultiString
-from flextensor.shm.namespace import SHM_PROTOCOL_VERSION, coord_block_name
+from flextensor.shm.namespace import coord_block_name
 from flextensor.shm.sync_primitives import ProcessFileLock
+
+# SHM protocols whose ownership journal, heartbeat, and lock layout this module reads. FlexTensor 0.5 wrote
+# protocol 4, which differs from protocol 5 only in data that cleanup never reads. Review on every protocol bump.
+_CLEANUP_PROTOCOLS = frozenset({4, 5})
 
 
 @contextlib.contextmanager
@@ -80,7 +84,17 @@ def _try_cleanup(name: str, deadline: float) -> bool:
             return True
 
         header = CoordBlockHeader.read_from(mapping[:])
-        header.validate(expected_version=header.flextensor_version, expected_protocol=SHM_PROTOCOL_VERSION)
+        if header.protocol_version not in _CLEANUP_PROTOCOLS:
+            remedy = (
+                "Older protocols have no ownership journal: stop its workers and remove its SHM segments manually."
+                if header.protocol_version < min(_CLEANUP_PROTOCOLS)
+                else f"Run cleanup_namespace() with FlexTensor {header.flextensor_version}, which created it."
+            )
+            raise RuntimeError(
+                f"SHM cleanup cannot retire {name}: it uses protocol {header.protocol_version}, and this "
+                f"FlexTensor version retires protocols {sorted(_CLEANUP_PROTOCOLS)}. {remedy}"
+            )
+        header.validate(expected_version=header.flextensor_version, expected_protocol=header.protocol_version)
         try:
             journal = handles.enter_context(contextlib.closing(SharedMultiString(name=f"{name}_b")))
         except FileNotFoundError:
@@ -99,7 +113,7 @@ def _try_cleanup(name: str, deadline: float) -> bool:
 
 
 def cleanup_manager_namespace(namespace: str, *, deadline: float) -> None:
-    """Retire a known-protocol generation after its heartbeat leases expire.
+    """Retire a generation with a cleanable protocol after its heartbeat leases expire.
 
     Call only after stopping its workers and preventing new launches with the
     same namespace. The caller must share the workers' IPC and lock directory.

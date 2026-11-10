@@ -125,12 +125,14 @@ class CoordBlockHeader:
         if self.flextensor_version != expected_version:
             raise RuntimeError(
                 f"FlexTensor version mismatch: SHM created by {self.flextensor_version}, "
-                f"this process is {expected_version}. All processes must use the same version."
+                f"this process is {expected_version}. Upgrade all sharing workers together and rebuild "
+                "from checkpoint weights in a fresh SHM namespace."
             )
         if self.protocol_version != expected_protocol:
             raise RuntimeError(
                 f"SHM protocol version mismatch: SHM uses protocol {self.protocol_version}, "
-                f"this process expects {expected_protocol}. All processes must use the same FlexTensor version."
+                f"this process expects {expected_protocol}. Upgrade all sharing workers together and rebuild "
+                "from checkpoint weights in a fresh SHM namespace."
             )
         if self.protocol_version >= 3 and self.creator_pid <= 0:
             raise RuntimeError("SHM protocol v3+ requires a positive creator identity.")

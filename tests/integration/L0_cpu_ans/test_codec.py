@@ -44,7 +44,7 @@ def library() -> AnsLibrary:
 def decode_arguments(library: AnsLibrary) -> Iterator[dict[str, Any]]:
     """Bind descriptors only; these validation tests never launch native decoding."""
     stream = torch.cuda.Stream(device="cuda:0")
-    req = library.requirements(1, CHUNK_BYTES)
+    req = library.requirements(1, CHUNK_BYTES, stream=stream.cuda_stream)
     with torch.cuda.stream(stream):
         arguments = {
             "library": library,
@@ -117,7 +117,7 @@ def test_multibatch_roundtrip_and_graph(size: int, library: AnsLibrary, monkeypa
     encode_calls: list[tuple[int, int]] = []
     original_encode = AnsEncodeBinding.enqueue
     # Assert the ABI bytes independently of the production options constructor.
-    expected_options = struct.pack("=iiB55x", 0, 10, 32)
+    expected_options = struct.pack("=iiBBB53x", 0, 9, 32, 0, 0)
 
     def encode(binding: AnsEncodeBinding) -> None:
         assert bytes(binding.arguments[8]) == expected_options
@@ -229,9 +229,9 @@ def test_encode_64_mib_bound_does_not_limit_decode(library: AnsLibrary, monkeypa
 @pytest.mark.parametrize("capacity", [2 << 20, 512 << 20], ids=["small-staging", "default-staging"])
 def test_codec_reserve_bounds_every_encode_and_decoder_allocation(capacity: int, library: AnsLibrary) -> None:
     sizes = [(65 << 20) + 257, (3 << 20) + 1]
-    reserve = codec_gpu_bytes(library, capacity, sizes)
-    generator = torch.Generator().manual_seed(0)
     stream = torch.cuda.Stream(device="cuda:0")
+    reserve = codec_gpu_bytes(library, capacity, sizes, stream=stream.cuda_stream)
+    generator = torch.Generator().manual_seed(0)
     admitted: list[int] = []
 
     def admit(size: int) -> None:
@@ -272,7 +272,7 @@ def test_incompressible_block_does_not_survive_and_small_capacity_fails_early(li
     source = torch.randint(0, 256, (2 * CHUNK_BYTES + 127,), dtype=torch.uint8).pin_memory()
     assert encode_block(source, library, stream, 2 << 20, _admit, _admit) is None
     with pytest.raises(ValueError, match="worst-case aligned"):
-        validate_capacity(library, CHUNK_BYTES + 1)
+        validate_capacity(library, CHUNK_BYTES + 1, stream=stream.cuda_stream)
 
 
 def test_completed_failure_is_sticky_in_inference_but_restoration_can_retry(library: AnsLibrary) -> None:

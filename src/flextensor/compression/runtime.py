@@ -254,17 +254,20 @@ class CpuAnsTransfer:
             )
 
     def _payload(self, label: str, size: int) -> torch.Tensor:
-        """Admit a page-rounded payload without PyTorch's pinned bucket/cache overhead."""
+        """Use the raw-block allocator without PyTorch's pinned bucket/cache overhead."""
         if label in self._private_payloads:
             raise RuntimeError(f"CPU-ANS already owns a private payload for {label}")
         allocation_bytes = aligned(size, mmap.PAGESIZE)
-        admit_host(allocation_bytes)
-        # A separate page-aligned mapping avoids registering allocator-neighbor
-        # pages. The tensor storage retains the mapping until its last view dies.
-        mapping = mmap.mmap(-1, allocation_bytes, flags=mmap.MAP_PRIVATE)
-        payload = torch.frombuffer(mapping, dtype=torch.uint8, count=size)
-        self._private_payloads[label] = payload
-        self._private_payloads[label] = self._payload_pinner.pin(payload)
+        # Small/non-THP allocations can start inside a page; allow one boundary page.
+        admit_host(allocation_bytes + mmap.PAGESIZE)
+        try:
+            self._private_payloads[label] = self._payload_pinner.allocate(allocation_bytes)
+        except BaseException as error:
+            owner = error.__dict__.get("_host_allocation_owner")
+            if owner is not None:
+                self._private_payloads[label] = owner
+            raise
+        self._private_payloads[label] = self._private_payloads[label][:size]
         return self._private_payloads[label]
 
     def _release_payload(self, label: str) -> None:
@@ -501,9 +504,9 @@ class CpuAnsTransfer:
         # Attempts that fail before the final handoff must not inflate a later summary.
         self._rejections.clear()
         self.library = AnsLibrary()
-        validate_capacity(self.library, self.capacity)
         self.base_gpu_bytes = torch.cuda.memory_allocated(stream.device)
         with torch.cuda.device(stream.device):
+            validate_capacity(self.library, self.capacity, stream=stream.cuda_stream)
             stream.wait_stream(torch.cuda.current_stream(stream.device))
         if self.follower:
             self._attach()

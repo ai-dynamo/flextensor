@@ -126,7 +126,7 @@ class AnsEncodeBinding(_Binding):
             raise ValueError("ANS encode chunk count mismatch")
         super().__init__(library, stream, (source, encoded, workspace), tables, statuses, count, 4)
         maximum = max(r.size for r in source_ranges)
-        req = library.requirements(count, maximum)
+        req = library.requirements(count, maximum, stream=stream.cuda_stream)
         validate_ranges(source_ranges, source.numel(), source.data_ptr(), req.encode_alignment.input)
         validate_ranges(encoded_ranges, encoded.numel(), encoded.data_ptr(), req.encode_alignment.output)
         if any(r.size < req.max_output_chunk_bytes for r in encoded_ranges):
@@ -148,7 +148,7 @@ class AnsEncodeBinding(_Binding):
             req.encode_temp_bytes,
             self.rows[2].data_ptr(),
             self.rows[3].data_ptr(),
-            native_options(),
+            native_options()[0],
             statuses.data_ptr(),
             stream.cuda_stream,
         )
@@ -198,7 +198,7 @@ class AnsDecodeBinding(_Binding):
         if any(r.size > 1 << 25 for r in encoded_ranges):
             raise ValueError("Encoded ANS chunk exceeds native limit")
         super().__init__(library, stream, (encoded, output, workspace), tables, statuses, count, 5)
-        req = library.requirements(count, max(decoded_sizes))
+        req = library.requirements(count, max(decoded_sizes), stream=stream.cuda_stream)
         validate_ranges(encoded_ranges, encoded.numel(), encoded.data_ptr(), req.decode_alignment.input)
         validate_ranges(output_ranges, output.numel(), output.data_ptr(), req.decode_alignment.output)
         _workspace(workspace, req.decode_temp_bytes, req.decode_alignment.temp)
@@ -219,7 +219,7 @@ class AnsDecodeBinding(_Binding):
             workspace.data_ptr(),
             req.decode_temp_bytes,
             self.rows[4].data_ptr(),
-            native_options(),
+            native_options()[1],
             statuses.data_ptr(),
             stream.cuda_stream,
         )

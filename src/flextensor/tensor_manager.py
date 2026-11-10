@@ -1211,7 +1211,9 @@ class TensorManager:
                 raise ValueError("CPU-ANS requires a CUDA output device")
             # Reject missing codecs or impossible chunk capacities before any
             # destructive packing. No optional native import on the raw path.
-            validate_capacity(AnsLibrary(), self.ans_buffer_bytes)
+            library = AnsLibrary()
+            with torch.cuda.device(self.device_gpu):
+                validate_capacity(library, self.ans_buffer_bytes, stream=torch.cuda.current_stream().cuda_stream)
 
         # Release profile-time rescuer pins before the inference loader takes over.
         if self.tensor_layer_loader is not None:
@@ -1953,7 +1955,7 @@ class TensorManager:
         """``budget`` less the CPU-ANS codec reserve, so codec allocations fit what the strategy leaves."""
         if not self.cpu_ans_enabled or budget is None:
             return budget
-        codec_bytes = ans_codec_reserve_bytes(self.ans_buffer_bytes, self.stats)
+        codec_bytes = ans_codec_reserve_bytes(self.ans_buffer_bytes, self.stats, self.device_gpu)
         if budget - codec_bytes < MIN_GPU_BUDGET_BYTES:
             raise RuntimeError(
                 "Insufficient strategy GPU budget after reserving CPU-ANS codec memory: "

@@ -52,7 +52,7 @@ def _assert_shared_state(manager: OffloadManager) -> None:
     exported = tm.export_state()
     for state in (tm.tensor_manager_state, exported):
         assert state.ans_block_descriptors == expected
-        assert state.to_dict()["version"] == 4
+        assert state.to_dict()["version"] == 5
     # State export rebuilds restored tensor IDs before serialization for another process.
     assert TensorManagerState.from_dict(exported.to_dict()).ans_block_descriptors == expected
 

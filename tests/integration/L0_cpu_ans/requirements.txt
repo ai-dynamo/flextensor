@@ -5,4 +5,4 @@
 # runner. For CUDA 12, install the compression-cu12 extra first; test.sh then skips
 # this file. Do not install both nvCOMP wheels.
 # Use the runner's PyTorch-compatible Triton; do not install a second provider.
-nvidia-libnvcomp-cu13==5.3.0.16
+nvidia-libnvcomp-cu13==6.0.0.12

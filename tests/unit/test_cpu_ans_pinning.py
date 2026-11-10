@@ -18,6 +18,7 @@ import pytest
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from flextensor import host_pinning
 from flextensor.compression import binding, codec, runtime
 from flextensor.compression.binding import ByteRange
 from flextensor.compression.codec import AnsMetadata, Decoder, EncodedBlock, pinned_allocation_bytes
@@ -66,28 +67,97 @@ def test_torch_pinned_admission_accounts_for_allocator_rounding(size: int, expec
     assert pinned_allocation_bytes(size) == expected
 
 
-def test_payload_uses_cpu_page_aligned_storage_and_owns_registration(
-    transfer: CpuAnsTransfer, cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("huge_page_bytes", [0, 2 << 20], ids=["no-thp", "thp"])
+@pytest.mark.parametrize("size", [17, mmap.PAGESIZE + 17, (2 << 20) - 1, 2 << 20, (2 << 20) + 17])
+def test_payload_uses_shared_allocator_and_owns_exact_view_for_two_cycles(
+    transfer: CpuAnsTransfer, cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, huge_page_bytes: int, size: int
 ) -> None:
     admit = Mock()
+    mapping = Mock(wraps=host_pinning._huge_page_buffer)
     monkeypatch.setattr(runtime, "admit_host", admit)
-    size = mmap.PAGESIZE + 17
-    with torch.device("meta"):
-        payload = transfer._payload("a", size)
-    assert payload.device.type == "cpu" and payload.numel() == size
-    assert payload.data_ptr() % mmap.PAGESIZE == 0
-    admit.assert_called_once_with(2 * mmap.PAGESIZE)
-    cudart.cudaHostRegister.assert_called_once_with(payload.data_ptr(), size, 1)
-    assert transfer._payload_pinner is transfer.controller.host_pinner
-    registry = transfer._payload_pinner.registry
-    assert registry is not None and registry.is_registered(payload.data_ptr())
-    ptr = payload.data_ptr()
-    storage = StorageWeakRef(payload.untyped_storage())
-    del payload
+    monkeypatch.setattr(host_pinning, "_huge_page_bytes", lambda: huge_page_bytes)
+    monkeypatch.setattr(host_pinning, "_huge_page_buffer", mapping)
+    allocation_bytes = runtime.aligned(size, mmap.PAGESIZE)
+    for _cycle in range(2):
+        with torch.device("meta"):
+            payload = transfer._payload("a", size)
+        assert payload.device.type == "cpu" and payload.numel() == size
+        assert payload.dtype == torch.uint8 and payload.is_contiguous() and payload.storage_offset() == 0
+        assert payload.untyped_storage().nbytes() == allocation_bytes
+        payload.fill_(37)
+        assert torch.equal(payload, torch.full_like(payload, 37))
+        if huge_page_bytes and allocation_bytes >= huge_page_bytes:
+            assert payload.data_ptr() % huge_page_bytes == 0
+            mapping.assert_called_once_with(allocation_bytes, huge_page_bytes)
+        else:
+            mapping.assert_not_called()
+        admit.assert_called_once_with(allocation_bytes + mmap.PAGESIZE)
+        cudart.cudaHostRegister.assert_called_once_with(payload.data_ptr(), allocation_bytes, 1)
+        assert transfer._payload_pinner is transfer.controller.host_pinner
+        registry = transfer._payload_pinner.registry
+        assert registry is not None and registry.is_registered(payload.data_ptr())
+        ptr = payload.data_ptr()
+        storage = StorageWeakRef(payload.untyped_storage())
+        del payload
+        transfer.close()
+        gc.collect()
+        cudart.cudaHostUnregister.assert_called_once_with(ptr)
+        assert storage.expired() and not registry and not transfer._private_payloads
+        for mock in (admit, mapping, cudart.cudaHostRegister, cudart.cudaHostUnregister):
+            mock.reset_mock()
+
+
+def test_payload_admission_precedes_allocation(transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runtime, "admit_host", Mock(side_effect=AnsMemoryError("injected host admission")))
+    allocate = Mock(side_effect=AssertionError("allocated before admission"))
+    monkeypatch.setattr(transfer._payload_pinner, "allocate", allocate)
+    with pytest.raises(AnsMemoryError, match="injected host admission"):
+        transfer._payload("a", 17)
+    allocate.assert_not_called()
+    assert not transfer._private_payloads and not transfer._payload_pinner.registry
+
+
+def test_payload_allocation_failure_does_not_invent_an_owner(
+    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transfer._payload_pinner, "allocate", Mock(side_effect=MemoryError("injected allocation")))
+    with pytest.raises(MemoryError, match="injected allocation"):
+        transfer._payload("a", 17)
+    assert not transfer._private_payloads and not transfer._payload_pinner.registry
     transfer.close()
-    gc.collect()
-    cudart.cudaHostUnregister.assert_called_once_with(ptr)
-    assert storage.expired() and not registry and not transfer._private_payloads
+
+
+@pytest.mark.parametrize("retry_unregister", [False, True])
+def test_payload_post_registration_failure_keeps_owner_for_retry(
+    transfer: CpuAnsTransfer, cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, retry_unregister: bool
+) -> None:
+    monkeypatch.setattr(host_pinning, "_huge_page_bytes", lambda: 2 << 20)
+
+    def fail_check(_block: torch.Tensor, _huge_page_bytes: int) -> None:
+        raise RuntimeError("injected backing inspection failure")
+
+    monkeypatch.setattr(host_pinning, "_check_huge_page_backing", fail_check)
+    for _cycle in range(2):
+        with pytest.raises(RuntimeError, match="injected backing inspection failure") as caught:
+            transfer._payload("a", (2 << 20) + 17)
+        payload = transfer._private_payloads["a"]
+        assert caught.value.__dict__["_host_allocation_owner"] is payload
+        ptr = payload.untyped_storage().data_ptr()
+        storage = StorageWeakRef(payload.untyped_storage())
+        assert transfer._payload_pinner.registry.is_registered(ptr)
+        del caught, payload
+        if retry_unregister:
+            cudart.cudaHostUnregister.return_value = 1
+            with pytest.raises(RuntimeError, match="retry cleanup"):
+                transfer.close()
+            assert "a" in transfer._private_payloads and not storage.expired()
+            assert transfer._payload_pinner.registry.is_registered(ptr)
+        cudart.cudaHostUnregister.return_value = 0
+        transfer.close()
+        gc.collect()
+        assert storage.expired() and not transfer._private_payloads and not transfer._payload_pinner.registry
+        assert cudart.cudaHostUnregister.call_count == (2 if retry_unregister else 1)
+        cudart.cudaHostUnregister.reset_mock()
 
 
 def test_payload_reuses_manual_registry_but_does_not_release_unrelated_pins(

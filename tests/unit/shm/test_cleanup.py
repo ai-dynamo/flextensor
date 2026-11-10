@@ -45,7 +45,9 @@ def _assert_absent(namespace):
     assert not Path(ProcessFileLock.resolve_path(name + "_crd_ks")).exists()
 
 
-@pytest.mark.parametrize("old_state", ["initializing", "ready", "failed", "retiring", "journal_removed", "old_version"])
+@pytest.mark.parametrize(
+    "old_state", ["initializing", "ready", "failed", "retiring", "journal_removed", "old_version", "previous_release"]
+)
 def test_cleanup_fences_old_handles_and_allows_fresh_generation(namespace, old_state):
     # Retained mappings must never unlink replacement resources when their
     # delayed close finally runs.
@@ -66,6 +68,12 @@ def test_cleanup_fences_old_handles_and_allows_fresh_generation(namespace, old_s
         elif old_state == "old_version":
             header = CoordBlockHeader.read_from(old.memory_owner.block.buf)
             header.flextensor_version = "0.0.0+previous"
+            header.write_to(old.memory_owner.block.buf)
+        elif old_state == "previous_release":
+            # FlexTensor 0.5.0 wrote protocol 4 with this header, journal, and lease layout.
+            old.notify_ready()
+            header = CoordBlockHeader.read_from(old.memory_owner.block.buf)
+            header.flextensor_version, header.protocol_version = "0.5.0", 4
             header.write_to(old.memory_owner.block.buf)
         old.memory_owner.keep_alive.stop()
         _cleanup(namespace)
@@ -105,7 +113,9 @@ def test_live_namespace_and_unrelated_generation_survive(namespace):
         assert other.is_creator_alive()
 
 
-@pytest.mark.parametrize("corruption", ["protocol", "header", "journal", "journal_length", "journal_ready"])
+@pytest.mark.parametrize(
+    "corruption", ["protocol", "older_protocol", "header", "journal", "journal_length", "journal_ready"]
+)
 def test_cleanup_rejects_corrupt_metadata_without_unlinking_payload(namespace, corruption):
     name = _manager_namespace(namespace)
     owner = ShmCoordinator(name)
@@ -116,9 +126,10 @@ def test_cleanup_rejects_corrupt_metadata_without_unlinking_payload(namespace, c
     original_header = bytes(header_buf)
     original_journal = bytes(journal.shm.buf)
     try:
-        if corruption == "protocol":
+        if corruption in {"protocol", "older_protocol"}:
+            # Protocol 3 (FlexTensor 0.4) has no ownership journal; a newer protocol may change its layout.
             header = CoordBlockHeader.read_from(header_buf)
-            header.protocol_version += 1
+            header.protocol_version = 3 if corruption == "older_protocol" else header.protocol_version + 1
             header.write_to(header_buf)
         elif corruption == "header":
             header_buf[:4] = b"\xff" * 4
@@ -129,7 +140,11 @@ def test_cleanup_rejects_corrupt_metadata_without_unlinking_payload(namespace, c
         else:
             journal.shm.buf[4] = 2
         before = bytes(journal.shm.buf)
-        with pytest.raises(RuntimeError):
+        guidance = {
+            "protocol": r"Run cleanup_namespace\(\) with FlexTensor",
+            "older_protocol": "remove its SHM segments manually",
+        }.get(corruption)
+        with pytest.raises(RuntimeError, match=guidance):
             _cleanup(namespace)
         assert bytes(journal.shm.buf) == before
         shm = posix_ipc.SharedMemory("/" + child.name)

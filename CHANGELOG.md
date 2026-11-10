@@ -14,10 +14,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Added
 
-- Add experimental, opt-in lossless CPU-ANS (`cpu_ans_enabled`, `ans_buffer_bytes`) with byte totals, SHM-only hashing,
-  PyTorch's Triton, and a warning with rejection counts when all candidates stay raw. `ans_memory_accounting=False`
-  warns but allows over-budget codec memory; `True` enforces it. The strategy computes offloading on the predicted
-  CPU-ANS retrieval cost. See the [CPU-ANS guide](docs/how-to/lossless-compression.md).
+- Add experimental, opt-in lossless CPU-ANS with nvCOMP `6.0.0.12`, huge-page support and predicted-cost offload planning.
+  Report byte totals and all-raw warnings, hash SHM only, and reuse PyTorch's Triton. `ans_memory_accounting=True`
+  enforces codec budgets (default: warn). See the [CPU-ANS guide](docs/how-to/lossless-compression.md).
 - Add speculative decoding with a draft model (`mtp`, `eagle`, `eagle3`) to the vLLM worker. The draft model stays on
   the GPU and counts against `FT_MAX_GPU_MEM_FRACTION`. Other draft-model methods, such as `draft_model` and `medusa`,
   stop the server before loading with `does not support speculative decoding method=...`.

@@ -14,10 +14,12 @@ from flextensor.config import OffloadConfig  # noqa: TC001
 from flextensor.gpu_budget import resolve_gpu_mem_bytes
 from flextensor.offload_manager import DEFAULT_MANAGER_NAME
 
-SHM_PROTOCOL_VERSION: int = 4
+SHM_PROTOCOL_VERSION: int = 5
 """Bumped when SHM data layout changes in incompatible ways.
 
 History:
+    v5: add CPU-ANS payloads using nvCOMP 6 and live state schema v5.
+        Raw disk profiles remain v3.
     v4: coordinated standalone serving adds stable namespaces, per-handle participant
         identities, exact managed-tensor dtypes, a resident-tensor store, and an
         INITIALIZING/READY/FAILED coordinator state machine. Profile and tensor
@@ -63,7 +65,7 @@ def compute_shm_namespace(
         "manager_name": manager_name,
     }
     if config.cpu_ans_enabled:
-        hash_input["cpu_ans_format"] = "nvcomp-5.3.0.16-fp8_e4m3-32-v1"
+        hash_input["cpu_ans_format"] = "nvcomp-6.0.0.12-fp8_e4m3-32-v2"
         hash_input["ans_buffer_bytes"] = config.ans_buffer_bytes
         if config.cpu_ans_planning:
             hash_input["cpu_ans_planning"] = True

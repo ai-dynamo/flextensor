@@ -176,7 +176,7 @@ class TensorManagerState:
     # Schema version for serialization. Bump when the persisted structure changes.
     # See CHANGELOG.md for version history.
     SCHEMA_VERSION: ClassVar[int] = 3
-    ANS_SCHEMA_VERSION: ClassVar[int] = 4
+    ANS_SCHEMA_VERSION: ClassVar[int] = 5
 
     loader_type: str
     tensor_id_to_name_map: dict[int, str]
@@ -451,7 +451,10 @@ class TensorManagerState:
         if type(version) is not int:
             raise ValueError("State schema version must be an integer")
         if data.get("ans_block_descriptors") and version != TensorManagerState.ANS_SCHEMA_VERSION:
-            raise ValueError("CPU-ANS descriptors require schema version 4")
+            raise ValueError(
+                f"CPU-ANS descriptors require schema version {TensorManagerState.ANS_SCHEMA_VERSION}; "
+                "rebuild from checkpoint weights in a fresh SHM namespace"
+            )
         if version > TensorManagerState.ANS_SCHEMA_VERSION:
             raise ValueError(
                 f"State file schema version {version} is newer than supported "
