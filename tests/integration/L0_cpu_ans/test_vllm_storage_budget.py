@@ -131,6 +131,63 @@ def test_cpu_ans_plan_is_built_into_state_and_followed_untimed(
         ft.release(name=manager_name)
 
 
+@pytest.mark.parametrize("transfer_mode", ["raw_block_transfer", "allocation_block_transfer"])
+@pytest.mark.parametrize("failure", ["construction", "after_commit"])
+def test_failed_takeover_frees_sources_per_block_and_rebuilds_them(
+    state_builder: Any, monkeypatch: pytest.MonkeyPatch, transfer_mode: str, failure: str
+) -> None:
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    from flextensor.memory_transfer_benchmark import benchmark_memory_transfers
+    from flextensor.offload_manager import OffloadManager
+    from flextensor.tensor_manager import TensorManager
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    model = nn.Sequential(*(nn.Linear(1024, 1024, bias=False) for _ in range(4)))
+    with torch.no_grad():
+        for index, layer in enumerate(model):
+            layer.weight.copy_(torch.eye(1024) * (0.5 + index / 16) + torch.eye(1024).roll(1, dims=1) / 8)
+    expected = {name: tensor.detach().clone() for name, tensor in model.named_parameters()}
+    scan = scan_loaded_model(model, tuple((0, index, model[index]) for index in range(4)), device)
+    config = ft.OffloadConfig(
+        enabled=True,
+        transfer_mode=transfer_mode,
+        load_strategy=NthLayerStrategy(1, threshold_mb=0.0, n_blocks=2),
+        num_blocks=2,
+        min_blocks=2,
+        include_patterns=[str(index) for index in range(4)],
+        exclude_patterns=[],
+        gpu_device=device.index or 0,
+        cpu_ans_enabled=True,
+        pinned_memory_mode="host_register",
+        ans_buffer_bytes=2 << 20,
+    )
+    state = state_builder.build_conservative_state(
+        scan, config, device, memory_stats=benchmark_memory_transfers(scan.layer_stats, device)
+    )
+    offloaded = {tensor.name for row in state.load_strategy.values() for tensor in row}
+    assert offloaded
+    sources = {name: StorageWeakRef(tensor.untyped_storage()) for name, tensor in model.named_parameters()}
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("injected takeover failure")
+
+    if failure == "construction":
+        monkeypatch.setattr(TensorManager, "_configure_cpu_ans", fail)
+    else:
+        monkeypatch.setattr(OffloadManager, "_offload_modules", fail)
+    manager_name = f"vllm-ans-release-{uuid.uuid4().hex}"
+    try:
+        with pytest.raises(RuntimeError, match="injected takeover failure"):
+            ft.offload_from_state(model, state, config=config, name=manager_name, allow_strategy_replan=False)
+    finally:
+        ft.release(name=manager_name)
+
+    assert {name for name, ref in sources.items() if ref.expired()} >= offloaded
+    for name, tensor in model.named_parameters():
+        torch.testing.assert_close(tensor.cpu(), expected[name], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("hidden_device", ["cpu", "cuda"])
 @pytest.mark.parametrize("padded_index", [0, 1], ids=["resident-padding", "offloaded-padding"])
 def test_raw_plan_and_actual_cuda_storage_fit_with_unnamed_aliases_and_padding(

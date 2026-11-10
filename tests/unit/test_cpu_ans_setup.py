@@ -104,6 +104,7 @@ def candidate_transfer(monkeypatch: pytest.MonkeyPatch) -> tuple[runtime.CpuAnsT
     candidate = EncodedBlock(torch.zeros(17, dtype=torch.uint8), AnsMetadata(32, 17, (ByteRange(0, 17),), 1))
     decoder = Mock(spec=Decoder)
     decoder.restore.return_value = raw.clone()
+    decoder.verify.return_value = True
     decoder.groups = {"b": [None]}
     decoder.enqueue.side_effect = lambda _: controller.gpu_block_view_map["b"].copy_(raw)
     monkeypatch.setattr(runtime, "encode_block", Mock(return_value=candidate))
@@ -175,7 +176,7 @@ def test_candidate_checks_and_timing_failures_still_close_trial(
     transfer, _, decoder = candidate_transfer
     timing = Mock(return_value=1.0)
     if failure == "bytes":
-        decoder.restore.return_value.fill_(1)
+        decoder.verify.return_value = False
     elif failure == "status":
         decoder.check.side_effect = RuntimeError("injected status failure")
     else:

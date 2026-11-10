@@ -238,7 +238,8 @@ def _scan_loaded_model(bootstrap_module, offloader, model, device):
     )
 
 
-def _set_cuda_snapshot(monkeypatch, bootstrap_module, *, available: int, total: int) -> None:
+def _set_cuda_snapshot(monkeypatch, bootstrap_module, *, available: int, total: int, reserve: int = 0) -> None:
+    monkeypatch.setattr(offload_state_builder, "STATE_ADOPTION_GPU_RESERVE_BYTES", reserve)
     monkeypatch.setattr(
         offload_state_builder.CUDAMemorySnapshot,
         "capture",

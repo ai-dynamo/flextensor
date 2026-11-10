@@ -18,7 +18,7 @@ from functools import partial
 
 import torch
 
-from flextensor.compression.codec import Decoder, encode_block
+from flextensor.compression.codec import Decoder, encode_block, pinned_allocation_bytes
 from flextensor.compression.cost_model import AnsCostModel, DecodeModel, fit_decode_model
 from flextensor.compression.nvcomp_ans import AnsLibrary
 from flextensor.compression.ratio_estimator import (
@@ -46,9 +46,15 @@ def _no_admission(_size: int) -> None:
     """Calibration runs before any loader exists; an out-of-memory error aborts planning instead."""
 
 
+def _pinned_copy(payload: torch.Tensor) -> torch.Tensor:
+    """A calibration payload lives for one measurement, so a PyTorch-pinned copy is enough."""
+    admit_host(pinned_allocation_bytes(payload.numel()))
+    return torch.empty(payload.numel(), dtype=torch.uint8, device="cpu", pin_memory=True).copy_(payload)
+
+
 def weight_sample(tensors: Sequence[torch.Tensor], size_bytes: int) -> torch.Tensor:
     """``size_bytes`` of the tensors' bytes in one CPU byte vector, repeating them if the model is smaller."""
-    sample = torch.empty(size_bytes, dtype=torch.uint8)
+    sample = torch.empty(size_bytes, dtype=torch.uint8, device="cpu")
     filled = 0
     while filled < size_bytes:
         before = filled
@@ -68,7 +74,7 @@ def _retrieval(
     source: torch.Tensor, library: AnsLibrary, stream: torch.cuda.Stream, capacity: int
 ) -> tuple[float, int] | None:
     """Eager ANS retrieval ms of ``source`` and its payload bytes; ``None`` if it does not compress."""
-    block = encode_block(source, library, stream, capacity, _no_admission, admit_host)
+    block = encode_block(source, library, stream, capacity, _no_admission, admit_host, pin_payload=_pinned_copy)
     if block is None:
         return None
     with torch.cuda.device(stream.device):

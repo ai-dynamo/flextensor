@@ -9,7 +9,7 @@ import hashlib
 import itertools
 import logging
 import mmap
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -18,10 +18,10 @@ import pytest
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from flextensor import host_pinning
 from flextensor.compression import binding, codec, runtime
 from flextensor.compression.binding import ByteRange
 from flextensor.compression.codec import AnsMetadata, Decoder, EncodedBlock, pinned_allocation_bytes
+from flextensor.compression.nvcomp_ans import AnsLibrary
 from flextensor.compression.runtime import AnsMemoryError, CpuAnsTransfer
 from flextensor.core.transfer import TransferStreamSynchronizationError
 from flextensor.host_pinning import HostPinner, HostPinRegistry
@@ -62,102 +62,41 @@ def transfer(cudart: SimpleNamespace) -> Iterator[CpuAnsTransfer]:
     ans.close()
 
 
+def _payload(transfer: CpuAnsTransfer, label: str, size: int) -> torch.Tensor:
+    """Pin a payload in its own page-aligned mapping, as ``encode_block`` hands it over."""
+    mapping = mmap.mmap(-1, codec.aligned(size, mmap.PAGESIZE), flags=mmap.MAP_PRIVATE)
+    return transfer._pin_payload(label, torch.frombuffer(mapping, dtype=torch.uint8, count=size))
+
+
 @pytest.mark.parametrize("size,expected", [(0, 0), (1, 1), (64, 64), (65, 128), ((2 << 20) + 1, 4 << 20)])
 def test_torch_pinned_admission_accounts_for_allocator_rounding(size: int, expected: int) -> None:
     assert pinned_allocation_bytes(size) == expected
 
 
-@pytest.mark.parametrize("huge_page_bytes", [0, 2 << 20], ids=["no-thp", "thp"])
-@pytest.mark.parametrize("size", [17, mmap.PAGESIZE + 17, (2 << 20) - 1, 2 << 20, (2 << 20) + 17])
-def test_payload_uses_shared_allocator_and_owns_exact_view_for_two_cycles(
-    transfer: CpuAnsTransfer, cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, huge_page_bytes: int, size: int
+def test_payload_is_registered_in_place_and_owned(
+    transfer: CpuAnsTransfer, cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     admit = Mock()
-    mapping = Mock(wraps=host_pinning._huge_page_buffer)
     monkeypatch.setattr(runtime, "admit_host", admit)
-    monkeypatch.setattr(host_pinning, "_huge_page_bytes", lambda: huge_page_bytes)
-    monkeypatch.setattr(host_pinning, "_huge_page_buffer", mapping)
-    allocation_bytes = runtime.aligned(size, mmap.PAGESIZE)
-    for _cycle in range(2):
-        with torch.device("meta"):
-            payload = transfer._payload("a", size)
-        assert payload.device.type == "cpu" and payload.numel() == size
-        assert payload.dtype == torch.uint8 and payload.is_contiguous() and payload.storage_offset() == 0
-        assert payload.untyped_storage().nbytes() == allocation_bytes
-        payload.fill_(37)
-        assert torch.equal(payload, torch.full_like(payload, 37))
-        if huge_page_bytes and allocation_bytes >= huge_page_bytes:
-            assert payload.data_ptr() % huge_page_bytes == 0
-            mapping.assert_called_once_with(allocation_bytes, huge_page_bytes)
-        else:
-            mapping.assert_not_called()
-        admit.assert_called_once_with(allocation_bytes + mmap.PAGESIZE)
-        cudart.cudaHostRegister.assert_called_once_with(payload.data_ptr(), allocation_bytes, 1)
-        assert transfer._payload_pinner is transfer.controller.host_pinner
-        registry = transfer._payload_pinner.registry
-        assert registry is not None and registry.is_registered(payload.data_ptr())
-        ptr = payload.data_ptr()
-        storage = StorageWeakRef(payload.untyped_storage())
-        del payload
-        transfer.close()
-        gc.collect()
-        cudart.cudaHostUnregister.assert_called_once_with(ptr)
-        assert storage.expired() and not registry and not transfer._private_payloads
-        for mock in (admit, mapping, cudart.cudaHostRegister, cudart.cudaHostUnregister):
-            mock.reset_mock()
-
-
-def test_payload_admission_precedes_allocation(transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(runtime, "admit_host", Mock(side_effect=AnsMemoryError("injected host admission")))
-    allocate = Mock(side_effect=AssertionError("allocated before admission"))
-    monkeypatch.setattr(transfer._payload_pinner, "allocate", allocate)
-    with pytest.raises(AnsMemoryError, match="injected host admission"):
-        transfer._payload("a", 17)
-    allocate.assert_not_called()
-    assert not transfer._private_payloads and not transfer._payload_pinner.registry
-
-
-def test_payload_allocation_failure_does_not_invent_an_owner(
-    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(transfer._payload_pinner, "allocate", Mock(side_effect=MemoryError("injected allocation")))
-    with pytest.raises(MemoryError, match="injected allocation"):
-        transfer._payload("a", 17)
-    assert not transfer._private_payloads and not transfer._payload_pinner.registry
+    size = mmap.PAGESIZE + 17
+    mapping = mmap.mmap(-1, 2 * mmap.PAGESIZE, flags=mmap.MAP_PRIVATE)
+    encoded = torch.frombuffer(mapping, dtype=torch.uint8, count=size)
+    with torch.device("meta"):
+        payload = transfer._pin_payload("a", encoded)
+    del encoded, mapping
+    assert payload.device.type == "cpu" and payload.numel() == size
+    admit.assert_not_called()  # The codec admitted the pages it wrote.
+    cudart.cudaHostRegister.assert_called_once_with(payload.data_ptr(), size, 1)
+    assert transfer._payload_pinner is transfer.controller.host_pinner
+    registry = transfer._payload_pinner.registry
+    assert registry is not None and registry.is_registered(payload.data_ptr())
+    ptr = payload.data_ptr()
+    storage = StorageWeakRef(payload.untyped_storage())
+    del payload
     transfer.close()
-
-
-@pytest.mark.parametrize("retry_unregister", [False, True])
-def test_payload_post_registration_failure_keeps_owner_for_retry(
-    transfer: CpuAnsTransfer, cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, retry_unregister: bool
-) -> None:
-    monkeypatch.setattr(host_pinning, "_huge_page_bytes", lambda: 2 << 20)
-
-    def fail_check(_block: torch.Tensor, _huge_page_bytes: int) -> None:
-        raise RuntimeError("injected backing inspection failure")
-
-    monkeypatch.setattr(host_pinning, "_check_huge_page_backing", fail_check)
-    for _cycle in range(2):
-        with pytest.raises(RuntimeError, match="injected backing inspection failure") as caught:
-            transfer._payload("a", (2 << 20) + 17)
-        payload = transfer._private_payloads["a"]
-        assert caught.value.__dict__["_host_allocation_owner"] is payload
-        ptr = payload.untyped_storage().data_ptr()
-        storage = StorageWeakRef(payload.untyped_storage())
-        assert transfer._payload_pinner.registry.is_registered(ptr)
-        del caught, payload
-        if retry_unregister:
-            cudart.cudaHostUnregister.return_value = 1
-            with pytest.raises(RuntimeError, match="retry cleanup"):
-                transfer.close()
-            assert "a" in transfer._private_payloads and not storage.expired()
-            assert transfer._payload_pinner.registry.is_registered(ptr)
-        cudart.cudaHostUnregister.return_value = 0
-        transfer.close()
-        gc.collect()
-        assert storage.expired() and not transfer._private_payloads and not transfer._payload_pinner.registry
-        assert cudart.cudaHostUnregister.call_count == (2 if retry_unregister else 1)
-        cudart.cudaHostUnregister.reset_mock()
+    gc.collect()
+    cudart.cudaHostUnregister.assert_called_once_with(ptr)
+    assert storage.expired() and not registry and not transfer._private_payloads
 
 
 def test_payload_reuses_manual_registry_but_does_not_release_unrelated_pins(
@@ -167,7 +106,7 @@ def test_payload_reuses_manual_registry_but_does_not_release_unrelated_pins(
     assert registry is not None
     unrelated = torch.empty(32, dtype=torch.uint8, device="cpu")
     registry.pin_in_place(unrelated)
-    payload = transfer._payload("a", mmap.PAGESIZE + 1)
+    payload = _payload(transfer, "a", mmap.PAGESIZE + 1)
     assert transfer._payload_pinner is transfer.controller.host_pinner
     transfer.close()
     cudart.cudaHostUnregister.assert_called_once_with(payload.data_ptr())
@@ -179,7 +118,7 @@ def test_payload_reuses_manual_registry_but_does_not_release_unrelated_pins(
 def test_transfer_rejects_torch_pinner_before_allocation(follower: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     controller = SimpleNamespace(host_pinner=HostPinner(), label_to_tensor_views_map={})
     allocation = Mock()
-    monkeypatch.setattr(runtime.mmap, "mmap", allocation)
+    monkeypatch.setattr(codec.mmap, "mmap", allocation)
     monkeypatch.setattr(torch, "empty", allocation)
     with pytest.raises(ValueError, match="pinned_memory_mode='host_register'"):
         CpuAnsTransfer(controller, 2 << 20, None, follower=follower)
@@ -187,9 +126,9 @@ def test_transfer_rejects_torch_pinner_before_allocation(follower: bool, monkeyp
 
 
 def test_duplicate_private_allocation_is_rejected(transfer: CpuAnsTransfer, cudart: SimpleNamespace) -> None:
-    payload = transfer._payload("a", 17)
+    payload = _payload(transfer, "a", 17)
     with pytest.raises(RuntimeError, match="already owns"):
-        transfer._payload("a", 17)
+        _payload(transfer, "a", 17)
     assert transfer._private_payloads["a"] is payload
     assert cudart.cudaHostRegister.call_count == 1
 
@@ -197,7 +136,7 @@ def test_duplicate_private_allocation_is_rejected(transfer: CpuAnsTransfer, cuda
 def test_partial_pin_failure_remains_owned_for_cleanup(transfer: CpuAnsTransfer, cudart: SimpleNamespace) -> None:
     cudart.cudaHostRegister.return_value = 1
     with pytest.raises(RuntimeError, match="cudaHostRegister failed"):
-        transfer._payload("a", 17)
+        _payload(transfer, "a", 17)
     assert "a" in transfer._private_payloads
     transfer.close()
     assert not transfer._private_payloads
@@ -214,7 +153,7 @@ def test_registration_becoming_unavailable_never_uses_torch_fallback(
     torch_pin = Mock()
     monkeypatch.setattr(torch.Tensor, "pin_memory", torch_pin)
     with pytest.raises(RuntimeError, match="injected unavailable"):
-        transfer._payload("a", 17)
+        _payload(transfer, "a", 17)
     torch_pin.assert_not_called()
     assert "a" in transfer._private_payloads
     transfer.close()
@@ -222,7 +161,7 @@ def test_registration_becoming_unavailable_never_uses_torch_fallback(
 
 
 def test_failed_sync_never_unregisters_payload(transfer: CpuAnsTransfer, cudart: SimpleNamespace) -> None:
-    payload = transfer._payload("a", 17)
+    payload = _payload(transfer, "a", 17)
     stream = Mock(spec=torch.cuda.Stream)
     stream.synchronize.side_effect = RuntimeError("injected sync failure")
     transfer.stream = stream
@@ -237,7 +176,7 @@ def test_failed_sync_never_unregisters_payload(transfer: CpuAnsTransfer, cudart:
 
 
 def test_failed_decoder_close_never_unregisters_payload(transfer: CpuAnsTransfer, cudart: SimpleNamespace) -> None:
-    transfer._payload("a", 17)
+    _payload(transfer, "a", 17)
     decoder = Mock(spec=Decoder)
     decoder.close.side_effect = TransferStreamSynchronizationError("injected decoder sync failure")
     transfer.decoder = decoder
@@ -251,7 +190,7 @@ def test_failed_decoder_close_never_unregisters_payload(transfer: CpuAnsTransfer
 
 
 def test_failed_unregister_keeps_owner_for_retry(transfer: CpuAnsTransfer, cudart: SimpleNamespace) -> None:
-    payload = transfer._payload("a", 17)
+    payload = _payload(transfer, "a", 17)
     ptr = payload.data_ptr()
     cudart.cudaHostUnregister.return_value = 1
     with pytest.raises(RuntimeError, match="retry cleanup"):
@@ -278,7 +217,7 @@ def test_calibration_reject_releases_only_after_successful_sync(
     transfer.stream = stream
 
     def reject(label: str) -> None:
-        transfer._payload(label, 17)
+        _payload(transfer, label, 17)
         if memory_rejection:
             raise AnsMemoryError("injected admission rejection")
 
@@ -299,7 +238,7 @@ def test_calibration_reject_releases_only_after_successful_sync(
 def test_combined_admission_releases_dropped_payload(transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch) -> None:
     metadata = AnsMetadata(32, 17, (ByteRange(0, 17),), 1)
     for label in ("a", "b"):
-        transfer.blocks[label] = EncodedBlock(transfer._payload(label, 17), metadata)
+        transfer.blocks[label] = EncodedBlock(_payload(transfer, label, 17), metadata)
     monkeypatch.setattr(transfer, "_bind_selected", Mock(side_effect=[AnsMemoryError("combined admission"), None]))
     transfer._admit_selected()
     assert set(transfer.blocks) == set(transfer._private_payloads) == {"a"}
@@ -370,15 +309,15 @@ def budget_controller(cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) 
         _stream: torch.cuda.Stream,
         _capacity: int,
         admit_gpu: Callable[[int], None],
-        _admit_host: Callable[[int], None],
+        admit_host: Callable[[int], None],
         *,
-        allocate_payload: Callable[[int], torch.Tensor],
+        pin_payload: Callable[[torch.Tensor], torch.Tensor],
     ) -> EncodedBlock:
         # A constant block encodes to one byte. Candidate b costs one byte more
         # than a, crossing the eight-MiB admission boundary (including slack).
         admit_gpu((6 << 20) + int(source[0]))
-        payload = allocate_payload(1)
-        payload.copy_(source[:1])
+        admit_host(mmap.PAGESIZE)  # The payload page written into its own mapping.
+        payload = pin_payload(source[:1].clone())
         return EncodedBlock(payload, AnsMetadata(source.numel(), 1, (ByteRange(0, 1),), 1))
 
     class ConstantDecoder:
@@ -406,6 +345,10 @@ def budget_controller(cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) 
             admit_host(output.numel())
             return output.clone()
 
+        def verify(self, label: str, source: torch.Tensor) -> bool:
+            self.enqueue(label)
+            return torch.equal(self.targets[label][1], source)
+
         def check(self) -> None:
             pass
 
@@ -415,6 +358,8 @@ def budget_controller(cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(runtime, "encode_block", encode)
     monkeypatch.setattr(runtime, "Decoder", ConstantDecoder)
+    # ConstantDecoder admits its own six MiB when bound; the combined estimate stays negligible.
+    monkeypatch.setattr(runtime.DecodeFootprint, "of", classmethod(lambda cls, *_args, **_kwargs: cls()))
     _use_timings(monkeypatch, itertools.cycle([2.0, 1.0]))
     return controller
 
@@ -619,7 +564,8 @@ def test_ready_bytes_exclude_candidates_dropped_by_combined_admission(
         ans.prepare(stream, slots_ready=True)
         assert ans.prepared and set(ans.blocks) == set(ans._private_payloads) == selected
         assert set(controller.block_map_cpu) == {"a", "b"} - selected
-        assert len(controller.host_pinner.registry) == len(selected)
+        # Dropped candidates were already retired, so they come back as re-pinned raw blocks.
+        assert len(controller.host_pinner.registry) == len(selected) + len(controller.block_map_cpu)
         gpu_bytes = 6 << 20 if selected else 0
         assert ans.gpu_bytes == controller.codec_bytes == gpu_bytes
         assert (ans.decoder is None) == (not selected)
@@ -709,6 +655,8 @@ def test_zero_selection_warns_once_per_successful_loader(
     stream = Mock(spec=torch.cuda.Stream)
     stream.device = torch.device("cuda:0")
     for cycle in range(2):
+        # A combined-memory drop restores retired blocks into new raw copies.
+        sources = dict(controller.block_map_cpu)
         for raw in sources.values():
             controller.host_pinner.pin(raw)
         ans = CpuAnsTransfer(controller, 2 << 20, 0 if outcome == "gpu-memory" else None)
@@ -731,9 +679,11 @@ def test_zero_selection_warns_once_per_successful_loader(
             assert ans._rejections == rejections
             assert not _ready_messages(caplog)  # The warning remains visible with INFO disabled.
             assert set(controller.block_map_cpu) == set(sources)
-            assert set(controller.host_pinner.registry._entries) == {raw.data_ptr() for raw in sources.values()}
-            for label, raw in sources.items():
-                assert controller.block_map_cpu[label] is raw and torch.equal(raw, expected[label])
+            raws = controller.block_map_cpu
+            assert set(controller.host_pinner.registry._entries) == {raw.data_ptr() for raw in raws.values()}
+            for label, raw in raws.items():
+                assert outcome == "combined-memory" or raw is sources[label]
+                assert torch.equal(raw, expected[label])
                 assert not ans.enqueue(label)
                 torch.testing.assert_close(
                     ans.cpu_views(label)[0], expected[label][4:28].view(torch.float32).view(2, 3), rtol=0, atol=0
@@ -765,7 +715,7 @@ def test_zero_selection_counts_terminal_rejections_once(
         admit_gpu: Callable[[int], None],
         admit_host: Callable[[int], None],
         *,
-        allocate_payload: Callable[[int], torch.Tensor],
+        pin_payload: Callable[[torch.Tensor], torch.Tensor],
     ) -> EncodedBlock | None:
         label = labels[int(source[0])]
         evaluated.append(label)
@@ -773,7 +723,7 @@ def test_zero_selection_counts_terminal_rejections_once(
             return None
         if label == "candidate-memory":
             raise AnsMemoryError("injected candidate admission")
-        return encode_block(source, library, stream, capacity, admit_gpu, admit_host, allocate_payload=allocate_payload)
+        return encode_block(source, library, stream, capacity, admit_gpu, admit_host, pin_payload=pin_payload)
 
     monkeypatch.setattr(runtime, "encode_block", encode)
     _use_timings(monkeypatch, iter([2.0, 2.0, 2.0, float("nan"), 2.0, 1.0, 2.0, 1.0]))
@@ -786,7 +736,10 @@ def test_zero_selection_counts_terminal_rejections_once(
         rejections = {"not-smaller": 1, "not-faster": 1, "invalid-timing": 1, "memory": 3}
         assert evaluated == labels and ans._rejections == rejections
         assert sum(ans._rejections.values()) == len(labels)
-        assert not ans.blocks and not ans._private_payloads and not controller.host_pinner.registry
+        # Calibration retired the two combined-memory winners; dropping them pinned restored raw copies.
+        restored = {ans._raw(label).data_ptr() for label in ("combined-a", "combined-b")}
+        assert not ans.blocks and not ans._private_payloads
+        assert set(controller.host_pinner.registry._entries) == restored
         assert ans.gpu_bytes == controller.codec_bytes == 0
         assert _zero_selection_warnings(caplog) == [_zero_selection_warning(6, rejections)]
         assert set(controller.block_map_cpu) == set(expected)
@@ -920,6 +873,205 @@ def test_prepare_requires_keyword_only_slot_readiness(transfer: CpuAnsTransfer) 
     with pytest.raises(TypeError, match="positional"):
         transfer.prepare(stream, True)  # type: ignore[call-arg]
     assert transfer.stream is None and not transfer.prepared
+
+
+def test_calibration_keeps_raw_when_the_combined_decoder_would_not_fit(
+    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    metadata = AnsMetadata(32, 17, (ByteRange(0, 17),), 1)
+    transfer.layouts.update({"a": (), "b": ()})
+    transfer.library = Mock()
+    transfer.stream = Mock(spec=torch.cuda.Stream)
+    monkeypatch.setattr(torch.cuda, "device", lambda *_args: nullcontext())
+    monkeypatch.setattr(transfer, "_candidate", lambda label: EncodedBlock(_payload(transfer, label, 17), metadata))
+    monkeypatch.setattr(runtime.DecodeFootprint, "of", classmethod(lambda cls, *_args, **_kwargs: cls(10, 6, 1)))
+    admit = Mock(side_effect=[None, AnsMemoryError("injected combined admission")])
+    monkeypatch.setattr(transfer, "_admit_gpu", admit)
+    retire = Mock()
+    monkeypatch.setattr(transfer, "_retire", retire)
+    transfer._calibrate()
+    assert [call.args[0] for call in admit.call_args_list] == [10 + 6 + 44 + 4, 10 + 6 + 2 * 44 + 4]
+    retire.assert_called_once_with("a")
+    assert set(transfer.blocks) == set(transfer._private_payloads) == {"a"}
+    assert transfer._footprint.chunks == 1
+
+
+def test_combined_admission_queries_the_decoder_on_its_stream_device(
+    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = torch.device("cuda:1")
+    active: list[torch.device] = []
+
+    @contextmanager
+    def device_context(device: torch.device) -> Iterator[None]:
+        active.append(device)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def footprint(cls: type[runtime.DecodeFootprint], *_args: object, **_kwargs: object) -> runtime.DecodeFootprint:
+        assert active == [target]
+        return cls(10, 6, 1)
+
+    transfer.library = Mock()
+    transfer.stream = SimpleNamespace(device=target, cuda_stream=123)
+    monkeypatch.setattr(torch.cuda, "device", device_context)
+    monkeypatch.setattr(runtime.DecodeFootprint, "of", classmethod(footprint))
+    monkeypatch.setattr(transfer, "_admit_gpu", Mock())
+    metadata = AnsMetadata(32, 17, (ByteRange(0, 17),), 1)
+    assert transfer._admit_combined("a", EncodedBlock(torch.empty(17, dtype=torch.uint8), metadata))
+    assert not active and transfer._footprint.chunks == 1
+
+
+_THREE_CHUNKS = AnsMetadata(
+    3 * codec.CHUNK_BYTES, 300, (ByteRange(0, 100), ByteRange(100, 100), ByteRange(200, 100)), 1
+)
+_THREE_CHUNK_TABLES = 3 * (5 * 8 + 4) + 4
+
+
+def _gpu_memory(
+    transfer: CpuAnsTransfer,
+    monkeypatch: pytest.MonkeyPatch,
+    available: int,
+    *,
+    allocated: int = 0,
+    workspace: int = 0,
+    library: object | None = None,
+) -> None:
+    """Simulate CUDA counters and a decoder footprint of ``capacity`` staging plus ``workspace``.
+
+    With ``library``, decoder footprints are the real ones that library's requirements give.
+    """
+    transfer.library = Mock() if library is None else library
+    transfer.stream = SimpleNamespace(device=torch.device("cuda:0"), cuda_stream=1)
+    monkeypatch.setattr(torch.cuda, "device", lambda *_args: nullcontext())
+    monkeypatch.setattr(
+        runtime.CUDAMemorySnapshot,
+        "capture",
+        lambda _: SimpleNamespace(allocated_bytes=allocated, available_bytes=available),
+    )
+    if library is not None:
+        return
+
+    def footprint(
+        cls: type[runtime.DecodeFootprint], _library: object, metadata: AnsMetadata, capacity: int, **_kwargs: object
+    ) -> runtime.DecodeFootprint:
+        return cls(capacity, workspace, len(metadata.encoded))
+
+    monkeypatch.setattr(runtime.DecodeFootprint, "of", classmethod(footprint))
+
+
+@pytest.mark.parametrize(
+    "available,headroom,allocated,workspace,expected",
+    [
+        pytest.param(1 << 30, None, 0, 0, 512 << 20, id="plenty"),
+        pytest.param(16 << 20, None, 0, 0, (14 << 20) - _THREE_CHUNK_TABLES, id="tight"),
+        pytest.param(16 << 20, None, 0, 4096, (14 << 20) - _THREE_CHUNK_TABLES - 4096, id="workspace"),
+        pytest.param(1 << 30, 24 << 20, 8 << 20, 0, (14 << 20) - _THREE_CHUNK_TABLES, id="headroom"),
+        pytest.param((4 << 20) + _THREE_CHUNK_TABLES, None, 0, 0, 2 << 20, id="smallest"),
+    ],
+)
+def test_restore_staging_is_the_largest_that_fits_spare_gpu_memory(
+    transfer: CpuAnsTransfer,
+    monkeypatch: pytest.MonkeyPatch,
+    available: int,
+    headroom: int | None,
+    allocated: int,
+    workspace: int,
+    expected: int,
+) -> None:
+    transfer.capacity = 512 << 20
+    transfer.gpu_headroom = headroom
+    _gpu_memory(transfer, monkeypatch, available, allocated=allocated, workspace=workspace)
+    capacity = transfer._restore_capacity("a", _THREE_CHUNKS)
+    assert capacity == expected
+    transfer._admit_gpu(capacity + workspace + _THREE_CHUNK_TABLES)
+
+
+@pytest.mark.parametrize("chunk_bytes", [700_000, 900_000])
+@pytest.mark.parametrize("workspace_per_chunk", [0, 4 << 10, 48 << 10])
+def test_restore_decoder_fits_spare_gpu_memory_when_packed_staging_is_below_capacity(
+    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch, chunk_bytes: int, workspace_per_chunk: int
+) -> None:
+    library = Mock(spec=AnsLibrary)
+    library.requirements.side_effect = lambda count, _size, **_kwargs: SimpleNamespace(
+        decode_alignment=SimpleNamespace(input=8), decode_temp_bytes=count * workspace_per_chunk
+    )
+    chunks = 40
+    metadata = AnsMetadata(
+        chunks * codec.CHUNK_BYTES,
+        chunks * chunk_bytes,
+        tuple(ByteRange(i * chunk_bytes, chunk_bytes) for i in range(chunks)),
+        8,
+    )
+    transfer.capacity = 512 << 20
+    _gpu_memory(transfer, monkeypatch, 16 << 20, library=library)
+    capacity = transfer._restore_capacity("a", metadata)
+    # The restore decoder binds the packed staging and its workspace, not the capacity.
+    transfer._admit_gpu(runtime.DecodeFootprint.of(library, metadata, capacity, stream=1).gpu_bytes)
+
+
+@pytest.mark.parametrize("capacity", [512 << 20, (3 << 19)], ids=["default", "below-minimum"])
+def test_restore_staging_below_the_minimum_is_a_memory_error(
+    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch, capacity: int
+) -> None:
+    transfer.capacity = capacity
+    smallest = min(runtime.RESTORE_MIN_STAGING_BYTES, capacity)
+    _gpu_memory(transfer, monkeypatch, (2 << 20) + _THREE_CHUNK_TABLES + smallest - 1)
+    with pytest.raises(AnsMemoryError, match=f"restore of a needs {smallest + _THREE_CHUNK_TABLES} GPU bytes"):
+        transfer._restore_capacity("a", _THREE_CHUNKS)
+    _gpu_memory(transfer, monkeypatch, (2 << 20) + _THREE_CHUNK_TABLES + smallest)
+    assert transfer._restore_capacity("a", _THREE_CHUNKS) == smallest
+
+
+def test_final_bind_rejected_under_gpu_pressure_restores_retired_blocks_through_small_staging(
+    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=runtime.__name__)
+    transfer.capacity = 512 << 20
+    _gpu_memory(transfer, monkeypatch, 16 << 20)
+    raws = {label: torch.full((3 << 20,), value, dtype=torch.uint8) for value, label in enumerate(("a", "b"))}
+    for label in raws:
+        transfer.blocks[label] = EncodedBlock(_payload(transfer, label, 300), _THREE_CHUNKS)
+        transfer.controller.gpu_block_view_map[label] = torch.empty(3 << 20, dtype=torch.uint8)
+        transfer.layouts[label] = ()
+    transfer._retired.update(raws)
+    capacities: list[int] = []
+
+    class SizedDecoder:
+        """Admits its staging and tables, as a real decoder with no workspace does."""
+
+        def __init__(
+            self,
+            _library: object,
+            _stream: object,
+            targets: dict[str, tuple[EncodedBlock, torch.Tensor]],
+            capacity: int,
+            admit_gpu: Callable[[int], None],
+        ) -> None:
+            capacities.append(capacity)
+            admit_gpu(capacity + sum(len(block.metadata.encoded) * 44 for block, _ in targets.values()) + 4)
+            self.targets = targets
+
+        def restore(self, label: str, _admit_host: Callable[[int], None]) -> torch.Tensor:
+            return raws[label].clone()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(runtime, "Decoder", SizedDecoder)
+    monkeypatch.setattr(runtime, "synchronize_transfer_stream", Mock())
+    transfer._admit_selected()
+    restore = (14 << 20) - _THREE_CHUNK_TABLES
+    # The shared decoder of both blocks, b back through small staging, the shared decoder of a, then a.
+    assert capacities == [512 << 20, restore, 512 << 20, restore]
+    assert not transfer.blocks and not transfer._private_payloads and not transfer._retired
+    for label, raw in raws.items():
+        assert torch.equal(transfer.controller.block_map_cpu[label], raw)
+        assert transfer.controller.host_pinner.registry.is_registered(transfer._raw(label).data_ptr())
+    assert transfer._rejections == {"memory": 2}
+    assert caplog.messages.count(f"CPU-ANS restore block=b staging_bytes={restore} under GPU memory pressure") == 1
 
 
 @pytest.mark.parametrize("follower", [False, True])

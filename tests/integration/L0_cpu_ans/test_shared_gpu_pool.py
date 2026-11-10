@@ -172,7 +172,8 @@ def test_failed_raw_retirement_keeps_compressed_weights_restorable(
         gc.collect()
 
         assert not controller.shared_ready and not transfer.prepared
-        assert transfer.decoder is not None and transfer.gpu_bytes > 0
+        # Winners retire during calibration, before the shared decoder is bound.
+        assert (transfer.decoder is not None and transfer.gpu_bytes > 0) == (failure == "pinned_cache")
         selected = list(transfer.blocks)
         assert len(selected) >= 2
         if failure == "second_unpin":

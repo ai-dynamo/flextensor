@@ -24,7 +24,7 @@ library = AnsLibrary()
 stream = torch.cuda.Stream()
 source = torch.zeros(CHUNK_BYTES, dtype=torch.uint8, device='cpu', pin_memory=True)
 admit = lambda _size: None
-candidate = encode_block(source, library, stream, 2 << 20, admit, admit)
+candidate = encode_block(source, library, stream, 2 << 20, admit, admit, pin_payload=lambda p: p.pin_memory())
 assert candidate is not None
 output = torch.empty(CHUNK_BYTES, dtype=torch.uint8, device=stream.device)
 decoder = Decoder(library, stream, {{'b': (candidate, output)}}, 2 << 20, admit)

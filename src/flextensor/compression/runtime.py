@@ -7,7 +7,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-import mmap
 import shutil
 from collections import Counter
 from collections.abc import Callable, Mapping  # noqa: TC003
@@ -22,10 +21,11 @@ import psutil
 import torch
 
 from flextensor.compression.codec import (
+    ADMISSION_SLACK_BYTES,
     AnsMetadata,
+    DecodeFootprint,
     Decoder,
     EncodedBlock,
-    aligned,
     byte_equal,
     encode_block,
     validate_capacity,
@@ -37,6 +37,8 @@ from flextensor.host_pinning import HostPinner  # noqa: TC001 - beartype checks 
 from flextensor.shm import FlexibleSharedMemory
 
 LOGGER = logging.getLogger(__name__)
+# Smallest restore staging: holds the largest encoded chunk, which can exceed CHUNK_BYTES.
+RESTORE_MIN_STAGING_BYTES = 2 << 20
 
 
 class AnsMemoryError(ValueError):
@@ -205,6 +207,9 @@ class CpuAnsTransfer:
         if follower and any(item["buffer_bytes"] != capacity for item in self.descriptors.values()):
             raise ValueError("CPU-ANS SHM requires the creator's ans_buffer_bytes")
         self.blocks: dict[str, EncodedBlock] = {}
+        # Selected blocks whose raw copy is already gone; their payload is the only CPU source.
+        self._retired: set[str] = set()
+        self._footprint = DecodeFootprint()
         # Own partial/rejected allocations too, so failed sync/unregister can
         # retry without freeing a still-registered or in-flight source buffer.
         self._private_payloads: dict[str, torch.Tensor] = {}
@@ -239,35 +244,34 @@ class CpuAnsTransfer:
         block = self.controller.block_map_cpu[label]
         return block if isinstance(block, torch.Tensor) else block._require_block()  # noqa: SLF001
 
-    def _admit_gpu(self, size: int) -> None:
+    def _spare_gpu_bytes(self) -> tuple[int, int, int]:
+        """New codec GPU bytes admissible now, after slack; also live codec and available bytes."""
         if self.stream is None:
             raise RuntimeError("ANS transfer stream is not initialized")
-        # Include allocator alignment and small binding/JIT auxiliaries conservatively.
-        size += 2 << 20
         memory = CUDAMemorySnapshot.capture(self.stream.device)
         live = max(0, memory.allocated_bytes - self.base_gpu_bytes)
         available = max(0, memory.available_bytes - self.future_resident_bytes)
-        if size > available or (self.gpu_headroom is not None and live + size > self.gpu_headroom):
+        spare = available if self.gpu_headroom is None else min(available, self.gpu_headroom - live)
+        return spare - ADMISSION_SLACK_BYTES, live, available
+
+    def _admit_gpu(self, size: int) -> None:
+        spare, live, available = self._spare_gpu_bytes()
+        if size > spare:
             raise AnsMemoryError(
-                f"CPU-ANS GPU admission: new={size}, live_codec={live}, "
+                f"CPU-ANS GPU admission: new={size + ADMISSION_SLACK_BYTES}, live_codec={live}, "
                 f"headroom={self.gpu_headroom}, available_after_residents={available}"
             )
 
-    def _payload(self, label: str, size: int) -> torch.Tensor:
-        """Use the raw-block allocator without PyTorch's pinned bucket/cache overhead."""
+    def _pin_payload(self, label: str, payload: torch.Tensor) -> torch.Tensor:
+        """Register an encoded payload in place and own it, even if registration fails.
+
+        The codec writes it into its own page-aligned mapping, so no allocator-neighbor pages
+        are registered; the tensor storage retains the mapping until its last view dies.
+        """
         if label in self._private_payloads:
             raise RuntimeError(f"CPU-ANS already owns a private payload for {label}")
-        allocation_bytes = aligned(size, mmap.PAGESIZE)
-        # Small/non-THP allocations can start inside a page; allow one boundary page.
-        admit_host(allocation_bytes + mmap.PAGESIZE)
-        try:
-            self._private_payloads[label] = self._payload_pinner.allocate(allocation_bytes)
-        except BaseException as error:
-            owner = error.__dict__.get("_host_allocation_owner")
-            if owner is not None:
-                self._private_payloads[label] = owner
-            raise
-        self._private_payloads[label] = self._private_payloads[label][:size]
+        self._private_payloads[label] = payload
+        self._private_payloads[label] = self._payload_pinner.pin(payload)
         return self._private_payloads[label]
 
     def _release_payload(self, label: str) -> None:
@@ -293,7 +297,7 @@ class CpuAnsTransfer:
             self.capacity,
             self._admit_gpu,
             admit_host,
-            allocate_payload=partial(self._payload, label),
+            pin_payload=partial(self._pin_payload, label),
         )
         if candidate is None:
             self._rejections["not-smaller"] += 1
@@ -302,10 +306,8 @@ class CpuAnsTransfer:
         trial = Decoder(self.library, self.stream, {label: (candidate, output)}, self.capacity, self._admit_gpu)
         try:
             # Verify against the exact raw block, including all packing padding.
-            restored = trial.restore(label, admit_host)
-            if not byte_equal(restored, source):
+            if not trial.verify(label, source):
                 raise RuntimeError(f"CPU-ANS byte-exact verification failed for {label}")
-            del restored
             if planned:
                 LOGGER.info("CPU-ANS block=%s decision=ans reason=plan", label)
                 return candidate
@@ -403,13 +405,32 @@ class CpuAnsTransfer:
                 self._rejections["memory"] += 1
                 LOGGER.info("CPU-ANS block=%s decision=raw reason=memory detail=%s", label, error)
                 candidate = None
-            if candidate is not None:
+            if candidate is not None and self._admit_combined(label, candidate):
                 self.blocks[label] = candidate
+                self._retire(label)
             else:
                 # An admission error can leave a partially bound decoder/upload.
                 # A failed synchronization must keep the payload registered.
                 self.synchronize()
                 self._release_payload(label)
+
+    def _admit_combined(self, label: str, candidate: EncodedBlock) -> bool:
+        """Admit the shared decoder with ``candidate`` now: its raw copy is retired right after."""
+        if self.library is None or self.stream is None:
+            raise RuntimeError("ANS codec is not initialized")
+        with torch.cuda.device(self.stream.device):
+            candidate_footprint = DecodeFootprint.of(
+                self.library, candidate.metadata, self.capacity, stream=self.stream.cuda_stream
+            )
+        footprint = self._footprint | candidate_footprint
+        try:
+            self._admit_gpu(footprint.gpu_bytes)
+        except AnsMemoryError as error:
+            self._rejections["memory"] += 1
+            LOGGER.info("CPU-ANS block=%s decision=raw reason=combined-memory detail=%s", label, error)
+            return False
+        self._footprint = footprint
+        return True
 
     def _bind_selected(self) -> None:
         if self.library is None or self.stream is None:
@@ -433,6 +454,8 @@ class CpuAnsTransfer:
                     raise
                 self.synchronize()
                 label = next(reversed(self.blocks))
+                if label in self._retired:
+                    self._rehydrate(label)
                 self._release_payload(label)
                 del self.blocks[label]
                 self._rejections["memory"] += 1
@@ -526,19 +549,81 @@ class CpuAnsTransfer:
             _trim_pinned_cache()
 
     def _retire_raw(self) -> None:
-        self.synchronize()
         for label in self.blocks:
-            raw = self._raw(label)
-            block = self.controller.block_map_cpu[label]
-            if not isinstance(block, torch.Tensor):
-                rollback = self.controller._construction_rollback  # noqa: SLF001
-                rollback.replace_source(block, lambda label=label: self.cpu_views(label))
-                self._unpin(raw)
-                block.views = []
-                block.block = None
-            else:
-                self._unpin(raw)
-                del self.controller.block_map_cpu[label]
+            if label not in self._retired:
+                self._retire(label)
+
+    def _retire(self, label: str) -> None:
+        """Drop a selected block's raw copy, so raw and payload never coexist for all blocks."""
+        self.synchronize()
+        raw = self._raw(label)
+        block = self.controller.block_map_cpu[label]
+        if not isinstance(block, torch.Tensor):
+            rollback = self.controller._construction_rollback  # noqa: SLF001
+            rollback.replace_source(block, lambda label=label: self.cpu_views(label))
+            self._unpin(raw)
+            block.views = []
+            block.block = None
+        else:
+            self._unpin(raw)
+            del self.controller.block_map_cpu[label]
+        self._retired.add(label)
+
+    def _rehydrate(self, label: str) -> None:
+        """Decode a dropped block back into a pinned raw block owned by the controller."""
+        raw = self.controller.host_pinner.pin(self._restore(label))
+        block = self.controller.block_map_cpu.get(label)
+        if block is None:
+            self.controller.block_map_cpu[label] = raw
+        else:
+            block.block = raw
+            block.views = [layout.view(raw) for layout in self.layouts[label]]
+        self._retired.discard(label)
+
+    def _restore(self, label: str) -> torch.Tensor:
+        with self._output_claim():
+            if self.decoder is not None:
+                return self.decoder.restore(label, admit_host)
+            if self.library is None or self.stream is None:
+                raise RuntimeError("ANS decoder is unavailable for restoration")
+            # Before the shared decoder is bound, a retired block decodes through its own.
+            block = self.blocks[label]
+            target = {label: (block, self.controller.gpu_block_view_map[label])}
+            capacity = self._restore_capacity(label, block.metadata)
+            decoder = Decoder(self.library, self.stream, target, capacity, self._admit_gpu)
+            try:
+                return decoder.restore(label, admit_host)
+            finally:
+                decoder.close()
+
+    def _restore_capacity(self, label: str, metadata: AnsMetadata) -> int:
+        """The largest staging, up to ``capacity``, whose one-block restore decoder fits spare GPU memory.
+
+        Decode batches are chosen per decoder from the chunk table, so a retired block whose raw
+        copy is gone still comes back when the shared decoder no longer fits.
+        """
+        if self.library is None or self.stream is None:
+            raise RuntimeError("ANS decoder is unavailable for restoration")
+        smallest = min(RESTORE_MIN_STAGING_BYTES, self.capacity)
+        spare = self._spare_gpu_bytes()[0]
+        tables = DecodeFootprint(chunks=len(metadata.encoded)).gpu_bytes
+        budget = spare - tables  # staging plus workspace
+        capacity = min(self.capacity, budget)
+        while capacity >= smallest:
+            with torch.cuda.device(self.stream.device):
+                footprint = DecodeFootprint.of(self.library, metadata, capacity, stream=self.stream.cuda_stream)
+            if footprint.staging + footprint.workspace <= budget:
+                break
+            # Below the packed staging, so the batches shrink even if the workspace does not.
+            capacity = budget - footprint.workspace
+        if capacity < smallest:
+            raise AnsMemoryError(
+                f"CPU-ANS restore of {label} needs {smallest + tables} GPU bytes; "
+                f"{max(0, spare)} spare after admission slack"
+            )
+        if capacity < self.capacity:
+            LOGGER.info("CPU-ANS restore block=%s staging_bytes=%d under GPU memory pressure", label, capacity)
+        return capacity
 
     def enqueue(self, label: str) -> bool:
         if label not in self.blocks:
@@ -549,13 +634,7 @@ class CpuAnsTransfer:
         return True
 
     def cpu_views(self, label: str) -> list[torch.Tensor]:
-        if label in self.blocks:
-            if self.decoder is None:
-                raise RuntimeError("ANS decoder is unavailable for restoration")
-            with self._output_claim():
-                raw = self.decoder.restore(label, admit_host)
-        else:
-            raw = self._raw(label)
+        raw = self._restore(label) if label in self.blocks else self._raw(label)
         return [layout.view(raw) for layout in self.layouts[label]]
 
     def export(self) -> dict[str, dict[str, Any]]:
@@ -588,6 +667,8 @@ class CpuAnsTransfer:
         for label in list(self._private_payloads):
             self._release_payload(label)
         self.blocks.clear()
+        self._retired.clear()
+        self._footprint = DecodeFootprint()
         for label in list(self.segments):
             self.segments[label].close()
             del self.segments[label]

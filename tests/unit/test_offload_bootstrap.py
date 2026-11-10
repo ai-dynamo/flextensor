@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from flextensor.config import OffloadConfig
-from flextensor.gpu_budget import CUDAMemorySnapshot
+from flextensor.gpu_budget import STATE_ADOPTION_GPU_RESERVE_BYTES, CUDAMemorySnapshot
 from flextensor.model_offload_scan import scan_loaded_model
 from flextensor.offload_state_builder import build_conservative_state
 from flextensor.strategy import StrategyResult
@@ -71,8 +71,8 @@ def test_shared_builder_constructs_state_without_engine_adapter(monkeypatch) -> 
         "capture",
         classmethod(
             lambda cls, _device: cls(
-                free_bytes=1024,
-                total_bytes=2048,
+                free_bytes=STATE_ADOPTION_GPU_RESERVE_BYTES + 1024,
+                total_bytes=STATE_ADOPTION_GPU_RESERVE_BYTES + 2048,
                 reserved_bytes=0,
                 allocated_bytes=0,
             )
@@ -92,4 +92,6 @@ def test_shared_builder_constructs_state_without_engine_adapter(monkeypatch) -> 
 
     assert [layer.label for layer in state.stats] == ["0", "1"]
     assert state.load_strategy == {}
+    # The takeover keeps this reserve free, so the budget must not count it.
+    assert state.gpu_budget_bytes == 1024
     state.validate_internal()

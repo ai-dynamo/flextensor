@@ -120,10 +120,11 @@ class ModelPlacementState:
 
 @dataclass(frozen=True, slots=True)
 class HostAllocation:
-    """One retained host allocation and its temporary copy peak."""
+    """One retained host allocation, its temporary copy peak and the sources it frees."""
 
     nbytes: int
     temporary_copy_bytes: int = 0
+    release_storage_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +291,11 @@ def _validate_transition_inputs(  # noqa: C901
         raise ValueError("release_host_storage_ids must contain unique known storage IDs")
     if any(target_storages_by_id[storage_id].device != "cpu" for storage_id in release_ids):
         raise ValueError("Only target host storages can be released during loader construction")
+    early_ids = [
+        storage_id for allocation in transition.host_allocations for storage_id in allocation.release_storage_ids
+    ]
+    if len(set(early_ids)) != len(early_ids) or not set(early_ids) <= release_ids:
+        raise ValueError("Host allocations must release unique storages listed in release_host_storage_ids")
     return current_storages_by_id, target_storages_by_id
 
 
@@ -444,7 +450,8 @@ def plan_state_transition(
         peak_host_bytes = max(peak_host_bytes, host_bytes)
         peak_gpu_bytes = max(peak_gpu_bytes, gpu_bytes)
 
-    # Loader construction follows migration: GPU blocks, copy peaks, retained host blocks, then released homes.
+    # Loader construction follows migration: GPU blocks, copy peaks, retained host blocks with
+    # the homes each one frees, then the remaining released homes.
     gpu_bytes += transition.extra_gpu_bytes
     peak_gpu_bytes = max(peak_gpu_bytes, gpu_bytes)
     if gpu_bytes > capacity.gpu_bytes:
@@ -452,10 +459,17 @@ def plan_state_transition(
 
     for storage_id in transition.pinning_copy_storage_ids:
         peak_host_bytes = max(peak_host_bytes, host_bytes + target_storages[storage_id].nbytes)
+    released: set[str] = set()
     for allocation in transition.host_allocations:
         host_bytes += allocation.nbytes
         peak_host_bytes = max(peak_host_bytes, host_bytes + allocation.temporary_copy_bytes)
-    host_bytes -= sum(target_storages[storage_id].nbytes for storage_id in transition.release_host_storage_ids)
+        host_bytes -= sum(target_storages[storage_id].nbytes for storage_id in allocation.release_storage_ids)
+        released.update(allocation.release_storage_ids)
+    host_bytes -= sum(
+        target_storages[storage_id].nbytes
+        for storage_id in transition.release_host_storage_ids
+        if storage_id not in released
+    )
     if peak_host_bytes > capacity.host_bytes or host_bytes > capacity.host_bytes:
         raise _capacity_error(max(peak_host_bytes, host_bytes), gpu_bytes, capacity)
 

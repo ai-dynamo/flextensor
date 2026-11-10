@@ -113,7 +113,7 @@ def test_codec_planning_footprints_use_execution_stream(query_library: AnsLibrar
     reserve = codec_gpu_bytes(query_library, 2 << 20, [CHUNK_BYTES + 1], stream=stream)
     footprint = DecodeFootprint.of(query_library, metadata, 2 << 20, stream=stream)
 
-    assert reserve == 4_194_596
+    assert reserve == 5_243_048
     assert footprint == DecodeFootprint(staging=512, workspace=200, chunks=1)
     assert footprint.gpu_bytes == 760
     for query in (query_library._encode_temp, query_library._decode_temp):
@@ -190,8 +190,8 @@ def test_codec_reservation_uses_target_device_and_recovers_after_query_failure(
     query = query_library._encode_temp
     native_result = query.side_effect
     for pointer in (123, 456):
-        assert manager._reserve_ans_codec(2 << 30) == (2 << 30) - 4_194_596
-        assert _ans_codec_reserve(config, stats, target) == 4_194_596
+        assert manager._reserve_ans_codec(2 << 30) == (2 << 30) - 5_243_048
+        assert _ans_codec_reserve(config, stats, target) == 5_243_048
         assert active == ambient
         assert query.call_args.args[-1] == pointer
         query.side_effect, query.return_value = None, 7

@@ -156,6 +156,26 @@ def _target_storages(
     return tuple(target_storages), managed_storage_ids
 
 
+def _sources_freed_by_label(
+    current: ModelPlacementState,
+    profile: TensorManagerState,
+    labels: list[str],
+    managed_storage_ids: set[str],
+) -> dict[str, tuple[str, ...]]:
+    storage_by_name = {name: tensor.storage_id for tensor in current.tensors for name in tensor.names}
+    last_label: dict[str, str] = {}
+    for label in labels:
+        for stat in profile.load_strategy.get(label, ()):
+            storage_id = storage_by_name[stat.name]
+            if storage_id in managed_storage_ids:
+                # A storage is freed only once the last block holding it is packed.
+                last_label[storage_id] = label
+    freed: dict[str, list[str]] = {}
+    for storage_id, label in last_label.items():
+        freed.setdefault(label, []).append(storage_id)
+    return {label: tuple(storage_ids) for label, storage_ids in freed.items()}
+
+
 def target_from_profile(
     current: ModelPlacementState,
     profile: TensorManagerState,
@@ -163,8 +183,13 @@ def target_from_profile(
     target_device: str,
     pinning: PinningMode,
     use_shm: bool,
+    release_per_block: bool = False,
 ) -> tuple[ModelPlacementState, TransitionSpec]:
-    """Translate a saved FlexTensor profile into neutral target and transition data."""
+    """Translate a saved FlexTensor profile into neutral target and transition data.
+
+    ``release_per_block`` models block loaders that free each source home as
+    soon as its block is packed, instead of after the whole construction.
+    """
     profile.validate_internal()
     if not (
         isinstance(target_device, str)
@@ -218,6 +243,8 @@ def target_from_profile(
             labels = [label for label, stats in profile.load_strategy.items() if stats]
             shm_follower = False
         copy_blocks = pinning == "copy" and not (profile.loader_type == "allocation_block_transfer" and use_shm)
+        release_ids = tuple(storage.id for storage in current.storages if storage.id in managed_storage_ids)
+        freed_by = _sources_freed_by_label(current, profile, labels, managed_storage_ids) if release_per_block else {}
         # Packed host blocks coexist with standalone tensor homes until loader construction releases them.
         host_allocations = (
             ()
@@ -226,11 +253,11 @@ def target_from_profile(
                 HostAllocation(
                     nbytes=label_bytes[label],
                     temporary_copy_bytes=label_bytes[label] if copy_blocks else 0,
+                    release_storage_ids=freed_by.get(label, ()),
                 )
                 for label in labels
             )
         )
-        release_ids = tuple(storage.id for storage in current.storages if storage.id in managed_storage_ids)
     else:
         raise ValueError(f"Unknown loader type: {profile.loader_type}")
 

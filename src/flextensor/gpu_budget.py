@@ -14,6 +14,8 @@ from flextensor.tensor_processors import compute_reachable_tensor_map
 
 LOGGER = logging.getLogger(__name__)
 MIN_GPU_BUDGET_BYTES = 256 * 1024**2  # 256 MiB floor for strategy budget
+# Free GPU memory a state takeover leaves for CUDA/framework runtime growth.
+STATE_ADOPTION_GPU_RESERVE_BYTES = 1024**3
 _GIB = 1 << 30
 _BLOCK_LOADER_TYPES = frozenset({"allocation_block_transfer", "raw_block_transfer"})
 

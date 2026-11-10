@@ -27,6 +27,7 @@ from flextensor.config import BLOCK_TRANSFER_MODES, OffloadTimingMode, Piecewise
 from flextensor.core.transfer import TransferStreamSynchronizationError
 from flextensor.gpu_budget import (
     MIN_GPU_BUDGET_BYTES,
+    STATE_ADOPTION_GPU_RESERVE_BYTES,
     CUDAMemorySnapshot,
     ans_codec_reserve_bytes,
     reserve_strategy_invisible_gpu_budget,
@@ -142,7 +143,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _STATE_ADOPTION_HOST_RESERVE_BYTES = 4 * 1024**3
-_STATE_ADOPTION_GPU_RESERVE_BYTES = 1024**3
+_STATE_ADOPTION_GPU_RESERVE_BYTES = STATE_ADOPTION_GPU_RESERVE_BYTES
 
 
 # =============================================================================
@@ -2435,6 +2436,7 @@ class TensorManager:
             target_device=str(self.device_gpu),
             pinning=pinning,
             use_shm=self.use_shm,
+            release_per_block=self._rebuilds_sources_from_blocks(),
         )
         return plan_state_transition(
             current,
@@ -2445,6 +2447,26 @@ class TensorManager:
                 gpu_bytes=max(0, gpu_memory.available_bytes - gpu_reserve_bytes),
             ),
         )
+
+    def _rebuilds_sources_from_blocks(self) -> bool:
+        # CPU-ANS block construction records a rollback and frees each source once its block is packed.
+        return (
+            bool(getattr(self, "cpu_ans_enabled", False))
+            and self.loader_type in BLOCK_TRANSFER_MODES
+            and not (self.use_shm and self.load_from_shm)
+        )
+
+    def block_rebuilt_tensors(self) -> set[int]:
+        """Return ``id()`` of adopted tensors that a failed takeover rebuilds from loader blocks.
+
+        Call after :meth:`restore_adopted_state`. Callers need not retain these
+        tensors' sources: construction rollback restores them before the loader
+        commits, and :meth:`shutdown` restores them afterwards.
+        """
+        state = self.tensor_manager_state
+        if state is None or not self._rebuilds_sources_from_blocks():
+            return set()
+        return {id(self.tensors_map[stat.tensor_id]) for stats in state.load_strategy.values() for stat in stats}
 
     def execute_state_adoption(self, model: torch.nn.Module, plan: StateTransitionPlan) -> None:
         """Execute a plan returned by :meth:`plan_state_adoption`.
@@ -2741,7 +2763,9 @@ class TensorManager:
             for tid in controller.label_to_cpu_tensor_id_map[label]:
                 current = get_tensor_data(self.tensors_map[tid])
                 loader_view = controller.tensor_id_to_view_map[tid]
-                if current.untyped_storage()._cdata == loader_view.untyped_storage()._cdata:  # noqa: SLF001
+                # Released sources keep an empty placeholder until the model is bound to loader views.
+                released = current.numel() == 0 < loader_view.numel()
+                if released or current.untyped_storage()._cdata == loader_view.untyped_storage()._cdata:  # noqa: SLF001
                     pending.add(tid)
             if not pending:
                 continue  # Already restored during a previous, interrupted handoff.

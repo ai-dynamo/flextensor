@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import logging
+import mmap
 from collections.abc import Callable, Iterable  # noqa: TC003
 from dataclasses import dataclass
 from typing import Any
@@ -22,6 +23,10 @@ DEFAULT_ANS_BUFFER_BYTES = 512 << 20
 ENCODE_BATCH_BYTES = 64 << 20
 # Per encoded chunk: four int64 pointer/size table entries and one int32 status.
 _ENCODE_CHUNK_GPU_BYTES = 4 * 8 + 4
+# Per decoded chunk: five int64 pointer/size table entries and one int32 status.
+_DECODE_CHUNK_GPU_BYTES = 5 * 8 + 4
+# One int32 failure flag shared by every decoded chunk.
+_DECODE_FLAG_GPU_BYTES = 4
 # Added to every GPU admission for allocator alignment and small binding/JIT auxiliaries.
 ADMISSION_SLACK_BYTES = 2 << 20
 _MEMCMP = ct.CDLL(None).memcmp
@@ -188,9 +193,7 @@ class DecodeFootprint:
 
     @property
     def gpu_bytes(self) -> int:
-        # Per chunk: five int64 pointer/size entries (40 bytes) + one int32 status (4 bytes).
-        # The final 4 bytes hold the shared int32 failure flag.
-        return self.staging + self.workspace + self.chunks * 44 + 4
+        return self.staging + self.workspace + self.chunks * _DECODE_CHUNK_GPU_BYTES + _DECODE_FLAG_GPU_BYTES
 
 
 def codec_gpu_bytes(library: AnsLibrary, capacity: int, block_sizes: Iterable[int], *, stream: int) -> int:
@@ -206,7 +209,9 @@ def codec_gpu_bytes(library: AnsLibrary, capacity: int, block_sizes: Iterable[in
     output_stride = aligned(
         encode.max_output_chunk_bytes, max(encode.encode_alignment.output, encode.decode_alignment.input)
     )
-    encoding = batch * CHUNK_BYTES + batch * output_stride + encode.encode_temp_bytes + batch * _ENCODE_CHUNK_GPU_BYTES
+    encoding = (
+        batch * CHUNK_BYTES + 2 * batch * output_stride + encode.encode_temp_bytes + batch * _ENCODE_CHUNK_GPU_BYTES
+    )
     chunks = sum(-(-size // CHUNK_BYTES) for size in block_sizes)
     # Each encoded chunk occupies at least one aligned unit of the staging buffer.
     batch_chunks = max(1, min(chunks, capacity // encode.decode_alignment.input))
@@ -221,6 +226,39 @@ class EncodedBlock:
     metadata: AnsMetadata
 
 
+def _download_packed(
+    encoded: torch.Tensor,
+    completed: tuple[ByteRange, ...],
+    targets: list[ByteRange],
+    base: int,
+    size: int,
+    staging: torch.Tensor,
+    stream: torch.cuda.Stream,
+) -> torch.Tensor:
+    """Enqueue packing ``completed`` outputs at ``targets`` on the GPU, then one download into ``staging``.
+
+    Returns the packed GPU buffer, which must outlive the download.
+    """
+    with torch.cuda.device(stream.device), torch.cuda.stream(stream):
+        packed = torch.zeros(size, dtype=torch.uint8, device=stream.device)
+        for span, target in zip(completed, targets, strict=True):
+            packed[target.offset - base : target.offset - base + target.size].copy_(
+                encoded[span.offset : span.offset + span.size]
+            )
+        staging[:size].copy_(packed, non_blocking=True)
+    return packed
+
+
+def _finish_payload(
+    mapping: mmap.mmap,
+    size: int,
+    pin_payload: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """Unmap the unwritten tail of ``mapping``, then pin its first ``size`` bytes."""
+    mapping.resize(aligned(size, mmap.PAGESIZE))
+    return pin_payload(torch.frombuffer(mapping, dtype=torch.uint8, count=size))
+
+
 def encode_block(
     source: torch.Tensor,
     library: AnsLibrary,
@@ -229,33 +267,41 @@ def encode_block(
     admit_gpu: Callable[[int], None],
     admit_host: Callable[[int], None],
     *,
-    allocate_payload: Callable[[int], torch.Tensor] | None = None,
+    pin_payload: Callable[[torch.Tensor], torch.Tensor],
 ) -> EncodedBlock | None:
     """Encode bounded batches while raw stays authoritative.
 
-    A custom ``allocate_payload`` admits and owns the final CPU allocation,
-    including cleanup on failure. Temporary pinned pieces remain codec-owned.
+    Each batch is packed on the GPU and downloaded through one reused pinned
+    staging buffer straight into a private page-aligned mapping, the payload.
+    ``pin_payload`` pins that payload and owns the result, including cleanup
+    on failure.
     """
     if source.device.type != "cpu" or source.dtype != torch.uint8 or source.ndim != 1 or not source.is_contiguous():
         raise ValueError("ANS requires a packed CPU byte vector")
     if not source.numel():
         return None
-    stride = validate_capacity(library, capacity, stream=stream.cuda_stream)
+    with torch.cuda.device(stream.device):
+        stride = validate_capacity(library, capacity, stream=stream.cuda_stream)
     batch_chunks = min(ENCODE_BATCH_BYTES // CHUNK_BYTES, capacity // stride)
-    pieces: list[torch.Tensor] = []
+    # Reserved at the raw size; only the pages written are backed, and the rest is unmapped at the end.
+    mapping = mmap.mmap(-1, aligned(source.numel(), mmap.PAGESIZE), flags=mmap.MAP_PRIVATE)
+    written = torch.frombuffer(mapping, dtype=torch.uint8, count=source.numel())
     ranges: list[ByteRange] = []
     cursor = 0
     owners: list[object] = []
+    staging: torch.Tensor | None = None
     try:
         for begin in range(0, source.numel(), batch_chunks * CHUNK_BYTES):
             end = min(begin + batch_chunks * CHUNK_BYTES, source.numel())
             inputs = tuple(ByteRange(i - begin, min(CHUNK_BYTES, end - i)) for i in range(begin, end, CHUNK_BYTES))
-            req = library.requirements(len(inputs), max(r.size for r in inputs), stream=stream.cuda_stream)
+            with torch.cuda.device(stream.device):
+                req = library.requirements(len(inputs), max(r.size for r in inputs), stream=stream.cuda_stream)
             count = len(inputs)
             output_stride = aligned(
                 req.max_output_chunk_bytes, max(req.encode_alignment.output, req.decode_alignment.input)
             )
-            admit_gpu(end - begin + count * output_stride + req.encode_temp_bytes + count * _ENCODE_CHUNK_GPU_BYTES)
+            # Raw input, unpacked outputs, workspace, tables and the packed copy of the outputs.
+            admit_gpu(end - begin + 2 * count * output_stride + req.encode_temp_bytes + count * _ENCODE_CHUNK_GPU_BYTES)
             with torch.cuda.device(stream.device), torch.cuda.stream(stream):
                 raw = source[begin:end].to(stream.device, non_blocking=False)
                 encoded = torch.empty(count * output_stride, dtype=torch.uint8, device=stream.device)
@@ -285,31 +331,23 @@ def encode_block(
                 cursor += span.size
             if cursor >= source.numel():
                 return None
-            admit_host(pinned_allocation_bytes(cursor - base))
-            piece = torch.zeros(cursor - base, dtype=torch.uint8, device="cpu", pin_memory=True)
-            owners.append(piece)
-            with torch.cuda.device(stream.device), torch.cuda.stream(stream):
-                for span, target in zip(completed, ranges[-count:], strict=True):
-                    piece[target.offset - base : target.offset - base + target.size].copy_(
-                        encoded[span.offset : span.offset + span.size],
-                        non_blocking=True,
-                    )
+            if staging is None or staging.numel() < cursor - base:
+                # Sized for the first, largest batch so later batches reuse it.
+                size = max(cursor - base, count * output_stride)
+                admit_host(pinned_allocation_bytes(size))
+                staging = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
+            packed = _download_packed(encoded, completed, ranges[-count:], base, cursor - base, staging, stream)
+            owners.extend((packed, staging))
             synchronize_transfer_stream(stream)
-            pieces.append(piece)
+            admit_host(aligned(cursor, mmap.PAGESIZE) - aligned(base, mmap.PAGESIZE))
+            written[base:cursor].copy_(staging[: cursor - base])
             owners.clear()
-            del binding, raw, encoded, workspace, tables, statuses, piece
+            del binding, raw, encoded, workspace, tables, statuses, packed
             LOGGER.info(
                 "CPU-ANS encode device=%s raw_bytes=%d/%d encoded_bytes=%d", stream.device, end, source.numel(), cursor
             )
-        if allocate_payload is None:
-            admit_host(pinned_allocation_bytes(cursor))
-            payload = torch.empty(cursor, dtype=torch.uint8, device="cpu", pin_memory=True)
-        else:
-            payload = allocate_payload(cursor)
-        offset = 0
-        for piece in pieces:
-            payload[offset : offset + piece.numel()].copy_(piece)
-            offset += piece.numel()
+        del written  # A mapping with live tensor views cannot be resized.
+        payload = _finish_payload(mapping, cursor, pin_payload)
         return EncodedBlock(payload, AnsMetadata(source.numel(), cursor, tuple(ranges), req.decode_alignment.input))
     finally:
         try:
@@ -352,27 +390,18 @@ class Decoder:
     ) -> None:
         stream = self.stream
         plans = {label: decode_batches(block.metadata, capacity) for label, (block, _) in targets.items()}
-        staging_size = max((batch.size for batches in plans.values() for batch in batches), default=0)
-        workspace_size = 0
-        chunks = 0
-        for label, (block, output) in targets.items():
+        footprint = DecodeFootprint()
+        for block, output in targets.values():
             if output.numel() != block.metadata.original_bytes or not block.payload.is_pinned():
                 raise ValueError("ANS requires a pinned payload and the exact raw-sized GPU output")
-            chunks += len(block.metadata.encoded)
-            for batch in plans[label]:
-                decoded = block.metadata.decoded[batch.first : batch.first + batch.count]
-                req = library.requirements(batch.count, max(r.size for r in decoded), stream=stream.cuda_stream)
-                if block.metadata.alignment != req.decode_alignment.input:
-                    raise ValueError("ANS representation alignment disagrees with native library")
-                workspace_size = max(workspace_size, req.decode_temp_bytes)
-        # Per chunk: five int64 pointer/size entries (40 bytes) + one int32 status (4 bytes).
-        # The final 4 bytes hold the shared int32 failure flag; staging/workspace are shared across batches.
-        admit_gpu(staging_size + workspace_size + chunks * 44 + 4)
+            with torch.cuda.device(stream.device):
+                footprint |= DecodeFootprint.of(library, block.metadata, capacity, stream=stream.cuda_stream)
+        admit_gpu(footprint.gpu_bytes)
         with torch.cuda.device(stream.device), torch.cuda.stream(stream):
-            staging = torch.empty(staging_size, dtype=torch.uint8, device=stream.device)
-            work = torch.empty(workspace_size, dtype=torch.uint8, device=stream.device)
-            tables = torch.empty(chunks * 5, dtype=torch.int64, device=stream.device)
-            statuses = torch.empty(chunks, dtype=torch.int32, device=stream.device)
+            staging = torch.empty(footprint.staging, dtype=torch.uint8, device=stream.device)
+            work = torch.empty(footprint.workspace, dtype=torch.uint8, device=stream.device)
+            tables = torch.empty(footprint.chunks * 5, dtype=torch.int64, device=stream.device)
+            statuses = torch.empty(footprint.chunks, dtype=torch.int32, device=stream.device)
             failed = torch.zeros(1, dtype=torch.int32, device=stream.device)
         self.buffers.extend((staging, work, tables, statuses, failed))
         cursor = 0
@@ -419,6 +448,32 @@ class Decoder:
         synchronize_transfer_stream(self.stream)
         if self.failed.item():
             raise RuntimeError("CPU-ANS decode status/length check failed; weight generation is unusable")
+
+    def verify(self, label: str, source: torch.Tensor) -> bool:
+        """Decode into the existing slot and compare it on the GPU with the exact raw CPU bytes.
+
+        ``source`` is uploaded through the idle decode staging buffer and XORed there in place with the
+        decoded bytes; only the reduction result is allocated, within ``ADMISSION_SLACK_BYTES``.
+        """
+        block, output = self.targets[label]
+        if source.numel() != block.metadata.original_bytes:
+            return False
+        staging = self.buffers[0]
+        caller = torch.cuda.current_stream(self.stream.device)
+        with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream):
+            self.stream.wait_stream(caller)
+            self.failed.zero_()
+            self.enqueue(label)
+        self.check()
+        with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream):
+            for start in range(0, source.numel(), staging.numel()):
+                size = min(staging.numel(), source.numel() - start)
+                difference = staging[:size]
+                difference.copy_(source[start : start + size], non_blocking=True)
+                difference.bitwise_xor_(output[start : start + size])
+                if difference.any():
+                    return False
+        return True
 
     def restore(self, label: str, admit_host: Callable[[int], None]) -> torch.Tensor:
         """Decode into the existing slot; retryable CPU handoff never reads stale slot bytes."""

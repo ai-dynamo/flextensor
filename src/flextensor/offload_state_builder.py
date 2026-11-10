@@ -17,7 +17,7 @@ import torch
 
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.config import OFFLOAD_TRANSFER_MODES, OffloadConfig, resolve_load_strategy
-from flextensor.gpu_budget import CUDAMemorySnapshot, ans_codec_reserve_bytes
+from flextensor.gpu_budget import STATE_ADOPTION_GPU_RESERVE_BYTES, CUDAMemorySnapshot, ans_codec_reserve_bytes
 from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
 from flextensor.model_offload_scan import LoadedModelScan  # noqa: TC001 - beartype resolves annotations at runtime.
 from flextensor.state_handler import TensorManagerState
@@ -448,7 +448,9 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
         if inspection.key.device == target_device
     }
     # External bytes are already absent from available_bytes; only the fractional cap must also exclude them.
-    whole_model_budget = snapshot.available_bytes + sum(current_gpu_storage.values())
+    # Takeover planning keeps the same reserve free; a budget without it can fit here and fail there.
+    available_bytes = max(0, snapshot.available_bytes - STATE_ADOPTION_GPU_RESERVE_BYTES)
+    whole_model_budget = available_bytes + sum(current_gpu_storage.values())
     if config.max_gpu_mem_fraction is not None:
         whole_model_budget = min(
             whole_model_budget,

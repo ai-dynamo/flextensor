@@ -16,7 +16,6 @@ import pytest
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from flextensor import host_pinning
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.compression import runtime
 from flextensor.compression.codec import Decoder
@@ -385,11 +384,7 @@ def test_compressed_pinned_bytes_follow_payload_size(kind: str, monkeypatch: pyt
         assert set(ans.blocks) == {"ans"}
         payload = ans.blocks["ans"].payload
         assert payload.device.type == "cpu" and payload.is_pinned()
-        allocation_bytes = runtime.aligned(payload.numel(), mmap.PAGESIZE)
-        assert payload.untyped_storage().nbytes() == allocation_bytes
-        huge_page_bytes = host_pinning._huge_page_bytes()
-        if huge_page_bytes and allocation_bytes >= huge_page_bytes:
-            assert payload.data_ptr() % huge_page_bytes == 0
+        assert payload.data_ptr() % mmap.PAGESIZE == 0
         registry = ans._payload_pinner.registry
         assert registry is not None and registry.is_registered(payload.data_ptr())
         assert ans._payload_pinner is controller.host_pinner
@@ -400,7 +395,7 @@ def test_compressed_pinned_bytes_follow_payload_size(kind: str, monkeypatch: pyt
         )
         held = host_stats()["allocated_bytes.current"] - baseline
         small_raw_pinned = 2 * mmap.PAGESIZE
-        assert held + registered <= allocation_bytes + mmap.PAGESIZE + small_raw_pinned
+        assert held + registered <= payload.numel() + mmap.PAGESIZE + small_raw_pinned
         assert held + registered < raw_bytes * 0.6  # This fixture compresses to about half.
         assert held == 0
         # Every steady-state transfer still uses the prepared payload/decoder.
@@ -609,7 +604,7 @@ def test_failed_handoff_keeps_retryable_canonical_source(
                 raise error_type(f"injected {failure} failure")
 
             if failure == "verify":
-                injected.setattr(runtime, "byte_equal", lambda *_args: False)
+                injected.setattr(runtime.Decoder, "verify", lambda *_args: False)
             elif failure == "bind":
                 injected.setattr(ans, "_bind_selected", fail)
             elif failure == "unregister":
@@ -625,6 +620,147 @@ def test_failed_handoff_keeps_retryable_canonical_source(
             torch.testing.assert_close(tensor, expected[tid], rtol=0, atol=0)
     finally:
         controller.shutdown()
+
+
+def _two_winners(
+    kind: str,
+) -> tuple[AllocationBlockController | RawBlockController, dict[int, torch.Tensor], dict[int, torch.Tensor]]:
+    weights = {
+        1: torch.nn.Parameter(torch.zeros(768, 1024).t(), requires_grad=False),
+        2: torch.nn.Parameter(torch.ones(512, 1024, dtype=torch.bfloat16), requires_grad=False),
+    }
+    expected = {tid: tensor.detach().clone() for tid, tensor in weights.items()}
+    strategy = {
+        label: [
+            TensorStatistics(
+                tensor_id=tid,
+                name=f"w{tid}",
+                size_bytes=weights[tid].numel() * weights[tid].element_size(),
+                load_time_ms=1.0,
+            )
+        ]
+        for label, tid in (("a", 1), ("b", 2))
+    }
+    pinner = HostPinner(HostPinRegistry())
+    if kind == "allocation":
+        controller = AllocationBlockController(
+            {0: ["a", "b"]},
+            torch.device("cuda:0"),
+            weights,
+            strategy,
+            {"a": 0, "b": 0},
+            host_pinner=pinner,
+            defer_shm=True,
+        )
+    else:
+        sizes = {label: stats[0].size_bytes for label, stats in strategy.items()}
+        controller = RawBlockController(
+            sizes,
+            {0: max(sizes.values())},
+            torch.device("cuda:0"),
+            weights,
+            strategy,
+            {"a": 0, "b": 0},
+            host_pinner=pinner,
+            retain_rollback=True,
+        )
+    controller.ans_transfer = runtime.CpuAnsTransfer(controller, 2 << 20, None, plan={"a": True, "b": True})
+    return controller, weights, expected
+
+
+def _has_raw(controller: AllocationBlockController | RawBlockController, label: str) -> bool:
+    if isinstance(controller, AllocationBlockController):
+        return controller.block_map_cpu[label].block is not None
+    return label in controller.block_map_cpu
+
+
+@pytest.mark.parametrize("kind", ["allocation", "raw"])
+def test_each_winner_drops_its_raw_copy_before_the_next_block_encodes(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, _, expected = _two_winners(kind)
+    ans = controller.ans_transfer
+    candidate = ans._candidate
+    raw_seen: dict[str, bool] = {}
+
+    def observe(label: str) -> object:
+        raw_seen.update({other: _has_raw(controller, other) for other in ("a", "b") if other != label})
+        return candidate(label)
+
+    monkeypatch.setattr(ans, "_candidate", observe)
+    stream = torch.cuda.Stream(device="cuda:0")
+    try:
+        ans.prepare(stream, slots_ready=True)
+        controller.commit_construction()
+        assert raw_seen == {"a": False, "b": True}
+        assert set(ans.blocks) == {"a", "b"} and not any(_has_raw(controller, label) for label in ("a", "b"))
+        for label in ("a", "b"):
+            with torch.cuda.stream(stream):
+                controller.schedule_transfer(label)
+            stream.synchronize()
+            for tid in controller.label_to_cpu_tensor_id_map[label]:
+                torch.testing.assert_close(controller.tensor_id_to_view_map[tid].cpu(), expected[tid], rtol=0, atol=0)
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["allocation", "raw"])
+def test_failure_after_a_retired_winner_restores_it_from_its_payload(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, weights, expected = _two_winners(kind)
+    ans = controller.ans_transfer
+    candidate = ans._candidate
+
+    def fail_second(label: str) -> object:
+        if label == "b":
+            raise RuntimeError("injected failure after the first winner retired its raw copy")
+        return candidate(label)
+
+    monkeypatch.setattr(ans, "_candidate", fail_second)
+    try:
+        with pytest.raises(RuntimeError, match="injected failure"):
+            ans.prepare(torch.cuda.Stream(device="cuda:0"), slots_ready=True)
+        assert ans.decoder is None and not _has_raw(controller, "a")
+        controller.shutdown()
+        for tid, tensor in weights.items():
+            torch.testing.assert_close(tensor, expected[tid], rtol=0, atol=0)
+            assert tensor.stride() == expected[tid].stride()
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["allocation", "raw"])
+def test_winner_dropped_at_final_bind_gets_its_raw_copy_back(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    controller, _, expected = _two_winners(kind)
+    ans = controller.ans_transfer
+    bind = ans._bind_selected
+    calls = iter([runtime.AnsMemoryError("injected combined rejection"), None])
+
+    def reject_once() -> None:
+        error = next(calls)
+        if error is not None:
+            raise error
+        bind()
+
+    monkeypatch.setattr(ans, "_bind_selected", reject_once)
+    stream = torch.cuda.Stream(device="cuda:0")
+    try:
+        ans.prepare(stream, slots_ready=True)
+        controller.commit_construction()
+        assert set(ans.blocks) == {"a"} and set(ans._private_payloads) == {"a"}
+        assert _has_raw(controller, "b") and not _has_raw(controller, "a")
+        registry = controller.host_pinner.registry
+        assert registry is not None and registry.is_registered(ans._raw("b").data_ptr())
+        for label in ("a", "b"):
+            with torch.cuda.stream(stream):
+                controller.schedule_transfer(label)
+            stream.synchronize()
+            for tid in controller.label_to_cpu_tensor_id_map[label]:
+                torch.testing.assert_close(controller.tensor_id_to_view_map[tid].cpu(), expected[tid], rtol=0, atol=0)
+    finally:
+        controller.shutdown()
+    assert not controller.host_pinner.registry
 
 
 def test_corrupt_shared_payload_rejected_before_decode(monkeypatch: pytest.MonkeyPatch) -> None:

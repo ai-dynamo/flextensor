@@ -18,6 +18,10 @@ def _admit(_size: int) -> None:
     pass
 
 
+def _pin(payload: torch.Tensor) -> torch.Tensor:
+    return payload.pin_memory()
+
+
 def _fp8_weights(size_bytes: int, seed: int) -> torch.Tensor:
     generator = torch.Generator().manual_seed(seed)
     return (torch.randn(size_bytes, generator=generator) * 0.05).to(torch.float8_e4m3fn)
@@ -29,7 +33,7 @@ def library() -> AnsLibrary:
 
 
 def _exact(raw: torch.Tensor, library: AnsLibrary, stream: torch.cuda.Stream) -> float:
-    block = encode_block(raw, library, stream, DEFAULT_ANS_BUFFER_BYTES, _admit, _admit)
+    block = encode_block(raw, library, stream, DEFAULT_ANS_BUFFER_BYTES, _admit, _admit, pin_payload=_pin)
     assert block is not None
     return block.metadata.payload_bytes / raw.numel()
 

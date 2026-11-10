@@ -1266,7 +1266,8 @@ class AllocationBlockController:
                         self.shm_block_name_map[label] = shm_prefix
                     block = allocation_manager.block()
                     block.defer_shm = defer_shm and not attach_existing
-                    block.retire_source_pins = defer_shm
+                    # A registered source would otherwise outlive its release; rollback rebuilds it from the block.
+                    block.retire_source_pins = defer_shm or (release_tensor_memory and not attach_existing)
                     block.layout_only = attach_existing and label in compressed_labels
                     # Record ownership before allocation or map publication:
                     # allocate() is where CPU SHM is created/attached and may

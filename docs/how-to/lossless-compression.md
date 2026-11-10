@@ -75,7 +75,7 @@ config = ft.OffloadConfig(
     transfer_mode="allocation_block_transfer",
     pinned_memory=True,
     pinned_memory_mode="host_register",
-    cpu_ans_enabled=True,          # Large private payloads automatically request transparent huge pages.
+    cpu_ans_enabled=True,
     ans_buffer_bytes=512 << 20,     # 512 MiB maximum compressed GPU staging.
     ans_memory_accounting=False,   # Default: no runtime check; the budget already reserves the codec.
 )
@@ -324,15 +324,13 @@ pinned allocator can round allocations up to a power of two and retain freed blo
 For example, a 4 MiB raw block compressed to just over 2 MiB can still occupy a
 4 MiB pinned allocation, before counting cached raw and scratch blocks.
 
-Private CPU-ANS payloads avoid this overhead by using the same host allocator as
-raw blocks and registering with `cudaHostRegisterPortable`. Transparent huge pages
-are larger memory pages managed by the Linux kernel. Allocations of at least one
-huge page are huge-page aligned and request transparent huge pages when supported;
-actual backing depends on the kernel. Smaller allocations use ordinary CPU storage.
-CPU-ANS requires `"host_register"` for retained raw blocks and compressed payloads.
-Allocations are rounded to a system page; an unaligned allocation can lock one extra
-boundary page. Large winners' pinned-memory savings approach their byte compression
-ratio. Shared payloads use the existing registered SHM mappings.
+Private CPU-ANS payloads avoid this overhead: encoding writes each payload into its
+own page-aligned CPU mapping, which is registered in place with
+`cudaHostRegisterPortable` using the controller's existing host-pin registry, just
+like raw `"host_register"` offloading. CPU-ANS requires that mode for both retained
+raw blocks and compressed payloads. The payload's locked size is its compressed
+length rounded up to a system page, so large winners' pinned-memory savings approach
+their byte compression ratio. Shared payloads use the existing registered SHM mappings.
 Rejected, replaced, and closed private payloads are unregistered after transfers
 finish; failed synchronization or cleanup retains ownership for retry.
 
@@ -352,10 +350,11 @@ can also prevent the whole process's pinned-memory reduction from matching the
 compression ratio. RSS includes pageable memory too; PyTorch's host allocator
 statistics do **not** include manually registered private or shared mappings.
 
-Startup can temporarily hold the raw source, compressed candidate, verification
-copy, and bounded codec scratch. Host admission accounts for page-rounded private
-payloads plus one boundary page, and for PyTorch pinned-allocation rounding against
-available system/container memory; shared publication additionally checks `/dev/shm`.
+Startup holds a block's raw source next to its compressed candidate only until
+calibration keeps or rejects the candidate; a kept block's raw copy is freed right
+away. Verification decodes on the GPU, so no host copy is made. Codec scratch is
+bounded. Host admission accounts for payload pages as they are written, and for
+PyTorch pinned-allocation rounding against available system/container memory; shared publication additionally checks `/dev/shm`.
 For each finite cgroup limit, including ancestor limits, admission subtracts inactive
 file cache from usage: `inactive_file` on cgroup v2 or `total_inactive_file` on v1,
 bounded by reported usage. This estimates reclaimable checkpoint page cache; it does
@@ -474,8 +473,8 @@ capability (SM) identifies the GPU architecture, not every GPU in that family.
 Core lifecycle checks cover mixed raw/ANS backing, byte-exact restoration, short
 chunk tails, and repeated graph replay. They also cover same-model release and
 re-offload with actual compressed blocks, retry after interrupted restoration,
-CUDA-default-device allocations, page-rounded payload accounting, huge-page alignment
-for large private payloads, and rejection of PyTorch-mode CPU-ANS. Shared-pool checks
+CUDA-default-device allocations, page-rounded payload accounting, in-place registration
+of private payloads, and rejection of PyTorch-mode CPU-ANS. Shared-pool checks
 include deferred discard, output-slot readiness, restoration after partial raw
 retirement, and cleanup after failed or repeated partial direct forwards without
 revoking live claims.

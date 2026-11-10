@@ -125,3 +125,20 @@ def test_calibration_list_reaching_the_largest_block_is_not_extended(gpu: Simple
 
     assert max(gpu.sizes) == 256 * _MIB
     planning._trim_pinned_cache.assert_not_called()
+
+
+def test_weight_sample_stays_on_cpu_under_another_default_device() -> None:
+    weights = [torch.arange(8, dtype=torch.uint8), torch.arange(8, 16, dtype=torch.uint8)]
+    with torch.device("meta"):
+        sample = planning.weight_sample(weights, 12)
+    assert sample.device.type == "cpu"
+    assert torch.equal(sample, torch.arange(12, dtype=torch.uint8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinning needs a CUDA host")
+def test_pinned_calibration_copy_stays_on_cpu_under_another_default_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(planning, "admit_host", Mock())
+    payload = torch.arange(17, dtype=torch.uint8)
+    with torch.device("meta"):
+        copy = planning._pinned_copy(payload)
+    assert copy.device.type == "cpu" and copy.is_pinned() and torch.equal(copy, payload)

@@ -14,9 +14,10 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Added
 
-- Add experimental, opt-in lossless CPU-ANS with nvCOMP `6.0.0.12`, huge-page support and predicted-cost offload planning.
-  Report byte totals and all-raw warnings, hash SHM only, and reuse PyTorch's Triton. `ans_memory_accounting=True`
-  enforces codec budgets (default: warn). See the [CPU-ANS guide](docs/how-to/lossless-compression.md).
+- Add experimental, opt-in lossless CPU-ANS (`cpu_ans_enabled`, `ans_buffer_bytes`) with nvCOMP `6.0.0.12` and
+  predicted-cost offload planning. Report byte totals and all-raw warnings, hash SHM only, and reuse PyTorch's Triton.
+  `ans_memory_accounting=True` enforces codec budgets (default: warn). See the
+  [CPU-ANS guide](docs/how-to/lossless-compression.md).
 - Add speculative decoding with a draft model (`mtp`, `eagle`, `eagle3`) to the vLLM worker. The draft model stays on
   the GPU and counts against `FT_MAX_GPU_MEM_FRACTION`. Other draft-model methods, such as `draft_model` and `medusa`,
   stop the server before loading with `does not support speculative decoding method=...`.
@@ -34,6 +35,10 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - **Breaking:** `pinned_memory_mode` now defaults to `"host_register"` (in-place pinning). Set it to `"torch"` or use
   `FT_PINNED_MEMORY_MODE=torch` for the previous behavior with raw-only offloading. Raw-only offloading warns and falls
   back if CUDA host registration is unusable; CPU-ANS requires working registration.
+- CPU-ANS releases host memory block by block: a compressed block's raw copy is freed as soon as calibration keeps
+  it, a state takeover frees each source as its block is built, and encoded payloads are written into their own
+  page-aligned mapping and registered in place instead of being copied, so startup no longer keeps both a raw and
+  a compressed copy of every block.
 - **Breaking:** Extend modules in place during `offload()`. Until `release()`, use managed forwards and avoid exact-type
   checks and whole-model pickling. Apply or remove pruning and parametrizations before offload or after release;
   see [the lifecycle contract](docs/explanation/phases.md).
@@ -71,6 +76,8 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Fixed
 
+- Fix vLLM state planning to leave the same 1 GiB of GPU memory free as state takeover, which could reject a planned
+  budget. Plans now keep up to 1 GiB fewer weights on the GPU.
 - Preserve scalar and size-one-dimension strides in `raw_block_transfer`, including vLLM's packed integer FP8 scales.
   Reject misaligned mixed-dtype layouts before packing releases source weights instead of silently corrupting values;
   use `allocation_block_transfer` for padded alignment.

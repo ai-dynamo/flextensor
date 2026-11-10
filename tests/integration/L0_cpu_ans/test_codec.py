@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gc
+import mmap
 import struct
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,7 @@ from flextensor.compression.codec import (
     validate_capacity,
 )
 from flextensor.compression.nvcomp_ans import AnsLibrary
+from flextensor.compression.runtime import RESTORE_MIN_STAGING_BYTES
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -33,6 +35,10 @@ pytestmark = pytest.mark.gpu_sm_min_80
 
 def _admit(_size: int) -> None:
     pass
+
+
+def _pin(payload: torch.Tensor) -> torch.Tensor:
+    return payload.pin_memory()
 
 
 @pytest.fixture(scope="module")
@@ -125,7 +131,7 @@ def test_multibatch_roundtrip_and_graph(size: int, library: AnsLibrary, monkeypa
         original_encode(binding)
 
     monkeypatch.setattr(AnsEncodeBinding, "enqueue", encode)
-    candidate = encode_block(source, library, stream, capacity, _admit, _admit)
+    candidate = encode_block(source, library, stream, capacity, _admit, _admit, pin_payload=_pin)
     assert candidate is not None
     assert all(count == 1 and output_bytes <= capacity for count, output_bytes in encode_calls)
     output = torch.empty(size, dtype=torch.uint8, device=stream.device)
@@ -173,7 +179,7 @@ def test_host_allocations_ignore_cuda_default_device(library: AnsLibrary) -> Non
     decoder = None
     try:
         torch.set_default_device("cuda")
-        candidate = encode_block(source, library, stream, 2 << 20, _admit, _admit)
+        candidate = encode_block(source, library, stream, 2 << 20, _admit, _admit, pin_payload=_pin)
         assert candidate is not None and candidate.payload.device.type == "cpu"
         output = torch.empty(source.numel(), dtype=torch.uint8, device=stream.device)
         decoder = Decoder(library, stream, {"b": (candidate, output)}, 2 << 20, _admit)
@@ -191,7 +197,7 @@ def test_host_allocations_ignore_cuda_default_device(library: AnsLibrary) -> Non
 def test_decoder_close_releases_every_buffer(library: AnsLibrary) -> None:
     stream = torch.cuda.Stream(device="cuda:0")
     source = torch.zeros(CHUNK_BYTES, dtype=torch.uint8, pin_memory=True)
-    candidate = encode_block(source, library, stream, 2 << 20, _admit, _admit)
+    candidate = encode_block(source, library, stream, 2 << 20, _admit, _admit, pin_payload=_pin)
     assert candidate is not None
     decoder = Decoder(
         library, stream, {"b": (candidate, torch.empty_like(source, device=stream.device))}, 2 << 20, _admit
@@ -215,12 +221,74 @@ def test_encode_64_mib_bound_does_not_limit_decode(library: AnsLibrary, monkeypa
         original(binding)
 
     monkeypatch.setattr(AnsEncodeBinding, "enqueue", encode)
-    candidate = encode_block(source, library, stream, 512 << 20, _admit, _admit)
+    candidate = encode_block(source, library, stream, 512 << 20, _admit, _admit, pin_payload=_pin)
     assert candidate is not None and encode_counts == [64, 2]
     output = torch.empty(size, dtype=torch.uint8, device=stream.device)
     decoder = Decoder(library, stream, {"b": (candidate, output)}, 512 << 20, _admit)
     try:
         assert [binding.count for _, _, binding in decoder.groups["b"]] == [66]
+        assert byte_equal(source, decoder.restore("b", _admit))
+    finally:
+        decoder.close()
+
+
+def test_block_encoded_with_default_staging_restores_through_the_smallest(library: AnsLibrary) -> None:
+    size = 9 * CHUNK_BYTES + 257
+    generator = torch.Generator().manual_seed(0)
+    weights = (torch.randn(size, generator=generator) * 0.02).to(torch.float8_e4m3fn).view(torch.uint8)
+    source = weights.pin_memory()
+    stream = torch.cuda.Stream(device="cuda:0")
+    candidate = encode_block(source, library, stream, 512 << 20, _admit, _admit, pin_payload=_pin)
+    assert candidate is not None
+    output = torch.empty(size, dtype=torch.uint8, device=stream.device)
+    decoder = Decoder(library, stream, {"b": (candidate, output)}, RESTORE_MIN_STAGING_BYTES, _admit)
+    try:
+        assert len(decoder.groups["b"]) > 1
+        assert decoder.buffers[0].numel() <= RESTORE_MIN_STAGING_BYTES
+        assert byte_equal(source, decoder.restore("b", _admit))
+    finally:
+        decoder.close()
+
+
+@pytest.mark.parametrize("capacity", [2 << 20, 512 << 20])
+def test_reused_staging_keeps_padding_zero_and_gpu_verify_is_byte_exact(capacity: int, library: AnsLibrary) -> None:
+    size = (65 << 20) + 257
+    generator = torch.Generator().manual_seed(0)
+    weights = (torch.randn(size, generator=generator) * 0.05).to(torch.float8_e4m3fn).view(torch.uint8)
+    source = weights.pin_memory()
+    stream = torch.cuda.Stream(device="cuda:0")
+    pinned: list[torch.Tensor] = []
+
+    def pin_in_place(payload: torch.Tensor) -> torch.Tensor:
+        assert payload.data_ptr() % mmap.PAGESIZE == 0
+        pinned.append(payload)
+        return payload.pin_memory()
+
+    candidate = encode_block(source, library, stream, capacity, _admit, _admit, pin_payload=pin_in_place)
+    assert candidate is not None
+    assert [payload.numel() for payload in pinned] == [candidate.metadata.payload_bytes]
+    assert torch.equal(pinned[0], candidate.payload)
+    cursor = 0
+    for span in candidate.metadata.encoded:
+        assert not candidate.payload[cursor : span.offset].any()
+        cursor = span.offset + span.size
+    output = torch.empty(size, dtype=torch.uint8, device=stream.device)
+    decoder = Decoder(library, stream, {"b": (candidate, output)}, capacity, _admit)
+    try:
+        staging = decoder.buffers[0].numel()
+        assert staging < size  # The comparison runs in several staging uploads.
+        torch.cuda.synchronize(stream.device)
+        before = torch.cuda.memory_allocated(stream.device)
+        torch.cuda.reset_peak_memory_stats(stream.device)
+        assert decoder.verify("b", source)
+        assert torch.cuda.max_memory_allocated(stream.device) - before <= ADMISSION_SLACK_BYTES
+        for position in (0, staging - 1, staging, staging + 12345, size - 1):
+            changed = source.clone()
+            changed[position] ^= 0x80
+            assert not decoder.verify("b", changed), position
+            assert byte_equal(source, output.cpu())  # A mismatch never writes the decoded block.
+        assert decoder.verify("b", source)  # The staging difference is refilled before each decode.
+        assert not decoder.verify("b", source[:-1])
         assert byte_equal(source, decoder.restore("b", _admit))
     finally:
         decoder.close()
@@ -248,7 +316,8 @@ def test_codec_reserve_bounds_every_encode_and_decoder_allocation(capacity: int,
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         base = torch.cuda.memory_allocated()
-        blocks[f"b{index}"] = (encode_block(weights.pin_memory(), library, stream, capacity, admit, _admit), size)
+        candidate = encode_block(weights.pin_memory(), library, stream, capacity, admit, _admit, pin_payload=_pin)
+        blocks[f"b{index}"] = (candidate, size)
         encode_peaks.append(peak_above(base))
     targets = {
         label: (candidate, torch.empty(size, dtype=torch.uint8, device=stream.device))
@@ -270,7 +339,7 @@ def test_codec_reserve_bounds_every_encode_and_decoder_allocation(capacity: int,
 def test_incompressible_block_does_not_survive_and_small_capacity_fails_early(library: AnsLibrary) -> None:
     stream = torch.cuda.Stream(device="cuda:0")
     source = torch.randint(0, 256, (2 * CHUNK_BYTES + 127,), dtype=torch.uint8).pin_memory()
-    assert encode_block(source, library, stream, 2 << 20, _admit, _admit) is None
+    assert encode_block(source, library, stream, 2 << 20, _admit, _admit, pin_payload=_pin) is None
     with pytest.raises(ValueError, match="worst-case aligned"):
         validate_capacity(library, CHUNK_BYTES + 1, stream=stream.cuda_stream)
 
@@ -278,7 +347,7 @@ def test_incompressible_block_does_not_survive_and_small_capacity_fails_early(li
 def test_completed_failure_is_sticky_in_inference_but_restoration_can_retry(library: AnsLibrary) -> None:
     source = torch.zeros(CHUNK_BYTES, dtype=torch.uint8, pin_memory=True)
     stream = torch.cuda.Stream(device="cuda:0")
-    candidate = encode_block(source, library, stream, 2 << 20, _admit, _admit)
+    candidate = encode_block(source, library, stream, 2 << 20, _admit, _admit, pin_payload=_pin)
     assert candidate is not None
     output = torch.empty(source.numel(), dtype=torch.uint8, device=stream.device)
     decoder = Decoder(library, stream, {"b": (candidate, output)}, 2 << 20, _admit)
