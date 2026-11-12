@@ -370,7 +370,11 @@ not a hard allocator quota or a promise that startup peak memory equals raw-only
 are still valid and restores supported model dtype, shape, stride, and values to
 CPU tensors. Codec host allocations explicitly target CPU, including restoration,
 even under `torch.set_default_device("cuda")`. GPU-resident weights that were not
-offloaded are not moved by this restoration.
+offloaded are not moved by this restoration. Restoration decodes every compressed
+block into new CPU tensors before it frees the payloads, so host memory must hold
+the decoded weights and all payloads together until `release()` finishes, and
+decoding adds time to `release()`. If you don't need the model afterward, for
+example at the end of a one-shot script, skip restoration:
 `release(preserve_model=False)` discards the model without decoding, including
 before deferred pool allocation or after failed model binding. Pending construction
 recovery is cancelled only after loader-backed tensor views are detached. A failed
