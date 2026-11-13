@@ -1053,8 +1053,7 @@ class OffloadManager:
 
             * :attr:`OffloadConfig.offload_timing` is ``"off"``,
             * the :class:`TensorManager` is not initialized yet, or
-            * the durable measure store is empty after flush (no passes in
-              the current window).
+            * the durable measure store is empty after flush (no passes in the current window).
         """
         if self._tensor_manager is None:
             return None

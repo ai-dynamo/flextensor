@@ -1053,7 +1053,9 @@ class BudgetFillStrategy:
         enable_layer_de: Run per-layer DE after greedy.
         enable_tensor_de: Run per-tensor DE after greedy/layer DE (default True;
             Adaptive keeps this False).
-        pop_size / epoch / max_early_stop: Caps forwarded to DE solvers.
+        pop_size: Population-size cap forwarded to DE solvers.
+        epoch: Iteration cap forwarded to DE solvers.
+        max_early_stop: Stalled-iteration cap forwarded to DE solvers.
         seed: RNG seed for DE solvers.
     """
 

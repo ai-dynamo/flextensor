@@ -483,7 +483,7 @@ their target device. Tied registrations and buffer persistence are preserved.
     `SharedOffloadSession` lifecycle. The SHM path requires vLLM 0.17.0 or
     later and a compatible read-only profile. It uses the same compilation and
     CUDA-graph checks as the non-SHM path. See the
-    [vLLM example](../../examples/vllm/README.md#share-weights-across-local-data-parallel-workers)
+    [vLLM example](https://github.com/ai-dynamo/flextensor/blob/main/examples/vllm/README.md#share-weights-across-local-data-parallel-workers)
     for the DP=2 workflow and complete support envelope.
 
 ### Profiling Configuration

@@ -84,6 +84,7 @@ for session setup, restoration, and cleanup.
       members:
         - validate_options
         - namespace_for
+        - cleanup_namespace
         - offload_from_profile
         - close
 

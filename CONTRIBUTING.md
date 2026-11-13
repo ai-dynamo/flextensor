@@ -35,6 +35,15 @@ NVIDIA FlexTensor could always use more documentation, whether as part of
 the official NVIDIA FlexTensor docs, in docstrings, or even on the web in blog posts,
 articles, and such.
 
+Build the documentation locally with:
+
+```bash
+uv run --group docs mkdocs build --strict
+```
+
+The site is generated in `build/docs`. Warnings fail the build, including builds
+through `make docs-build` and versioned deployments through `make docs-deploy`.
+
 ### Submit Feedback
 
 The best way to send feedback is to file an issue at [https://github.com/ai-dynamo/flextensor/issues](https://github.com/ai-dynamo/flextensor/issues).

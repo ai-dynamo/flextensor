@@ -5,6 +5,8 @@ site_name: FlexTensor Documentation
 site_description: Tensor offloading and management library for PyTorch
 site_url: https://ai-dynamo.github.io/flextensor/
 site_dir: build/docs
+# Apply warning checks to local builds and mike deployments as well as CI.
+strict: true
 
 repo_url: https://github.com/ai-dynamo/flextensor
 repo_name: flextensor
@@ -15,6 +17,7 @@ exclude_docs: |
   adr/
   **/AGENTS.md
   **/CLAUDE.md
+  includes/abbreviations.md
 
 theme:
   name: material
