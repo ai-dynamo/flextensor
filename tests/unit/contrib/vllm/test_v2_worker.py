@@ -300,10 +300,12 @@ def test_load_model_disables_refresh_without_every_required_setting(
     assert not worker._flextensor_profile_refresh_enabled
 
 
-def test_load_model_constructs_once_and_adopts_state_before_return(worker_module, monkeypatch):
+@pytest.mark.parametrize("start_method", ["spawn", "fork"])
+def test_load_model_constructs_once_and_adopts_state_before_return(worker_module, monkeypatch, start_method):
     events: list[str] = []
     worker = _worker(worker_module, events)
     _install_bootstrap_fakes(worker_module, monkeypatch, events)
+    monkeypatch.setattr(worker_module, "get_start_method", lambda: start_method)
 
     def publish(model_runner, raw_model, actual_proxy):
         assert model_runner is worker.model_runner
@@ -405,6 +407,7 @@ def _configure_local_dp_worker(worker) -> None:
     worker.vllm_config.model_config.quantization = None
     worker.vllm_config.parallel_config = SimpleNamespace(
         data_parallel_backend="mp",
+        distributed_executor_backend="mp",
         data_parallel_external_lb=False,
         data_parallel_hybrid_lb=False,
         data_parallel_index=0,
@@ -529,8 +532,9 @@ def test_shm_load_uses_registered_loader_adopts_session_and_session_owned_shutdo
     worker_module._test_proxy._get_model = lambda: raw_model
 
     class Session(SharedOffloadSession):
-        def __init__(self, namespace, *, wait_timeout):
-            super().__init__(namespace, wait_timeout=wait_timeout)
+        def __init__(self, namespace, *, wait_timeout, _track_process_family):
+            super().__init__(namespace, wait_timeout=wait_timeout, _track_process_family=_track_process_family)
+            assert _track_process_family is True
             assert (self.namespace, self.wait_timeout) == ("vllm-test-run", config.shm_wait_timeout)
             events.append("create-shared-session")
 
@@ -1195,6 +1199,26 @@ def test_dp_replica_loads_shared_profile_without_refreshing_it(worker_module, mo
     assert not worker._flextensor_profile_refresh_enabled
     assert identities == [worker._flextensor_profile_identity]
     assert not identities[0].is_writer
+
+
+def test_shm_fork_fails_before_loading_shared_profile(worker_module, monkeypatch, tmp_path):
+    events = []
+    worker = _worker(worker_module, events)
+    _configure_local_dp_worker(worker)
+    _install_bootstrap_fakes(worker_module, monkeypatch, events)
+    monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: _shm_offload_config(tmp_path))
+    monkeypatch.setattr(worker_module, "get_start_method", lambda: "fork")
+    monkeypatch.setattr(
+        worker,
+        "_load_model_from_shared_profile",
+        lambda *_args, **_kwargs: pytest.fail("Fork must fail before shared profile loading"),
+    )
+
+    with pytest.raises(worker_module.VllmFlexTensorV2Error, match="VLLM_WORKER_MULTIPROC_METHOD=spawn"):
+        worker.load_model()
+
+    assert events == []
+    assert worker.vllm_config.additional_config == {}
 
 
 def test_shm_missing_profile_fails_before_session_creation(worker_module, monkeypatch, tmp_path):

@@ -225,7 +225,7 @@ def install_fakes(
     monkeypatch.setattr(
         shared_offload,
         "ShmCoordinator",
-        lambda namespace: FakeCoordinator(namespace, roles[namespace], events),
+        lambda namespace, **_kwargs: FakeCoordinator(namespace, roles[namespace], events),
     )
     monkeypatch.setattr(shared_offload, "SharedTensorStore", FakeStore)
     return managers
@@ -534,7 +534,7 @@ def test_publication_failure_is_a_note_on_the_primary_error(monkeypatch: pytest.
     monkeypatch.setattr(
         shared_offload,
         "ShmCoordinator",
-        lambda namespace: FailingCoordinator(namespace, True, events),
+        lambda namespace, **_kwargs: FailingCoordinator(namespace, True, events),
     )
 
     with pytest.raises(LookupError) as exc_info:

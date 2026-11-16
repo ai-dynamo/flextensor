@@ -118,8 +118,9 @@ def test_owner_retains_liveness_until_local_mapping_can_close(namespace):
     _assert_unlinked(child.name)
 
 
-def test_last_owner_retries_failed_name_cleanup(namespace, monkeypatch):
-    creator = ShmCoordinator(namespace)
+@pytest.mark.parametrize("tracked", [False, True])
+def test_last_owner_retries_failed_name_cleanup(namespace, monkeypatch, tracked):
+    creator = ShmCoordinator(namespace, _track_process_family=tracked)
     child = FlexibleSharedMemory(name=namespace + "_data", shm_size=8, _owner=creator.memory_owner)
     unlink = posix_ipc.unlink_shared_memory
     failures = 1

@@ -42,13 +42,14 @@ _participant_counter = 0
 _participant_counter_lock = threading.Lock()
 
 
-def _unlink_untracked_shm(shm: SharedMemory) -> None:
-    """Unlink a tracker-exempt SHM handle without leaving a stale registration."""
+def _unlink_untracked_shm(shm: SharedMemory, *, tracked: bool = False) -> None:
+    """Balance unlink's tracker registration, retaining tracked names on failure."""
     resource_tracker_register(shm._name, "shared_memory")  # type: ignore[attr-defined]  # noqa: SLF001
     try:
         shm.unlink()
     except BaseException as error:
-        resource_tracker_unregister(shm._name, "shared_memory")  # type: ignore[attr-defined]  # noqa: SLF001
+        if not tracked or isinstance(error, FileNotFoundError):
+            resource_tracker_unregister(shm._name, "shared_memory")  # type: ignore[attr-defined]  # noqa: SLF001
         if not isinstance(error, FileNotFoundError):
             raise
 
@@ -81,7 +82,13 @@ class KeepAliveDict:
         around all modifying operations.
     """
 
-    def __init__(self, name: str, size: int, is_creator: bool, meta_name: str | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        size: int,
+        is_creator: bool,
+        meta_name: str | None = None,
+    ) -> None:
         """Initialize the keep-alive dictionary.
 
         Args:
@@ -331,7 +338,10 @@ class KeepAlive:
         registration_created = False
         try:
             self.keep_alive_dict = KeepAliveDict(
-                name=dict_name, size=keep_alive_dict_size, is_creator=is_creator, meta_name=dict_meta_name
+                name=dict_name,
+                size=keep_alive_dict_size,
+                is_creator=is_creator,
+                meta_name=dict_meta_name,
             )
             registration_created = self.participant_id not in self.keep_alive_dict
             if _before_register is not None:
@@ -521,6 +531,7 @@ class FlexibleSharedMemory:
         _creator_initializer: Callable[["FlexibleSharedMemory"], None] | None = None,
         _owner: "FlexibleSharedMemory | None" = None,
         _follower_initializer: Callable[["FlexibleSharedMemory", bool], None] | None = None,
+        _track_process_family: bool = False,
     ) -> None:
         """Initialize flexible shared memory.
 
@@ -539,6 +550,8 @@ class FlexibleSharedMemory:
             _follower_initializer: Internal validation callback for existing blocks,
                 receiving existing-peer liveness before registering a heartbeat,
                 while the setup lock still excludes other joins and teardown.
+            _track_process_family: Let a common Python resource tracker reclaim owned
+                payloads after the worker family exits. Recovery metadata stays untracked.
 
         """
         if sys.platform == "win32":
@@ -560,6 +573,9 @@ class FlexibleSharedMemory:
         self._teardown_shm_unlinked = False
         self._teardown_main_lock_released = False
         self._owner = _owner
+        self._track_process_family: bool = (
+            _owner._track_process_family if _owner is not None else _track_process_family  # noqa: SLF001
+        )
         self._rollback_pending = False
         self._owned_names: SharedMultiString | None = None
         self._children: set[FlexibleSharedMemory] = set()
@@ -872,7 +888,7 @@ class FlexibleSharedMemory:
         """Remove only the main generation's SHM name, retaining its mapping."""
         if not self._teardown_shm_unlinked:
             if self.shm is not None:
-                _unlink_untracked_shm(self.shm)
+                _unlink_untracked_shm(self.shm, tracked=self._owner is not None and self._track_process_family)
             self._teardown_shm_unlinked = True
 
     def _rollback_owned_creation(self) -> None:
@@ -900,7 +916,7 @@ class FlexibleSharedMemory:
             self.shm.close()
 
     @staticmethod
-    def _unlink_owned_resources(names: SharedMultiString) -> None:
+    def _unlink_owned_resources(names: SharedMultiString, *, tracked: bool = False) -> None:
         """Validate, fence, and unlink under the owner lock, retaining the journal on failure."""
         resources = [json.loads(record) for record in names.get_list()]
         for record in resources:
@@ -918,6 +934,12 @@ class FlexibleSharedMemory:
             if kind == "shm":
                 with contextlib.suppress(posix_ipc.ExistentialError):
                     posix_ipc.unlink_shared_memory("/" + name.lstrip("/"))
+                if tracked:
+                    # A retry can revisit names already removed by this owner.
+                    # Register first because the tracker stores a set, not counts.
+                    tracker_name = "/" + name.lstrip("/")
+                    resource_tracker_register(tracker_name, "shared_memory")
+                    resource_tracker_unregister(tracker_name, "shared_memory")
         for kind, _name, *resource in resources:
             if kind == "file":
                 Path(resource[0]).unlink(missing_ok=True)
@@ -937,7 +959,7 @@ class FlexibleSharedMemory:
         if self.keep_alive is None or not self.keep_alive.any_process_alive(lock_timeout=LOCK_ACQUIRE_TIMEOUT):
             if self._owned_names is not None:
                 self._owns_child_teardown = True
-                self._unlink_owned_resources(self._owned_names)
+                self._unlink_owned_resources(self._owned_names, tracked=self._track_process_family)
             if self.keep_alive is not None:
                 self.keep_alive.unlink_names()
             # Retain the protocol anchor until all other metadata is gone so
@@ -1047,9 +1069,11 @@ class FlexibleSharedMemory:
             # Connecting to existing memory (shm_size == 0)
             self.shm = SharedMemory(name=self.name, create=False)
             is_created = False
-        # Unregister from resource tracker to prevent spurious cleanup warnings in multiprocess scenarios
-        # Use _name (with / prefix) to match what resource_tracker registered
-        resource_tracker_unregister(self.shm._name, "shared_memory")  # type: ignore[attr-defined]  # noqa: SLF001
+        # Unrelated process families must not unlink each other's live segments.
+        # Track only owned payloads: unordered tracker cleanup must not remove the
+        # coordinator, journal, or heartbeats needed to recover after interruption.
+        if self._owner is None or not self._track_process_family:
+            resource_tracker_unregister(self.shm._name, "shared_memory")  # type: ignore[attr-defined]  # noqa: SLF001
         self.shm_size = self.shm.size
 
         return is_created

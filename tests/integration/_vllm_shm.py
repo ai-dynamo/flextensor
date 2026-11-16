@@ -9,6 +9,7 @@ from pathlib import Path
 
 import torch
 
+from flextensor.shm.namespace import coord_block_name
 from tests.integration._vllm_server import VllmCorrectnessCheck, VllmOffloadSmokeCase, run_vllm_server_test
 
 QWEN_MODEL = "Qwen/Qwen2.5-7B-Instruct"
@@ -30,6 +31,16 @@ def assert_namespace_removed(namespace: str) -> None:
     assert shm_dir.is_dir(), "SHM teardown checks require Linux /dev/shm"
     leftovers = [str(path) for path in shm_dir.iterdir() if namespace in path.name]
     assert not leftovers, f"SHM artifacts survived server shutdown: {leftovers}"
+
+
+def assert_payloads_reclaimed(namespace: str) -> None:
+    """Check automatic payload reclamation before any explicit recovery cleanup."""
+    shm_dir = Path("/dev/shm")  # noqa: S108 - read-only inspection of the Linux POSIX SHM namespace.
+    assert shm_dir.is_dir(), "SHM teardown checks require Linux /dev/shm"
+    coord = coord_block_name(namespace)
+    metadata = {coord, coord + "_b", coord + "_km", "sm_" + coord + "_kd"}
+    leftovers = {path.name for path in shm_dir.iterdir() if namespace in path.name}
+    assert leftovers <= metadata, f"SHM payloads survived server shutdown: {leftovers - metadata}"
 
 
 def find_qwen_shm_profile(profile_dir: Path) -> Path:

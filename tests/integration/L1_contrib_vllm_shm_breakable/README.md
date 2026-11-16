@@ -29,4 +29,4 @@ Results under `test_results/<test-name>/` include the generated profile,
 `server.log`, all correctness responses in `metrics.json`, and per-rank capture
 evidence in `breakable_captures.json`. Startup failures are visible in pytest's
 captured server output. This suite does not repeat the DP=1 host-memory baseline;
-`L1_contrib_vllm_shm` retains that acceptance check on vLLM 0.17.0.
+`L1_contrib_vllm_shm` retains that acceptance check on vLLM 0.17.0 and 0.25.1.

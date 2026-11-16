@@ -232,6 +232,7 @@ def worker_module(monkeypatch):  # noqa: C901
         monkeypatch.setitem(sys.modules, name, module)
     try:
         module = importlib.import_module("flextensor.contrib.vllm.v2.worker")
+        monkeypatch.setattr(module, "get_start_method", lambda: "spawn", raising=False)
         module._test_events = events
         module._test_initialized_logger_names = initialized_logger_names
         module._test_logger_records = logger_records

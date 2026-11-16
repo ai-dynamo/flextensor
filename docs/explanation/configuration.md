@@ -364,6 +364,18 @@ without copying managed weights into private storage. Call
 [`close(preserve_models=True)`][flextensor.shared_offload.SharedOffloadSession.close]
 when the underlying models need to retain those values after release.
 
+Generic sessions manage their own SHM lifetime so unrelated Python process families
+can share a namespace without one family's resource tracker removing another's names.
+Local vLLM SHM workers must start with `spawn` so they share a resource tracker. Set
+`VLLM_WORKER_MULTIPROC_METHOD=spawn` before launching the server; other worker start methods are rejected.
+The local vLLM integration uses the workers' common Python resource tracker as a fallback: remaining tensor and
+profile payloads are removed when the server's process family exits, even if worker cleanup was skipped,
+provided the resource tracker survives shutdown. The coordinator, ownership journal, and heartbeat metadata stay
+available so explicit cleanup can recover any payloads left if the tracker is interrupted. Run
+`cleanup_namespace(...)` as shown below to
+remove this metadata and any remaining payloads. Normal coordinated shutdown removes both.
+Killing the entire process group or container with `SIGKILL` does not guarantee automatic SHM reclamation.
+
 Compiled forwards are supported, but strategy replanning is disabled for shared
 sessions because published blocks must remain fixed. Failed initialization
 publishes the creator error before cleanup when possible. Failed cleanup retains

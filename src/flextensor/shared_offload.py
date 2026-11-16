@@ -128,13 +128,16 @@ class SharedOffloadSession:
             heartbeat checks remain active.
     """
 
-    def __init__(self, namespace: str, *, wait_timeout: Any = 300.0) -> None:
+    def __init__(self, namespace: str, *, wait_timeout: Any = 300.0, _track_process_family: bool = False) -> None:
         if sys.platform == "win32":
             raise NotImplementedError("Shared memory (SHM) is not supported on Windows")
         normalized_namespace, normalized_timeout = _normalize_shared_offload_options(namespace, wait_timeout)
 
         self.namespace = normalized_namespace
         self.wait_timeout = normalized_timeout
+        # Only integrations whose workers share one multiprocessing resource
+        # tracker may let that tracker retire names when the entire family exits.
+        self._track_process_family = _track_process_family
         self._resources_by_manager_name: dict[str, _LoadResources] = {}
         self._loading_manager_names: set[str] = set()
         self._pending_cleanup_by_manager_name: dict[str, _LoadResources] = {}
@@ -299,7 +302,7 @@ class SharedOffloadSession:
 
             # Election happens here, before either application factory runs.
             try:
-                coordinator = ShmCoordinator(manager_namespace)
+                coordinator = ShmCoordinator(manager_namespace, _track_process_family=self._track_process_family)
             except ShmCoordinatorError as error:
                 # Keep recovery visible in str(error) without replacing the exception.
                 error.args = (

@@ -78,6 +78,14 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 - Fix vLLM state planning to leave the same 1 GiB of GPU memory free as state takeover, which could reject a planned
   budget. Plans now keep up to 1 GiB fewer weights on the GPU.
+- Reclaim shared CPU weights when a local vLLM server exits after forcibly stopping its workers.
+  Payload reclamation no longer requires a shutdown-timeout override. Retain recovery metadata so
+  explicit cleanup can reclaim remaining resources if the resource tracker is interrupted.
+  For container PID 1, automatic reclamation requires Python to wait for its tracker at exit (fixed in CPython 3.12.10);
+  otherwise use private SHM (`--shm-size`) or allow graceful shutdown with `--shutdown-timeout`.
+- Require `spawn` for vLLM shared-memory workers to prevent a forked worker's resource tracker from removing weights
+  still used by peers. Set `VLLM_WORKER_MULTIPROC_METHOD=spawn` before launching the server.
+  Set `--distributed-executor-backend` to `mp` or `uni`; other executors are rejected for SHM.
 - Preserve scalar and size-one-dimension strides in `raw_block_transfer`, including vLLM's packed integer FP8 scales.
   Reject misaligned mixed-dtype layouts before packing releases source weights instead of silently corrupting values;
   use `allocation_block_transfer` for padded alignment.

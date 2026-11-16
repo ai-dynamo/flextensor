@@ -31,6 +31,7 @@ def _valid_shm_inputs(worker_module, profile_dir):
         ),
         parallel_config=SimpleNamespace(
             data_parallel_backend="mp",
+            distributed_executor_backend="mp",
             data_parallel_external_lb=False,
             data_parallel_hybrid_lb=False,
             data_parallel_index=0,
@@ -70,11 +71,14 @@ def _set_nested_attribute(root, path: str, value) -> None:
     setattr(owner, parts[-1], value)
 
 
+@pytest.mark.parametrize("executor", ["mp", "uni"])
 def test_shm_worker_accepts_dense_local_dp_fields_after_vllm_resets_sizes(
     worker_module,
     tmp_path,
+    executor,
 ) -> None:
     vllm_config, offload_config = _valid_shm_inputs(worker_module, tmp_path)
+    vllm_config.parallel_config.distributed_executor_backend = executor
 
     worker_module._validate_shm_worker(vllm_config, offload_config)
 
@@ -90,6 +94,17 @@ def test_shm_worker_accepts_other_model_architectures(
     worker_module._validate_shm_worker(vllm_config, offload_config)
 
 
+@pytest.mark.parametrize("start_method", ["fork", "forkserver"])
+def test_shm_worker_rejects_non_spawn_start_method(worker_module, monkeypatch, tmp_path, start_method) -> None:
+    vllm_config, offload_config = _valid_shm_inputs(worker_module, tmp_path)
+    # Changing the environment after a worker was started does not change its tracker ownership.
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setattr(worker_module, "get_start_method", lambda: start_method)
+
+    with pytest.raises(worker_module.VllmFlexTensorV2Error, match="VLLM_WORKER_MULTIPROC_METHOD=spawn"):
+        worker_module._validate_shm_worker(vllm_config, offload_config)
+
+
 @pytest.mark.parametrize(
     ("path", "value", "match"),
     [
@@ -103,6 +118,9 @@ def test_shm_worker_accepts_other_model_architectures(
         ("parallel_config.prefill_context_parallel_size", 2, "PCP=1 and DCP=1"),
         ("parallel_config.decode_context_parallel_size", 2, "PCP=1 and DCP=1"),
         ("parallel_config.data_parallel_backend", "ray", "single-node"),
+        ("parallel_config.distributed_executor_backend", "ray", "--distributed-executor-backend mp"),
+        ("parallel_config.distributed_executor_backend", "external_launcher", "--distributed-executor-backend mp"),
+        ("parallel_config.distributed_executor_backend", object(), "--distributed-executor-backend mp"),
         ("parallel_config.nnodes", 2, "single-node"),
         ("parallel_config.data_parallel_external_lb", True, "external or hybrid"),
         ("parallel_config.data_parallel_hybrid_lb", True, "external or hybrid"),

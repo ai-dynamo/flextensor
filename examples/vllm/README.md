@@ -129,13 +129,49 @@ checkpoint loading. Followers build the same model topology on `meta`,
 materialize their GPU-resident tensors, and attach to the restored FlexTensor
 runtime and shared host backing. This does not share GPU memory between ranks.
 
-Supported weight sharing is limited to DP workers within one `vllm serve`
+Supported weight sharing requires the native `mp` or `uni` worker executor
+(`--distributed-executor-backend`) and is limited to DP workers within one `vllm serve`
 launch. All workers in that launch must use the same `FT_SHM_NAMESPACE`;
 each independent server launch must use a fresh, distinct namespace, even when
 using the same model and profile. Sharing a namespace across independent
 servers is unsupported. Creator election is namespace-based and does not
 enforce a server-launch boundary, so reusing a namespace can cause separate
 launches to join the same shared session.
+
+Workers must start with `spawn` so they share one Python resource tracker. Set
+`VLLM_WORKER_MULTIPROC_METHOD=spawn` before launching the server. With `fork`, each worker can start its own tracker,
+allowing an exiting worker to remove shared weights still used by peers.
+
+Normal worker shutdown releases shared weights through FlexTensor's coordinated cleanup.
+If vLLM forcibly stops workers, Python's shared resource tracker removes remaining tensor
+and profile payloads after the server's process family exits, provided the tracker survives shutdown.
+When `vllm serve` is the container's main process (PID 1), Python must wait for the tracker
+before exiting. CPython 3.12 added this wait in
+[3.12.10](https://docs.python.org/3.12/whatsnew/changelog.html#python-3-12-10-final).
+With interpreters without that fix, such as Python 3.11 or Python 3.12.3, PID 1 can exit
+before cleanup finishes. Linux then kills the tracker, so even `docker stop` can leave
+payloads in the host's `/dev/shm`. Killing the process group or container with `SIGKILL`
+can interrupt reclamation on any Python version.
+
+Give each server its own `/dev/shm` so leftovers are freed with its container. The Docker
+examples below use `--shm-size=32g` instead of `--ipc=host`. In Kubernetes, mount an
+[`emptyDir` volume](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir) with
+`medium: Memory` at `/dev/shm`; its contents are removed with the pod, but survive container
+restarts within that pod. Allow enough container memory for both the shared weights and
+the rest of the server.
+
+If you need `--ipc=host` or Kubernetes `hostIPC`, allow time for coordinated cleanup.
+For example, with vLLM 0.25.1, set `--shutdown-timeout 33` and give the container a longer
+grace period with `docker stop -t 45` or `terminationGracePeriodSeconds: 45`.
+Adjust these timeouts to your workload; interrupted cleanup can still leave host SHM allocated.
+
+For an embedded engine whose Python application stays alive, fallback cleanup can wait
+until that application exits. The tracker preserves the coordinator, ownership journal,
+and heartbeat metadata so interrupted reclamation remains recoverable. After stopping all
+workers, use
+`SharedOffloadSession.cleanup_namespace(namespace, manager_names=["default"])` to remove that
+metadata and any remaining payloads, from the same IPC namespace and lock directory (`TMPDIR`).
+The tracker does not clean up ordinary lock files or suppress its cleanup warnings.
 
 Create the profile with SHM disabled and writes enabled (`FT_SHM_ENABLED=0`,
 `FT_PROFILE_READ_ONLY=0`; both are defaults). Keep the model, execution mode,
@@ -161,7 +197,7 @@ the profile:
 PROFILE_DIR="$PWD/.flextensor-profiles/qwen2.5-7b-dp2-eager"
 mkdir -p "$PROFILE_DIR"
 
-docker run --rm --gpus all --ipc=host -p 8000:8000 --entrypoint bash \
+docker run --rm --gpus all --shm-size=32g -p 8000:8000 --entrypoint bash \
   -e CUDA_VISIBLE_DEVICES=0,1 \
   -e FT_TRANSFER_MODE=allocation_block_transfer \
   -e FT_MAX_GPU_MEM_FRACTION=0.3 \
@@ -191,13 +227,14 @@ Then expose exactly two GPUs and start DP=2. Use a new
 ```bash
 SHM_NAMESPACE="qwen25-7b-dp2-$(date +%s)-$$"
 
-docker run --rm --gpus all --ipc=host -p 8000:8000 --entrypoint bash \
+docker run --rm --gpus all --shm-size=32g -p 8000:8000 --entrypoint bash \
   -e CUDA_VISIBLE_DEVICES=0,1 \
   -e FT_TRANSFER_MODE=allocation_block_transfer \
   -e FT_MAX_GPU_MEM_FRACTION=0.3 \
   -e FT_PROFILE_STORAGE_DIR=/profiles \
   -e FT_PROFILE_READ_ONLY=1 \
   -e FT_SHM_ENABLED=1 \
+  -e VLLM_WORKER_MULTIPROC_METHOD=spawn \
   -e FT_SHM_NAMESPACE="$SHM_NAMESPACE" \
   -e FT_SHM_WAIT_TIMEOUT=1800 \
   -v "$PROFILE_DIR:/profiles" \
@@ -209,8 +246,8 @@ docker run --rm --gpus all --ipc=host -p 8000:8000 --entrypoint bash \
 SHM startup fails if its profile is missing or incompatible. Ordinary read-only
 startup falls back to conservative timings.
 
-The host `/dev/shm` must be large enough for the shared weights, which is why
-the Docker examples use `--ipc=host`.
+The container's `/dev/shm` must be large enough for the shared weights and other IPC
+allocations. The examples set `--shm-size=32g`; increase it for larger models.
 
 The SHM path does not restrict the model architecture. The current DP=2
 acceptance test covers `Qwen2ForCausalLM`; other architectures are accepted but
@@ -218,8 +255,8 @@ have not been exercised by this test. Followers skip `load_weights()`, so a
 model that depends on its non-tensor side effects may need architecture-specific
 support.
 
-This path requires vLLM 0.17.0 or later. The DP=2 acceptance test targets the
-following configuration at the minimum version:
+This path requires vLLM 0.17.0 or later. The DP=2 acceptance test uses vLLM 0.17.0
+and 0.25.1 with the following configuration:
 
 - the FlexTensor worker with a native, unconverted, unquantized generation model and `load_format=auto`;
 - `allocation_block_transfer` and an existing read-only topology-specific profile;

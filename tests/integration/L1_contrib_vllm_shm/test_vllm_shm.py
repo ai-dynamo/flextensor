@@ -30,6 +30,7 @@ from tests.integration._vllm_shm import (
     QWEN_CORRECTNESS,
     QWEN_MODEL,
     assert_namespace_removed,
+    assert_payloads_reclaimed,
     create_qwen_shm_profile,
     find_qwen_shm_profile,
 )
@@ -69,7 +70,7 @@ def _profile_offload_backing(state: TensorManagerState) -> tuple[dict[str, int],
 
 
 def test_v2_dp2_reuses_profile_through_shared_memory(test_output_dir: Path, tmp_path: Path) -> None:
-    """Serve concurrent DP requests with one checkpoint-backed creator and one SHM follower."""
+    """Share weights across DP workers and reclaim SHM with vLLM's default shutdown timeout."""
     if Version(importlib.metadata.version("vllm")) < Version("0.17.0"):
         pytest.skip("vLLM DP=2 SHM acceptance requires vLLM >= 0.17.0")
     if torch.cuda.device_count() < 2:
@@ -119,6 +120,8 @@ def test_v2_dp2_reuses_profile_through_shared_memory(test_output_dir: Path, tmp_
         server_ready_timeout=1800,
         host_memory_sampler_factory=lambda pid: HostMemorySampler(pid, baseline_manager_namespace, expected_backing, 1),
     )
+    assert_payloads_reclaimed(baseline_manager_namespace)
+    SharedOffloadSession.cleanup_namespace(baseline_namespace, manager_names=[DEFAULT_MANAGER_NAME])
     assert_namespace_removed(baseline_manager_namespace)
 
     namespace = f"vllm_dp2_{uuid.uuid4().hex}"
@@ -150,6 +153,8 @@ def test_v2_dp2_reuses_profile_through_shared_memory(test_output_dir: Path, tmp_
         ),
     )
 
+    assert_payloads_reclaimed(manager_namespace)
+    SharedOffloadSession.cleanup_namespace(namespace, manager_names=[DEFAULT_MANAGER_NAME])
     assert_namespace_removed(manager_namespace)
     memory_report = qualify_shared_host_memory(
         baseline_metrics["host_memory"], metrics["host_memory"], duplicate_weight_bytes

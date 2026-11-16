@@ -27,7 +27,7 @@ HEADER_SIZE = 5
 
 
 def _unlink_shared_memory(shm: SharedMemory) -> None:
-    """Unlink an untracked mapping without leaving a stale tracker entry."""
+    """Balance unlink's tracker registration, including on failure."""
     tracker_name = shm._name  # type: ignore[attr-defined]  # noqa: SLF001
     resource_tracker_register(tracker_name, "shared_memory")
     try:
@@ -79,8 +79,6 @@ class SharedMultiString:
         else:
             # Connect to existing
             self.shm = SharedMemory(name=name, create=False)
-        # Unregister from resource tracker to prevent spurious cleanup warnings in multiprocess scenarios
-        # Use _name (with / prefix) to match what resource_tracker registered
         resource_tracker_unregister(self.shm._name, "shared_memory")  # type: ignore[attr-defined]  # noqa: SLF001
         self._shm_name = self.shm.name
         self._name_unlinked = False

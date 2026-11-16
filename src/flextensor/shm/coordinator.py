@@ -85,7 +85,13 @@ class ShmCoordinator:
         keep_alive_seconds: Timeout for participant-heartbeat liveness detection.
     """
 
-    def __init__(self, namespace: str, keep_alive_seconds: int | float = DEFAULT_KEEP_ALIVE_SECONDS) -> None:
+    def __init__(
+        self,
+        namespace: str,
+        keep_alive_seconds: int | float = DEFAULT_KEEP_ALIVE_SECONDS,
+        *,
+        _track_process_family: bool = False,
+    ) -> None:
         self.namespace = namespace
         self._coord_shm: FlexibleSharedMemory | None = None
         self._profile_shm: FlexibleSharedMemory | None = None
@@ -100,6 +106,7 @@ class ShmCoordinator:
                 shm_size=0,
                 keep_alive_seconds=keep_alive_seconds,
                 _follower_initializer=self._validate_follower,
+                _track_process_family=_track_process_family,
             )
         except FileNotFoundError:
             # The initializer executes only for the actual creator and while
@@ -111,6 +118,7 @@ class ShmCoordinator:
                 keep_alive_seconds=keep_alive_seconds,
                 _creator_initializer=self._write_version_header,
                 _follower_initializer=self._validate_follower,
+                _track_process_family=_track_process_family,
             )
 
         self._coord_shm = coord_shm

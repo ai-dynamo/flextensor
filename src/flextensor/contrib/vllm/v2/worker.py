@@ -6,6 +6,7 @@
 import atexit
 import importlib.metadata
 from collections.abc import Callable
+from multiprocessing import get_start_method
 from typing import Any, Protocol, runtime_checkable
 
 from packaging.version import Version
@@ -110,6 +111,19 @@ def _validate_shm_worker(  # noqa: C901 - each branch rejects one unsupported SH
         raise VllmFlexTensorV2Error("vLLM SHM integration currently requires PCP=1 and DCP=1")
     if getattr(parallel, "data_parallel_backend", None) != "mp" or getattr(parallel, "nnodes", 1) != 1:
         raise VllmFlexTensorV2Error("vLLM SHM integration currently requires single-node data_parallel_backend='mp'")
+    if getattr(parallel, "distributed_executor_backend", None) not in ("mp", "uni"):
+        raise VllmFlexTensorV2Error(
+            "vLLM SHM resource tracking requires native local workers sharing one Python resource tracker; "
+            "set --distributed-executor-backend mp (or uni for TP=1 and PP=1)"
+        )
+    # Check the running worker: changing the environment after a fork cannot
+    # make its resource tracker shared with siblings.
+    start_method = get_start_method()
+    if start_method != "spawn":
+        raise VllmFlexTensorV2Error(
+            "vLLM SHM resource tracking requires workers started with spawn so they share one Python resource tracker; "
+            f"got {start_method!r}. Set VLLM_WORKER_MULTIPROC_METHOD=spawn before launching the server"
+        )
     if getattr(parallel, "data_parallel_external_lb", False) or getattr(parallel, "data_parallel_hybrid_lb", False):
         raise VllmFlexTensorV2Error("vLLM SHM integration does not support external or hybrid DP load balancing")
     unsupported_ep = any(
@@ -399,7 +413,11 @@ class FlexTensorOffloadWorker(Worker):
         get_offloader, set_offloader = _offloader_api()
         previous = get_offloader()
         _validate_native_offloader(previous)
-        session = SharedOffloadSession(namespace, wait_timeout=offload_config.shm_wait_timeout)
+        # The supported local multiprocessing workers share a resource tracker.
+        # It survives vLLM aborting workers before their shutdown hooks can run.
+        session = SharedOffloadSession(
+            namespace, wait_timeout=offload_config.shm_wait_timeout, _track_process_family=True
+        )
         self._flextensor_shared_lifecycle = True
         cleanup = session.close
         cleanup_registered = False
