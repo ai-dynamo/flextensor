@@ -45,17 +45,28 @@ class _GpuLocalNode:
     cpus: frozenset[int]
 
 
-def _pci_address(device: torch.device) -> str | None:
-    """Return the PCI address of CUDA ``device`` as sysfs names it, such as ``0000:17:00.0``, or ``None``."""
+def _pci_address(device: torch.device, proc_root: Path = Path("/proc")) -> str | None:
+    """Return the PCI address of CUDA ``device`` as sysfs names it, such as ``0000:17:00.0``, or ``None``.
+
+    PyTorch reports the address from 2.8 on. Before that, the device's UUID is looked up in the NVIDIA driver's
+    ``/proc/driver/nvidia/gpus/<address>/information``.
+    """
     try:
         props = torch.cuda.get_device_properties(device)
     except (AssertionError, RuntimeError, ValueError):
         return None
-    # Read by name: PyTorch's type stubs lack these fields, and builds before 2.5 lack the domain.
+    # Read by name: PyTorch's type stubs lack these fields.
     domain, bus, slot = (getattr(props, f"pci_{field}_id", None) for field in ("domain", "bus", "device"))
-    if not (isinstance(domain, int) and isinstance(bus, int) and isinstance(slot, int)):
-        return None
-    return f"{domain:04x}:{bus:02x}:{slot:02x}.0"
+    if isinstance(domain, int) and isinstance(bus, int) and isinstance(slot, int):
+        return f"{domain:04x}:{bus:02x}:{slot:02x}.0"
+    uuid = f"GPU-{props.uuid}"
+    try:
+        for gpu in (proc_root / "driver/nvidia/gpus").iterdir():
+            if any(line.split() == ["GPU", "UUID:", uuid] for line in (gpu / "information").read_text().splitlines()):
+                return gpu.name.lower()
+    except OSError:
+        pass
+    return None
 
 
 def _thread_affinity() -> frozenset[int] | None:

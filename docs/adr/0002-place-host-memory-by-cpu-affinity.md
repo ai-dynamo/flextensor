@@ -29,8 +29,8 @@ mask within what the thread already allows and never changes a memory policy.
 - Only pages the calling thread touches first inside the scope are placed. Pages first touched by other threads, such
   as PyTorch's intra-op workers in a large `copy_()`, escape it, so allocation paths leave first touch to the calling
   thread: `cudaHostRegister`, a pinned allocation, or `MADV_POPULATE_WRITE` before a parallel copy.
-- Pages already resident stay where they are: tensors the caller loaded and FlexTensor pins in place, and blocks that
-  PyTorch's pinned host cache reuses.
+- Pages already resident stay where they are: tensors the caller loaded and FlexTensor pins in place, and, in torch
+  mode on a host without a usable `cudart`, blocks that PyTorch's pinned host cache reuses.
 - A full GPU-local NUMA node falls back to other nodes instead of failing allocation.
 - Nothing is placed when the thread's allowed CPUs exclude the GPU-local NUMA node or a memory policy binds elsewhere.
 - A shared SHM segment is one copy, on its creator's GPU-local NUMA node; workers whose GPUs sit on another node read

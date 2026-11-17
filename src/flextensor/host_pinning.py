@@ -15,6 +15,7 @@ import functools
 import logging
 import mmap
 import threading
+import weakref
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -182,6 +183,9 @@ _ANONYMOUS_MAPPINGS: Final[bool] = hasattr(mmap, "MAP_ANONYMOUS")
 # Set once the first huge-page block has been checked, so the check (a /proc/self/smaps scan) runs once per process.
 _huge_page_backing_checked = False
 
+# Pinned copies whose cudaHostUnregister failed. Unmapping them would let a later mapping reuse a registered range.
+_unregister_failed_mappings: list[mmap.mmap] = []
+
 
 @functools.cache
 def _huge_page_bytes() -> int:
@@ -203,9 +207,21 @@ def _block_buffer(nbytes: int, huge_page_bytes: int) -> torch.Tensor:
     range also starts on a huge-page boundary. The returned tensor keeps the mapping alive; its storage starts at the
     block's first byte, so pinning the storage registers exactly the block.
     """
+    _mapping, view = _block_view(nbytes, huge_page_bytes)
+    return torch.frombuffer(view, dtype=torch.uint8)
+
+
+def _aligned_mapping(nbytes: int, huge_page_bytes: int) -> tuple[mmap.mmap, int, int]:
+    """Map room for ``nbytes``, huge-page aligned if they span a huge page; return it, the offset, the alignment."""
     alignment = huge_page_bytes if 0 < huge_page_bytes <= nbytes else 0
     mapping = mmap.mmap(-1, nbytes + alignment, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     offset = -ctypes.addressof(ctypes.c_char.from_buffer(mapping)) % alignment if alignment else 0
+    return mapping, offset, alignment
+
+
+def _block_view(nbytes: int, huge_page_bytes: int) -> tuple[mmap.mmap, memoryview]:
+    """Return the mapping of a :func:`_block_buffer` block and the view of its ``nbytes`` bytes."""
+    mapping, offset, alignment = _aligned_mapping(nbytes, huge_page_bytes)
     if hasattr(mmap, "MADV_DONTDUMP"):
         # Keeps weights out of core dumps, and the block's pages in kernel mappings of their own, apart from the
         # untouched alignment padding and neighbouring memory, so /proc/self/numa_maps counts exactly the block
@@ -213,20 +229,45 @@ def _block_buffer(nbytes: int, huge_page_bytes: int) -> torch.Tensor:
         mapping.madvise(mmap.MADV_DONTDUMP, offset, nbytes)
     if alignment:
         mapping.madvise(mmap.MADV_HUGEPAGE, offset, nbytes // alignment * alignment)
-    return torch.frombuffer(memoryview(mapping)[offset : offset + nbytes], dtype=torch.uint8)
+    return mapping, memoryview(mapping)[offset : offset + nbytes]
 
 
-def _pinned_copy(tensor: torch.Tensor, placement: _numa.HostPlacement) -> torch.Tensor:
-    """Return a copy of ``tensor`` in PyTorch's pinned memory, on the node ``placement`` chooses when the memory is new.
+def _copy_view(nbytes: int, huge_page_bytes: int) -> tuple[mmap.mmap, memoryview]:
+    """Return the mapping of a pinned copy and the view of its ``nbytes`` bytes, laid out as a block is.
+
+    Unlike a block, a copy that fills whole huge pages is advised as a whole mapping, alignment padding included, so
+    every such mapping has the same flags and the kernel merges neighbouring copies into shared kernel mappings rather
+    than splitting each into two, which ``vm.max_map_count`` caps. Any other copy keeps a block's layout: advised as a
+    whole, a copy ending inside a huge page would get that page backed in full, up to 512 MiB with 64 KiB base pages.
+    Copies smaller than a huge page have no padding, so they merge either way. The advice must precede
+    ``cudaHostRegister``, which faults in every page.
+    """
+    if huge_page_bytes and nbytes % huge_page_bytes:
+        return _block_view(nbytes, huge_page_bytes)
+    mapping, offset, alignment = _aligned_mapping(nbytes, huge_page_bytes)
+    if hasattr(mmap, "MADV_DONTDUMP"):
+        mapping.madvise(mmap.MADV_DONTDUMP)
+    if alignment:
+        mapping.madvise(mmap.MADV_HUGEPAGE)
+    return mapping, memoryview(mapping)[offset : offset + nbytes]
+
+
+def _pinned_copy(tensor: torch.Tensor, placement: _numa.HostPlacement, *, registered: bool) -> torch.Tensor:
+    """Return a copy of ``tensor`` in new pinned memory, on the node ``placement`` chooses.
+
+    With ``registered``, the copy gets a mapping of its own (see :func:`_copy_view`), registered with
+    ``cudaHostRegister``: it holds the tensor's bytes rounded up to a page, not to a power of two, and its pages are
+    always new. Without it, the copy comes from PyTorch's pinned allocator, which rounds up
+    to a power of two, and a block that its cache reuses keeps the node it was first allocated on.
 
     Only the allocation runs on the node's CPUs. The copy runs after it, so threads that the copy starts, such as
-    PyTorch's intra-op pool, do not inherit the narrowed CPU mask. A block that PyTorch's pinned cache reuses keeps the
-    node it was first allocated on. The copy has the type ``pin_memory()`` would return: a plain tensor for a
-    ``Parameter`` or its subclasses.
+    PyTorch's intra-op pool, do not inherit the narrowed CPU mask. The copy has the type ``pin_memory()`` would return:
+    a plain tensor for a ``Parameter`` or its subclasses.
 
     Raises:
         TypeError: For a tensor subclass with its own ``__torch_dispatch__``, and for sparse and quantized tensors,
             whose bytes a strided copy cannot hold.
+        RuntimeError: If ``cudaHostRegister`` fails.
     """
     if type(tensor).__torch_dispatch__ is not torch.Tensor.__torch_dispatch__:
         kind = f"{type(tensor).__name__}, a tensor subclass with its own __torch_dispatch__"
@@ -238,9 +279,73 @@ def _pinned_copy(tensor: torch.Tensor, placement: _numa.HostPlacement) -> torch.
         kind = None
     if kind is not None:
         raise TypeError(f"pinned_memory_mode='torch' pins strided tensors only, not {kind}")
+    empty = _registered_buffer if registered else _pytorch_pinned_buffer
+    return empty(tensor, placement).copy_(tensor)
+
+
+def _pytorch_pinned_buffer(tensor: torch.Tensor, placement: _numa.HostPlacement) -> torch.Tensor:
+    """Return an uninitialized tensor shaped like ``tensor`` in PyTorch's pinned memory, on the chosen node if new."""
     with placement.first_touch():
-        pinned = torch.empty_strided(tensor.size(), tensor.stride(), dtype=tensor.dtype, device="cpu", pin_memory=True)
-    return pinned.copy_(tensor)
+        return torch.empty_strided(tensor.size(), tensor.stride(), dtype=tensor.dtype, device="cpu", pin_memory=True)
+
+
+def _registered_buffer(tensor: torch.Tensor, placement: _numa.HostPlacement) -> torch.Tensor:
+    """Return an uninitialized tensor shaped like ``tensor`` in a registered mapping of its own, on the chosen node.
+
+    ``cudaHostRegister`` touches every page first, so it runs on the node's CPUs. The mapping is unregistered and
+    unmapped once its last tensor dies, not by :meth:`HostPinRegistry.release_all`, and not at interpreter exit, when
+    the CUDA runtime may already be gone and the process releases its pins anyway.
+    """
+    layout = torch.empty_strided(tensor.size(), tensor.stride(), dtype=tensor.dtype, device="meta")
+    nbytes = layout.untyped_storage().nbytes()
+    mapping, view = _copy_view(nbytes, _huge_page_bytes())
+    block = torch.frombuffer(view, dtype=torch.uint8)
+    with placement.first_touch():
+        _host_register(block.data_ptr(), nbytes)
+    # The finalizer holds the mapping, so it unregisters before the mapping is unmapped.
+    finalizer = weakref.finalize(view, _unregister_mapping, mapping, block.data_ptr())
+    finalizer.atexit = False  # type: ignore[misc]  # typeshed lists atexit outside finalize's empty __slots__
+    return block.view(tensor.dtype).as_strided(tensor.size(), tensor.stride())
+
+
+def _host_register(ptr: int, nbytes: int) -> None:
+    """Register ``nbytes`` at ``ptr`` with ``cudaHostRegister``, raising ``RuntimeError`` if that fails."""
+    cudart = _probe_cudart()
+    if cudart is None:
+        reason, cause = _host_register_unavailability_reason()
+        raise RuntimeError(
+            f"Manual host pinning requested but the CUDA runtime is not usable "
+            f"({reason or 'unspecified cause'}). Ensure CUDA is installed or "
+            f"set pinned_memory_mode='torch'."
+        ) from cause
+    rc = cudart.cudaHostRegister(ptr, nbytes, _CUDA_HOST_REGISTER_PORTABLE)
+    _check_rc(rc, "cudaHostRegister", ptr=ptr, nbytes=nbytes)
+
+
+@functools.cache
+def _warn_copies_use_pytorch_pinned_memory() -> None:
+    """Warn, once per process, that torch-mode copies fall back to PyTorch's pinned memory."""
+    reason, cause = _host_register_unavailability_reason()
+    logger.warning(
+        "The CUDA runtime is no longer usable (%s); pinned_memory_mode='torch' copies now come from PyTorch's "
+        "pinned memory, which rounds each one up to a power of two.",
+        reason or "no specific cause detected by re-probe",
+        exc_info=cause,
+    )
+
+
+def _unregister_mapping(mapping: mmap.mmap, ptr: int) -> None:
+    """Unregister a pinned copy whose last tensor died, keeping its mapping until process exit if that fails."""
+    try:
+        cudart = _probe_cudart()
+        if cudart is not None and _rc_value(cudart.cudaHostUnregister(ptr)) == 0:
+            return
+    except Exception:  # runs as a finalizer, which must not raise
+        logger.debug("cudaHostUnregister(%#x) raised for a pinned host copy", ptr, exc_info=True)
+    _unregister_failed_mappings.append(mapping)
+    logger.warning(
+        "cudaHostUnregister(%#x) did not succeed for a pinned host copy; its memory is held until process exit.", ptr
+    )
 
 
 def _anon_huge_page_bytes(start: int, end: int) -> int:
@@ -375,17 +480,7 @@ class HostPinRegistry:
                 # Already registered — keep the first backing tensor reference.
                 return tensor
 
-            cudart = _probe_cudart()
-            if cudart is None:
-                reason, cause = _host_register_unavailability_reason()
-                raise RuntimeError(
-                    f"Manual host pinning requested but the CUDA runtime is not usable "
-                    f"({reason or 'unspecified cause'}). Ensure CUDA is installed or "
-                    f"set pinned_memory_mode='torch'."
-                ) from cause
-
-            rc = cudart.cudaHostRegister(ptr, nbytes, _CUDA_HOST_REGISTER_PORTABLE)
-            _check_rc(rc, "cudaHostRegister", ptr=ptr, nbytes=nbytes)
+            _host_register(ptr, nbytes)
             # Keep a reference to the tensor so the storage (and pointer)
             # can't be freed before we unregister.
             self._entries[ptr] = (nbytes, tensor)
@@ -487,7 +582,8 @@ class HostPinner:
     ------------
     - ``HostPinner()`` — torch mode (no copy avoidance).
     - ``HostPinner(block_registry=HostPinRegistry())`` — torch mode whose
-      :meth:`allocate` registers its blocks in that registry.
+      :meth:`allocate` registers its blocks in that registry, and whose
+      :meth:`pin` copies into registered mappings of its own.
     - ``HostPinner(HostPinRegistry())`` — host_register mode; the registry
       serves both :meth:`pin` and :meth:`allocate`.
 
@@ -545,8 +641,12 @@ class HostPinner:
 
         - **host_register mode** (registry attached): the same tensor with
           its existing storage pinned in place via ``cudaHostRegister``.
-        - **torch mode** (no registry): a new tensor backed by a fresh
-          pinned allocation from PyTorch's caching pinned allocator. A
+        - **torch mode** (no registry): a new pinned copy. With a block
+          registry, the copy gets a mapping of its own,
+          registered with ``cudaHostRegister`` and unregistered when its
+          last tensor dies; without one, or once the CUDA runtime is no
+          longer usable (logged once at ``WARNING``), it comes from PyTorch's
+          caching pinned allocator, which rounds up to a power of two. A
           pinning failure (e.g. ``RLIMIT_MEMLOCK`` exhaustion) raises, and
           tensor subclasses with their own ``__torch_dispatch__``, sparse
           tensors and quantized tensors raise ``TypeError``.
@@ -569,7 +669,11 @@ class HostPinner:
         if self._registry is not None:
             self._registry.pin_in_place(tensor)
             return tensor
-        return _pinned_copy(tensor, self._placement)
+        registered = self._block_registry is not None and _ANONYMOUS_MAPPINGS
+        if registered and not is_available():
+            _warn_copies_use_pytorch_pinned_memory()
+            registered = False
+        return _pinned_copy(tensor, self._placement, registered=registered)
 
     def allocate(self, nbytes: int, *, zeroed: bool = False) -> torch.Tensor:
         """Return a new pinned ``uint8`` CPU tensor of ``nbytes`` bytes.
@@ -692,9 +796,10 @@ def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode, *, device: tor
     where cudart is broken or missing, falls back to torch mode and
     surfaces a ``WARNING`` log naming the cause.
 
-    For ``mode="torch"``, :meth:`HostPinner.pin` copies into PyTorch's
-    pinned memory, while :meth:`HostPinner.allocate`
-    registers its blocks in a fresh block registry when cudart is usable.
+    For ``mode="torch"``, :meth:`HostPinner.pin` copies into new pinned
+    memory: registered mappings of their own when cudart is usable, PyTorch's
+    pinned memory otherwise. :meth:`HostPinner.allocate` registers its blocks
+    in a fresh block registry when cudart is usable.
 
     Args:
         pinned_memory: Whether pinning is requested at all. ``False``
@@ -747,5 +852,5 @@ def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode, *, device: tor
         )
         return HostPinner(device=device)
 
-    # torch mode copies weights into PyTorch's pinned memory; blocks from allocate() are still registered in place.
+    # torch mode copies weights into new pinned memory; blocks from allocate() are still registered in place.
     return HostPinner(block_registry=HostPinRegistry(), device=device) if is_available() else HostPinner(device=device)

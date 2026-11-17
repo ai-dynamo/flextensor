@@ -296,7 +296,7 @@ instead of left as permanent GPU tensors.
 
 FlexTensor copies offloaded weights into pinned (page-locked) CPU memory, which cannot be swapped — it consumes physical RAM exclusively. With `include_patterns=["*"]`, every discovered weight is pinned, which can exhaust host RAM on large models.
 
-Since `pin_memory()` copies data, the original and pinned weights coexist briefly — peak host memory is roughly model size plus one layer's worth of weights. PyTorch may also round pinned allocations to the next power of two ([pytorch#150517](https://github.com/pytorch/pytorch/issues/150517)).
+Since `"torch"` pinning copies data, the original and pinned weights coexist briefly — peak host memory is roughly model size plus one layer's worth of weights. On a host without a usable `cudart`, PyTorch also rounds the pinned copies up to the next power of two ([pytorch#150517](https://github.com/pytorch/pytorch/issues/150517)).
 
 ### Step 1: Check host memory pressure
 
@@ -315,7 +315,7 @@ Narrow `include_patterns` from `["*"]` to target specific layers. See [Step 2: N
 
 ### Step 3: Switch to in-place pinning
 
-The `"torch"` mode (`pin_memory()`) copies each weight into a fresh allocation from PyTorch's caching pinned allocator, which rounds up to the next power of two ([pytorch#150517](https://github.com/pytorch/pytorch/issues/150517)) and briefly holds both the source and pinned copy in RAM. The default `host_register` mode pins the *existing* allocation in place via `cudaHostRegister` — no copy, no rounding doubling. If you've overridden the mode to `"torch"`, switch back:
+The `"torch"` mode copies each weight into fresh pinned memory and briefly holds both the source and pinned copy in RAM. On a host without a usable `cudart`, the copies come from PyTorch's caching pinned allocator, which rounds up to the next power of two ([pytorch#150517](https://github.com/pytorch/pytorch/issues/150517)). The default `host_register` mode pins the *existing* allocation in place via `cudaHostRegister` — no copy, no rounding doubling. If you've overridden the mode to `"torch"`, switch back:
 
 ```python
 config = OffloadConfig(
@@ -342,6 +342,9 @@ This keeps the performance benefit of pinned memory (non-blocking DMA) while rem
     - Reduce pinned footprint — narrow `include_patterns` (or add `exclude_patterns`) to offload fewer modules.
     - Switch modes — with CPU-ANS disabled, `pinned_memory_mode="torch"` uses PyTorch's allocator for ordinary non-SHM weights and raw blocks instead of `cudaHostRegister`, but it still locks pages so it doesn't relieve `RLIMIT_MEMLOCK`; only worth trying when the failure is specific to in-place registration. This does not switch the allocator for SHM. CPU-ANS does not support `"torch"` mode.
     - Disable pinning entirely — `pinned_memory=False`. Loses non-blocking transfer overlap but lets the pipeline run. CPU-ANS must also be disabled (`cpu_ans_enabled=False`).
+
+!!! note "`OSError: [Errno 12] Cannot allocate memory` with plenty of free RAM: `vm.max_map_count`"
+    With `pinned_memory_mode="torch"` and a non-block `transfer_mode`, FlexTensor pins each weight in a memory mapping of its own. Neighbouring copies can share kernel mappings, but not on every host: on GB200, for example, the CUDA driver's own mappings land between them, and a copy of a huge page or more whose size is not a multiple of it takes up to three. A model with tens of thousands of weights, such as an MoE checkpoint with one `nn.Linear` per expert, can then exceed the kernel's per-process limit, `vm.max_map_count` (default 65530): pinning fails partway through with `ENOMEM` from `mmap` or a `cudaHostRegister` error. Check the limit and the process's current count with `sysctl vm.max_map_count` and `wc -l /proc/<pid>/maps`. Then raise the limit (`sysctl -w vm.max_map_count=262144`), use `pinned_memory_mode="host_register"`, or use a block `transfer_mode` such as `allocation_block_transfer`.
 
 ### Step 4: Disable pinned memory as a last resort
 
@@ -520,7 +523,7 @@ When more than 1% of it is remote host memory, the line is a warning that names 
 Pinned host memory for cuda:2 is 100% remote host memory (18.1 GiB on NUMA node 0); its GPU-local NUMA node is 1, ...
 ```
 
-The line counts host blocks, SHM segments this process created, and memory pinned in place. SHM segments that another process created sit where that process placed them, so they get a separate INFO line. With `pinned_memory_mode="torch"`, it does not count weights copied into PyTorch's pinned memory. FlexTensor places those copies when PyTorch allocates new pinned memory for them; a block that PyTorch's pinned cache reuses keeps the NUMA node it was first allocated on. `numastat` shows where they are.
+The line counts host blocks, SHM segments this process created, and memory pinned in place. SHM segments that another process created sit where that process placed them, so they get a separate INFO line. With `pinned_memory_mode="torch"`, it does not count the weights it copied. FlexTensor places those copies in new memory; only on a host without a usable `cudart`, where they come from PyTorch's pinned memory, can a block that PyTorch's pinned cache reuses keep the NUMA node it was first allocated on. `numastat` shows where they are.
 
 To check a running process yourself, run `numastat -p <pid>`. To see each GPU's NUMA node, run `nvidia-smi topo -m` and read the NUMA Affinity column.
 

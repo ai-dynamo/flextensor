@@ -951,6 +951,23 @@ def _thp_fault_fallbacks() -> int:
 
 _HUGE_PAGE = host_pinning._huge_page_bytes()  # noqa: SLF001
 _needs_thp = pytest.mark.skipif(_HUGE_PAGE == 0, reason="kernel has no transparent huge page support")
+_needs_small_thp = pytest.mark.skipif(
+    not 0 < _HUGE_PAGE <= 2 << 20 or not hasattr(mmap, "MADV_HUGEPAGE"),
+    reason="needs madvise and transparent huge pages of at most 2 MiB, so copies of a few huge pages stay small",
+)
+
+
+def _vm_flags(addr: int) -> list[str]:
+    """Return the ``VmFlags`` of the kernel mapping holding ``addr``, from ``/proc/self/smaps``."""
+    inside = False
+    for line in Path("/proc/self/smaps").read_text().splitlines():
+        first = line.split()[0]
+        if "-" in first and not first.endswith(":"):
+            lo, hi = (int(x, 16) for x in first.split("-"))
+            inside = lo <= addr < hi
+        elif inside and first == "VmFlags:":
+            return line.split()[1:]
+    raise AssertionError(f"{addr:#x} is not mapped")
 
 
 class TestHostPinnerAllocate:
@@ -1056,9 +1073,7 @@ class TestHostPinnerAllocate:
         assert block.numel() == nbytes and int(block.count_nonzero()) == 0
 
     @_needs_thp
-    def test_torch_mode_registers_huge_page_blocks_but_copies_pinned_weights(
-        self, fake_cudart, fake_pinned_allocations
-    ):
+    def test_torch_mode_registers_huge_page_blocks_and_copies_weights(self, fake_cudart, fake_pinned_allocations):
         pinner = make_host_pinner(True, "torch")
 
         block = pinner.allocate(2 * _HUGE_PAGE)
@@ -1067,9 +1082,9 @@ class TestHostPinnerAllocate:
 
         assert pinner.registry is None  # weights are still pinned by copy, not in place
         assert block.data_ptr() % _HUGE_PAGE == 0
-        assert fake_cudart.register_calls == [(block.data_ptr(), 2 * _HUGE_PAGE, 1)]
+        assert fake_cudart.register_calls == [(block.data_ptr(), 2 * _HUGE_PAGE, 1), (pinned_weight.data_ptr(), 64, 1)]
         assert pinner.is_pinned(block)
-        assert fake_pinned_allocations == [pinned_weight]
+        assert fake_pinned_allocations == []
         assert pinned_weight is not weight
         assert torch.equal(pinned_weight, weight)
         pinner.release_all()
@@ -1128,6 +1143,131 @@ class _WeightParameter(torch.nn.Parameter):
 
 class _Marked(torch.Tensor):
     """A tensor subclass that keeps PyTorch's default ``__torch_function__`` and dispatch."""
+
+
+class TestTorchModeRegisteredCopies:
+    """With usable cudart, torch-mode :meth:`HostPinner.pin` copies into mappings of their own registered in place."""
+
+    def test_copy_is_registered_at_its_exact_size(self, fake_cudart, fake_pinned_allocations):
+        weight = torch.arange(300_003, dtype=torch.float32)
+
+        pinned = make_host_pinner(True, "torch").pin(weight)
+
+        assert fake_cudart.register_calls == [(pinned.data_ptr(), weight.numel() * 4, 1)]
+        assert pinned.data_ptr() % mmap.PAGESIZE == 0
+        assert fake_pinned_allocations == []
+        assert torch.equal(pinned, weight)
+
+    @_needs_small_thp
+    def test_neighbouring_copies_of_whole_huge_pages_share_kernel_mappings(self, fake_cudart):
+        pinner = make_host_pinner(True, "torch")
+        weight = torch.ones(2 * _HUGE_PAGE, dtype=torch.uint8)
+        maps = Path("/proc/self/maps")
+        before = len(maps.read_text().splitlines())
+
+        copies = [pinner.pin(weight) for _ in range(16)]
+
+        assert len(maps.read_text().splitlines()) - before < len(copies)
+
+    @_needs_small_thp
+    def test_copy_ending_inside_a_huge_page_leaves_its_tail_to_base_pages(self, fake_cudart):
+        weight = torch.ones(_HUGE_PAGE + _HUGE_PAGE // 2, dtype=torch.uint8)
+
+        pinned = make_host_pinner(True, "torch").pin(weight)
+
+        assert "hg" in _vm_flags(pinned.data_ptr())
+        assert "hg" not in _vm_flags(pinned.data_ptr() + weight.numel() - 1)
+
+    def test_copy_keeps_strides(self, fake_cudart):
+        weight = torch.arange(64.0).reshape(8, 8).t()
+
+        pinned = make_host_pinner(True, "torch").pin(weight)
+
+        assert torch.equal(pinned, weight) and pinned.stride() == weight.stride()
+
+    @pytest.mark.parametrize(
+        ("make", "pinned_type"),
+        [
+            (lambda: _WeightParameter(torch.ones(4), requires_grad=False), torch.Tensor),
+            (lambda: torch.ones(4).as_subclass(_Marked), _Marked),
+        ],
+        ids=["parameter subclass", "plain subclass"],
+    )
+    def test_copy_has_the_type_pin_memory_would_return(self, fake_cudart, make, pinned_type):
+        weight = make()
+
+        pinned = make_host_pinner(True, "torch").pin(weight)
+
+        assert type(pinned) is pinned_type and torch.equal(pinned, weight)
+
+    def test_copy_is_unregistered_and_unmapped_when_its_last_tensor_dies(self, fake_cudart):
+        pinner = make_host_pinner(True, "torch")
+        pinned = pinner.pin(torch.ones(4096, dtype=torch.uint8))
+        start = pinned.data_ptr()
+        view = pinned[4:]
+
+        del pinned
+        pinner.release_all()
+        assert fake_cudart.unregister_calls == []
+        del view
+        assert fake_cudart.unregister_calls == [start]
+        assert not _is_mapped(start)
+
+    def test_copy_is_not_unregistered_at_interpreter_exit(self, fake_cudart, monkeypatch):
+        finalizers = []
+        finalize = host_pinning.weakref.finalize
+
+        def recording_finalize(*args):
+            finalizers.append(finalize(*args))
+            return finalizers[-1]
+
+        monkeypatch.setattr(host_pinning.weakref, "finalize", recording_finalize)
+
+        pinned = make_host_pinner(True, "torch").pin(torch.ones(16))
+
+        assert [f.atexit for f in finalizers] == [False]
+        del pinned
+
+    def test_failed_unregister_keeps_the_mapping(self, fake_cudart, monkeypatch):
+        monkeypatch.setattr(host_pinning, "_unregister_failed_mappings", [])
+        fake_cudart.fail_on_unregister = True
+        pinned = make_host_pinner(True, "torch").pin(torch.ones(4096, dtype=torch.uint8))
+        start = pinned.data_ptr()
+
+        del pinned
+
+        assert fake_cudart.unregister_calls == [start]
+        assert _is_mapped(start)
+
+    def test_failed_register_raises(self, fake_cudart):
+        fake_cudart.fail_on_register = True
+
+        with pytest.raises(RuntimeError, match="cudaHostRegister"):
+            make_host_pinner(True, "torch").pin(torch.ones(16))
+
+    def test_copies_fall_back_to_pytorchs_pinned_memory_once_cudart_is_unusable(
+        self, fake_cudart, fake_pinned_allocations, monkeypatch, caplog
+    ):
+        import logging
+
+        host_pinning._warn_copies_use_pytorch_pinned_memory.cache_clear()
+        pinner = make_host_pinner(True, "torch")
+        monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: None)
+
+        with caplog.at_level(logging.WARNING, logger=host_pinning.__name__):
+            copies = [pinner.pin(torch.ones(16)) for _ in range(2)]
+
+        assert fake_cudart.register_calls == [] and len(fake_pinned_allocations) == 2
+        assert all(torch.equal(c, torch.ones(16)) for c in copies)
+        assert len([r for r in caplog.records if "copies now come from PyTorch's pinned memory" in r.message]) == 1
+
+    def test_pinner_without_block_registry_copies_into_pytorchs_pinned_memory(
+        self, fake_cudart, fake_pinned_allocations
+    ):
+        HostPinner().pin(torch.ones(16))
+
+        assert fake_cudart.register_calls == []
+        assert len(fake_pinned_allocations) == 1
 
 
 class TestHostPinnerPlacement:
@@ -1208,6 +1348,18 @@ class TestHostPinnerPlacement:
 
         assert masks == [_GPU_LOCAL_CPUS]
         assert type(pinned) is pinned_type and torch.equal(pinned, weight)
+
+    def test_torch_mode_registered_copy_registers_on_gpu_local_cpus_and_copies_outside(
+        self, masks_at_register, fake_numa, monkeypatch
+    ):
+        copy_masks = []
+        copy = torch.Tensor.copy_
+        monkeypatch.setattr(torch.Tensor, "copy_", lambda dst, src: copy_masks.append(fake_numa.mask) or copy(dst, src))
+
+        make_host_pinner(True, "torch", device=_GPU).pin(torch.ones(64))
+
+        assert masks_at_register == [_GPU_LOCAL_CPUS]
+        assert copy_masks == [_ALL_CPUS]
 
     @pytest.mark.parametrize(
         ("make", "kind"),

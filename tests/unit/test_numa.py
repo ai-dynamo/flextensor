@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import mmap
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,38 @@ class TestWherePlacementApplies:
 
         assert _mask_inside(placement, fake_numa) == _ALL_CPUS
         assert not [record for record in caplog.records if record.levelno >= logging.INFO]
+
+
+class TestPciAddress:
+    """Where :func:`_numa._pci_address` finds a GPU's PCI address: PyTorch from 2.8 on, the driver's procfs before."""
+
+    @staticmethod
+    def _driver_gpu(proc: Path, address: str, uuid: str) -> None:
+        gpu = proc / "driver/nvidia/gpus" / address
+        gpu.mkdir(parents=True)
+        (gpu / "information").write_text(
+            f"Model: \t\t NVIDIA GPU\nGPU UUID: \t GPU-{uuid}\nBus Location: \t {address}\n"
+        )
+
+    def test_reads_the_address_pytorch_reports(self, monkeypatch, tmp_path):
+        props = types.SimpleNamespace(pci_domain_id=0, pci_bus_id=0x17, pci_device_id=0, uuid="unused")
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: props)
+
+        assert _numa._pci_address(_GPU, proc_root=tmp_path) == "0000:17:00.0"
+
+    def test_looks_the_uuid_up_in_the_drivers_procfs_before_pytorch_2_8(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: types.SimpleNamespace(uuid="b-2"))
+        self._driver_gpu(tmp_path, "0000:01:00.0", "a-1")
+        self._driver_gpu(tmp_path, "0000:9D:00.0", "b-2")
+
+        assert _numa._pci_address(_GPU, proc_root=tmp_path) == "0000:9d:00.0"
+
+    def test_none_when_the_driver_lists_no_such_gpu(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: types.SimpleNamespace(uuid="b-2"))
+        self._driver_gpu(tmp_path, "0000:01:00.0", "a-1")
+
+        assert _numa._pci_address(_GPU, proc_root=tmp_path) is None
+        assert _numa._pci_address(_GPU, proc_root=tmp_path / "no-procfs") is None
 
 
 class TestFirstTouch:

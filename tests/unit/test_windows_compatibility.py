@@ -31,7 +31,8 @@ def test_windows_import_and_allocation_without_posix_dependencies() -> None:
 
         os.environ.pop("DISABLE_BEARTYPE", None)
         sys.platform = "win32"
-        del mmap.MAP_PRIVATE, mmap.MAP_ANONYMOUS  # Windows' mmap has no anonymous mappings
+        for name in ("MAP_PRIVATE", "MAP_ANONYMOUS"):  # Windows' mmap has no anonymous mappings
+            vars(mmap).pop(name, None)
         sys.modules["posix_ipc"] = None
         sys.modules["fcntl"] = None
 

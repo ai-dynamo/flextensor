@@ -41,6 +41,11 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - **Breaking:** With `pinned_memory_mode="torch"`, `HostPinner.pin()` now raises `TypeError: pinned_memory_mode='torch'
   pins strided tensors only` for sparse tensors and subclasses with their own `__torch_dispatch__`. Pin such weights
   with `pin_memory()` before offloading. Quantized tensors, which never pinned, raise it too.
+- With `pinned_memory_mode="torch"` and a usable `cudart`, weights are copied into memory of their own, registered
+  with `cudaHostRegister`, instead of PyTorch's pinned allocator. The copies are rounded up to a page, no longer to a
+  power of two, neighbouring copies can share kernel memory mappings, and they land on the GPU-local NUMA node even
+  where PyTorch would have reused a cached pinned block. Each copy is unregistered when it is freed, not by
+  `release_all()`.
 - Place host blocks, SHM segments and CPU-ANS payloads on the GPU-local NUMA node on hosts with several NUMA nodes.
   A memory or CPU binding you set still wins, and a warning names remote host memory above 1% of pinned memory.
   Offload profiles saved on such hosts still load; re-create them to measure the new placement.
