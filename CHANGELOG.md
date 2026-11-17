@@ -30,12 +30,20 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - Add `keep_resident_weights=False` to include eligible first-trap and small weights in the managed block plan.
 - Add full-model prefetch with per-layer waits and an optional fill-stall budget, `max_stall_ms`. The budget must be
   finite and needs valid transfer estimates; use `None` to leave it unset.
+- Add `device=` to `make_host_pinner`, `HostPinner` and `FlexibleSharedMemory` to place pinned memory on that GPU's
+  GPU-local NUMA node, and `HostPinner.host_memory_by_node()` to report where it landed.
 
 ### Changed
 
 - **Breaking:** `pinned_memory_mode` now defaults to `"host_register"` (in-place pinning). Set it to `"torch"` or use
   `FT_PINNED_MEMORY_MODE=torch` for the previous behavior with raw-only offloading. Raw-only offloading warns and falls
   back if CUDA host registration is unusable; CPU-ANS requires working registration.
+- **Breaking:** With `pinned_memory_mode="torch"`, `HostPinner.pin()` now raises `TypeError: pinned_memory_mode='torch'
+  pins strided tensors only` for sparse tensors and subclasses with their own `__torch_dispatch__`. Pin such weights
+  with `pin_memory()` before offloading. Quantized tensors, which never pinned, raise it too.
+- Place host blocks, SHM segments and CPU-ANS payloads on the GPU-local NUMA node on hosts with several NUMA nodes.
+  A memory or CPU binding you set still wins, and a warning names remote host memory above 1% of pinned memory.
+  Offload profiles saved on such hosts still load; re-create them to measure the new placement.
 - CPU-ANS releases host memory block by block: a compressed block's raw copy is freed as soon as calibration keeps
   it, a state takeover frees each source as its block is built, and encoded payloads are written into their own
   page-aligned mapping and registered in place instead of being copied, so startup no longer keeps both a raw and

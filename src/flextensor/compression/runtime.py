@@ -352,6 +352,7 @@ class CpuAnsTransfer:
             pinned_memory=True,
             lock_class=block.lock_class,
             lock_acquire_timeout=max(5.0, size / (1 << 30)),
+            device=self.controller.host_pinner.device,
             _owner=block.shm_owner,
         )
         self.segments[label] = segment
@@ -653,6 +654,16 @@ class CpuAnsTransfer:
     @property
     def gpu_bytes(self) -> int:
         return self.decoder.gpu_bytes if self.decoder is not None else 0
+
+    def shm_host_ranges(self) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        """Return the address ranges of the SHM payload segments held here: created by this process, and attached."""
+        created: list[tuple[int, int]] = []
+        attached: list[tuple[int, int]] = []
+        for segment in self.segments.values():
+            if segment.block is not None and segment.block.size:
+                view = torch.frombuffer(segment.block.buf, dtype=torch.uint8)
+                (created if segment.shm_creator else attached).append((view.data_ptr(), view.data_ptr() + view.numel()))
+        return created, attached
 
     def synchronize(self) -> None:
         """Quiesce transfers before rollback or releasing controller-owned slots."""

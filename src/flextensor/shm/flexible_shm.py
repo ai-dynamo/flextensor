@@ -26,6 +26,7 @@ from typing import Any, ClassVar
 import torch
 from shared_memory_dict import SharedMemoryDict
 
+from flextensor import _numa
 from flextensor.host_pinning import HostPinRegistry
 from flextensor.shm.multiprocess_condition import SharedMultiString
 from flextensor.shm.sync_primitives import BaseLock, ProcessFileLock, SemaphoreLock
@@ -528,6 +529,7 @@ class FlexibleSharedMemory:
         pinned_memory: bool = False,
         lock_class: type[BaseLock] = ProcessFileLock,
         lock_acquire_timeout: float | None = LOCK_ACQUIRE_TIMEOUT,
+        device: torch.device | None = None,
         _creator_initializer: Callable[["FlexibleSharedMemory"], None] | None = None,
         _owner: "FlexibleSharedMemory | None" = None,
         _follower_initializer: Callable[["FlexibleSharedMemory", bool], None] | None = None,
@@ -543,6 +545,9 @@ class FlexibleSharedMemory:
             pinned_memory: If True, register memory with CUDA for faster transfers.
             lock_class: Lock class to use (default: ProcessFileLock).
             lock_acquire_timeout: Maximum seconds to wait for the main lock, or None to wait indefinitely.
+            device: GPU whose GPU-local NUMA node receives the segment's pages when this process creates and pins
+                it; ``None`` leaves them where they are first touched. A process that joins an existing segment
+                maps the creator's pages wherever they are.
             _creator_initializer: Internal callback invoked only by the process
                 that creates the main SHM block, while the setup lock is held.
             _owner: Internal coordination handle that owns this block's lifetime.
@@ -561,6 +566,7 @@ class FlexibleSharedMemory:
         self.pid = os.getpid()
         self.participant_id = _next_participant_id(self.pid)
         self.pinned_memory = pinned_memory
+        self.device = device
         self.shm: SharedMemory | None = None
         self._host_pin_registry: HostPinRegistry | None = None
         self._pinned_shm_view: torch.Tensor | None = None
@@ -855,7 +861,10 @@ class FlexibleSharedMemory:
         registry = HostPinRegistry()
         pinned_view = torch.frombuffer(self.shm.buf, dtype=torch.uint8)
         try:
-            registry.pin_in_place(pinned_view)
+            # Registration touches every page of a new segment first, which places it; a follower's pages are
+            # already resident wherever the creator placed them.
+            with _numa.HostPlacement(self.device if self.shm_creator else None).first_touch():
+                registry.pin_in_place(pinned_view)
         except Exception as exc:
             # Strip the traceback so constructor rollback can close the SHM
             # mapping without this frame retaining its exported buffer.

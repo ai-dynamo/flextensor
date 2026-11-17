@@ -25,7 +25,7 @@ def _manager(
     monkeypatch: pytest.MonkeyPatch, *, accounting: bool, enabled: bool = True, fraction: float | None = 0.35
 ) -> TensorManager:
     monkeypatch.setattr(torch.cuda, "Event", Mock())
-    monkeypatch.setattr("flextensor.tensor_manager.make_host_pinner", lambda *_: HostPinner(HostPinRegistry()))
+    monkeypatch.setattr("flextensor.tensor_manager.make_host_pinner", lambda *_, **__: HostPinner(HostPinRegistry()))
     return TensorManager(
         "cuda:0",
         NthLayerStrategy(1),
@@ -174,7 +174,7 @@ def test_manager_forwards_policy_and_rejects_live_changes(
     monkeypatch: pytest.MonkeyPatch, accounting: bool, enabled: bool
 ) -> None:
     monkeypatch.setattr(torch.cuda, "Event", Mock())
-    monkeypatch.setattr("flextensor.tensor_manager.make_host_pinner", lambda *_: HostPinner(HostPinRegistry()))
+    monkeypatch.setattr("flextensor.tensor_manager.make_host_pinner", lambda *_, **__: HostPinner(HostPinRegistry()))
     config = OffloadConfig(
         cpu_ans_enabled=enabled, pinned_memory_mode="host_register", ans_memory_accounting=accounting
     )

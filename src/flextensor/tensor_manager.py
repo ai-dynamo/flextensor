@@ -13,6 +13,7 @@ import psutil
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from flextensor import _numa
 from flextensor._logging import ensure_diagnostics_visible, get_diagnostics_logger
 from flextensor.allocation_block import AllocationBlock
 from flextensor.benchmark_tensor_mode import BenchmarkReplace, NoOpBenchmark, TensorBenchmarkMode
@@ -430,7 +431,7 @@ class TensorManager:
         self.cpu_ans_verify_plan = cpu_ans_verify_plan
         self._reset_ans_planning()
         self._ans_replan_available = False
-        self.host_pinner: HostPinner = make_host_pinner(pinned_memory, pinned_memory_mode)
+        self.host_pinner: HostPinner = make_host_pinner(pinned_memory, pinned_memory_mode, device=self.device_gpu)
         if cpu_ans_enabled and self.host_pinner.registry is None:
             raise RuntimeError(
                 "CPU-ANS requires pinned_memory_mode='host_register', but CUDA host registration is unavailable; "
@@ -1232,6 +1233,19 @@ class TensorManager:
         else:
             msg = f"Unknown loader type: {self.loader_type}"
             raise ValueError(msg)
+        self._log_host_memory_placement()
+
+    def _log_host_memory_placement(self) -> None:
+        """Log where the inference loader's pinned host memory landed relative to the GPU-local NUMA node."""
+        placement = _numa.HostPlacement(self.device_gpu if self.pinned_memory else None)
+        if not placement.applies:
+            return
+        loader = self._runtime_preallocated_loader()
+        controller = loader.allocation_controller if loader is not None else None
+        created, attached = (
+            controller.shm_host_ranges() if isinstance(controller, AllocationBlockController) else ([], [])
+        )
+        placement.report(self.host_pinner.host_memory_by_node(), created=created, attached=attached)
 
     def _runtime_preallocated_loader(self) -> PreallocatedLoader | None:
         loader = self.tensor_layer_loader

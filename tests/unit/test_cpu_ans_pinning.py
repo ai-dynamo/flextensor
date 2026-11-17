@@ -18,6 +18,7 @@ import pytest
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from flextensor import _numa
 from flextensor.compression import binding, codec, runtime
 from flextensor.compression.binding import ByteRange
 from flextensor.compression.codec import AnsMetadata, Decoder, EncodedBlock, pinned_allocation_bytes
@@ -144,7 +145,7 @@ def test_partial_pin_failure_remains_owned_for_cleanup(transfer: CpuAnsTransfer,
 
 
 def test_registration_becoming_unavailable_never_uses_torch_fallback(
-    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch
+    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch, fake_pinned_allocations: list[torch.Tensor]
 ) -> None:
     monkeypatch.setattr("flextensor.host_pinning._probe_cudart", lambda: None)
     monkeypatch.setattr(
@@ -155,6 +156,7 @@ def test_registration_becoming_unavailable_never_uses_torch_fallback(
     with pytest.raises(RuntimeError, match="injected unavailable"):
         _payload(transfer, "a", 17)
     torch_pin.assert_not_called()
+    assert not fake_pinned_allocations
     assert "a" in transfer._private_payloads
     transfer.close()
     assert not transfer._private_payloads
@@ -497,7 +499,7 @@ def test_accounting_two_cycles_preserve_selection_and_reporting(
 ) -> None:
     caplog.set_level(logging.INFO, logger=runtime.__name__)
     controller = budget_controller
-    monkeypatch.setattr("flextensor.tensor_manager.make_host_pinner", lambda *_: controller.host_pinner)
+    monkeypatch.setattr("flextensor.tensor_manager.make_host_pinner", lambda *_, **__: controller.host_pinner)
     monkeypatch.setattr(torch.cuda, "Event", Mock())
     manager = TensorManager(
         "cuda:0",
@@ -1141,3 +1143,64 @@ def test_restore_is_cpu_under_non_cpu_default(monkeypatch: pytest.MonkeyPatch) -
         restored = decoder.restore("a", admit)
     assert restored.device.type == "cpu" and codec.byte_equal(restored, output)
     admit.assert_called_once_with(32)
+
+
+def _record_fault_in(
+    monkeypatch: pytest.MonkeyPatch, watched: torch.Tensor | None = None
+) -> list[tuple[int, int, bool]]:
+    """Record each ``HostPlacement.fault_in`` range, and whether ``watched`` was still unwritten at that point."""
+    calls: list[tuple[int, int, bool]] = []
+    fault_in = _numa.HostPlacement.fault_in
+
+    def recording_fault_in(placement: _numa.HostPlacement, start: int, end: int) -> None:
+        calls.append((start, end, watched is None or not bool(watched.any())))
+        fault_in(placement, start, end)
+
+    monkeypatch.setattr(_numa.HostPlacement, "fault_in", recording_fault_in)
+    return calls
+
+
+def test_payload_batches_are_placed_before_the_parallel_copy(monkeypatch: pytest.MonkeyPatch, fake_numa) -> None:
+    """The batch copy runs on PyTorch's intra-op threads, so the payload pages are placed first."""
+    written = torch.zeros(3 * mmap.PAGESIZE, dtype=torch.uint8)
+    calls = _record_fault_in(monkeypatch, watched=written)
+    data = torch.arange(1, 101, dtype=torch.uint8).repeat(20)
+
+    codec._write_placed(written, 5, data, _numa.HostPlacement(torch.device("cuda", 0)))
+
+    assert calls == [(written.data_ptr() + 5, written.data_ptr() + 5 + data.numel(), True)]
+    assert torch.equal(written[5 : 5 + data.numel()], data)
+
+
+def test_restored_raw_bytes_are_placed_before_the_copy(monkeypatch: pytest.MonkeyPatch, fake_numa) -> None:
+    calls = _record_fault_in(monkeypatch)
+    decoder = Decoder.__new__(Decoder)
+    output = torch.arange(32, dtype=torch.uint8, device="cpu")
+    block = EncodedBlock(torch.empty(17, dtype=torch.uint8, device="cpu"), AnsMetadata(32, 17, (ByteRange(0, 17),), 1))
+    decoder.targets = {"a": (block, output)}
+    decoder.stream = SimpleNamespace(device=torch.device("cuda", 0), wait_stream=Mock())
+    decoder.buffers = [torch.zeros(1, dtype=torch.int32, device="cpu")]
+    monkeypatch.setattr(torch.cuda, "device", lambda *_args: nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", lambda *_args: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(decoder, "enqueue", Mock())
+    monkeypatch.setattr(decoder, "check", Mock())
+
+    restored = decoder.restore("a", Mock())
+
+    assert calls == [(restored.data_ptr(), restored.data_ptr() + 32, True)]
+    assert codec.byte_equal(restored, output)
+
+
+def test_shm_payload_ranges_split_by_which_process_created_the_segment() -> None:
+    transfer = CpuAnsTransfer.__new__(CpuAnsTransfer)
+    own, shared = bytearray(64), bytearray(32)
+    transfer.segments = {
+        "own": SimpleNamespace(block=SimpleNamespace(buf=memoryview(own), size=len(own)), shm_creator=True),
+        "shared": SimpleNamespace(block=SimpleNamespace(buf=memoryview(shared), size=len(shared)), shm_creator=False),
+        "closed": SimpleNamespace(block=None, shm_creator=True),
+    }
+    own_start = torch.frombuffer(own, dtype=torch.uint8).data_ptr()
+    shared_start = torch.frombuffer(shared, dtype=torch.uint8).data_ptr()
+
+    assert transfer.shm_host_ranges() == ([(own_start, own_start + 64)], [(shared_start, shared_start + 32)])

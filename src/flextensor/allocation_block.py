@@ -166,6 +166,7 @@ class AllocationBlock:
                 pinned_memory=pin_memory,
                 lock_class=self.lock_class,
                 lock_acquire_timeout=lock_acquire_timeout,
+                device=self.host_pinner.device,
                 _owner=self.shm_owner,
             )
             self.is_memory_creator = self.shm_block.shm_creator

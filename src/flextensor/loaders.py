@@ -1616,6 +1616,24 @@ class AllocationBlockController:
         self.label_to_tensor_views_map = {}
         self.tensor_id_to_view_map = {}
 
+    def shm_host_ranges(self) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        """Return the address ranges of this controller's SHM host memory: segments this process created, and segments
+        it attached to, which sit wherever the process that created them placed them.
+
+        SHM host blocks and CPU-ANS SHM payloads are registered by their segments, not by ``host_pinner``.
+        """
+        created: list[tuple[int, int]] = []
+        attached: list[tuple[int, int]] = []
+        for block in self.block_map_cpu.values():
+            if block.shm_block is not None and block.block is not None and block.block.device.type == "cpu":
+                ranges = created if block.is_memory_creator else attached
+                ranges.append((block.block.data_ptr(), block.block.data_ptr() + block.block.numel()))
+        if self.ans_transfer is not None:
+            ans_created, ans_attached = self.ans_transfer.shm_host_ranges()
+            created += ans_created
+            attached += ans_attached
+        return created, attached
+
     def get_gpu_memory_bytes(self) -> int:
         """Get total GPU memory used by transfer blocks.
 

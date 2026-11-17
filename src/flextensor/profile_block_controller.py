@@ -120,7 +120,7 @@ class ProfileBlockController:
         self.device_gpu = device_gpu
         self.tensors_map = tensors_map
         # Own pinner/registry so shutdown() can release profile pins without touching the manager's inference registry.
-        self._pinner: HostPinner = make_host_pinner(pinned_memory, pinned_memory_mode)
+        self._pinner: HostPinner = make_host_pinner(pinned_memory, pinned_memory_mode, device=device_gpu)
 
         # Snapshot ``.data`` for every managed tensor. Once the profile model
         # is patched its ``param.data`` points at our GPU view, so ``enter()``

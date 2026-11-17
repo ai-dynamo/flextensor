@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise package imports and non-SHM allocation without POSIX dependencies."""
+"""Exercise package imports and non-SHM allocation, pinned too, without POSIX dependencies."""
 
 import subprocess  # noqa: S404 - isolated platform simulation
 import sys
@@ -27,8 +27,11 @@ def test_windows_import_and_allocation_without_posix_dependencies() -> None:
         import torch
         import yaml
 
+        import mmap
+
         os.environ.pop("DISABLE_BEARTYPE", None)
         sys.platform = "win32"
+        del mmap.MAP_PRIVATE, mmap.MAP_ANONYMOUS  # Windows' mmap has no anonymous mappings
         sys.modules["posix_ipc"] = None
         sys.modules["fcntl"] = None
 
@@ -46,6 +49,22 @@ def test_windows_import_and_allocation_without_posix_dependencies() -> None:
         assert len(views) == 1
         assert torch.equal(views[0], source)
         block.release()
+
+        from flextensor import host_pinning
+
+        class Cudart:
+            def cudaHostRegister(self, ptr, size, flags):
+                return 0
+
+            def cudaHostUnregister(self, ptr):
+                return 0
+
+        host_pinning._probe_cudart = Cudart
+        pinner = host_pinning.HostPinner(host_pinning.HostPinRegistry())
+        pinned_block = pinner.allocate(4096, zeroed=True)
+        assert pinned_block.numel() == 4096 and int(pinned_block.count_nonzero()) == 0
+        assert pinner.is_pinned(pinned_block)
+        pinner.release_all()
 
         message = "SHM.*not supported on Windows"
         with pytest.raises(ValueError, match=message):

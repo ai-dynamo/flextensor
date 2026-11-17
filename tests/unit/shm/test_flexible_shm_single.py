@@ -8,6 +8,7 @@ import time
 from unittest import mock
 
 import pytest
+import torch
 
 from flextensor.shm import FlexibleSharedMemory, ProcessFileLock, SemaphoreLock
 from flextensor.shm.flexible_shm import KeepAlive, _unlink_untracked_shm
@@ -271,6 +272,27 @@ class TestFlexibleSharedMemorySingle:
 
         fsm.close()
         release.assert_called_once_with()
+
+    def test_only_the_pinned_creator_registers_on_gpu_local_cpus(self, monkeypatch, fake_numa):
+        """Registration touches every page of a new segment first, so the creator runs it on the GPU's node."""
+        masks = []
+        monkeypatch.setattr(
+            "flextensor.shm.flexible_shm.HostPinRegistry.pin_in_place",
+            lambda _registry, _view: masks.append(fake_numa.mask),
+        )
+
+        creator = FlexibleSharedMemory(
+            name=self.test_name, shm_size=self.test_size, pinned_memory=True, device=torch.device("cuda", 0)
+        )
+        follower = FlexibleSharedMemory(
+            name=self.test_name, shm_size=0, pinned_memory=True, device=torch.device("cuda", 0)
+        )
+        follower.close()
+        creator.close()
+
+        # The follower registers pages the creator already placed, so it leaves the mask alone.
+        assert masks == [frozenset(range(4, 8)), frozenset(range(8))]
+        assert fake_numa.mask == frozenset(range(8))
 
     def test_creator_initializer_runs_only_for_creator(self):
         """Followers attach only after the creator has initialized its mapping."""

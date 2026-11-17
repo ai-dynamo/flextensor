@@ -351,7 +351,10 @@ In both pinning modes, a host block of one huge page or more starts on a
 huge-page boundary, uses transparent huge pages, and is registered in place with
 `cudaHostRegister`, which speeds up host-to-device copies on many hosts, most
 where the IOMMU translates DMA addresses. With SHM, host blocks live in the
-shared segment instead.
+shared segment instead. Host blocks land on the
+[GPU-local NUMA node](#gpu-local-numa-node) of the GPU they are copied to,
+unless the process binds its memory or CPUs elsewhere; a shared SHM segment
+lands on the GPU-local NUMA node of the process that creates it.
 
 ### CPU-ANS
 
@@ -376,6 +379,21 @@ Page-locked CPU memory that enables asynchronous, non-blocking CPU-to-GPU
 transfers via DMA (Direct Memory Access). Controlled by
 `OffloadConfig.pinned_memory`; `OffloadConfig.pinned_memory_mode` chooses how
 the memory is pinned.
+
+### GPU-Local NUMA Node
+
+The host NUMA node nearest a GPU, as the GPU's PCI device reports it. Copies
+between the GPU and [pinned memory](#pinned-memory) on this node run fastest.
+On hosts that expose GPU memory as NUMA nodes, such as Grace-based systems,
+those nodes are never a GPU-local NUMA node. Write "NUMA node", not "node",
+which also means a machine in multi-node serving.
+
+### Remote Host Memory
+
+[Pinned memory](#pinned-memory) on any NUMA node other than the
+[GPU-local NUMA node](#gpu-local-numa-node) of the GPU that copies it. Copies
+to and from remote host memory cross the link between NUMA nodes and run
+slower.
 
 ---
 

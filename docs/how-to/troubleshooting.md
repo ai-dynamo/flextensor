@@ -489,6 +489,55 @@ Low overhead depends on the CPU-to-GPU interconnect bandwidth being sufficient t
 
 ---
 
+## Fix Slow Copies on Multi-Socket Hosts
+
+**Problem**: On a host with more than one NUMA node, such as a dual-socket server or a GB200 system, FlexTensor warns that pinned host memory is remote host memory, or offloaded inference runs much slower on some GPUs than on others.
+
+### Why this happens
+
+Each GPU sits nearest one host NUMA node, its [GPU-local NUMA node](../glossary.md#gpu-local-numa-node). Copies between the GPU and [remote host memory](../glossary.md#remote-host-memory) cross the link between NUMA nodes. On GB200, host-to-device copies from remote host memory run at about 126 GB/s instead of 211 GB/s, and decode with offloaded weights runs about 40% slower.
+
+Linux places each page on the NUMA node of the CPU that touches it first. Neither `cudaHostRegister` nor `cudaHostAlloc`, which backs `torch.Tensor.pin_memory()`, moves pages to the GPU's node: in the [CUDA driver API](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__VA.html), host memory goes to a specific NUMA node only when a program asks for one with `CU_MEM_LOCATION_TYPE_HOST_NUMA`. Both values of `pinned_memory_mode` are affected.
+
+So FlexTensor places the host memory it allocates and pins on the GPU-local NUMA node: while it touches the pages first, it runs the calling thread on that node's CPUs. These cases keep their placement:
+
+- A binding you set yourself takes precedence: a memory policy such as `numactl --membind` or `numactl --interleave`, or a CPU mask without the node's CPUs, such as `taskset`, `numactl --cpunodebind`, or a container cpuset.
+- Memory that is already resident stays where it is, such as weights your code loaded and FlexTensor pins in place.
+- A shared SHM segment is one copy, on the GPU-local NUMA node of the process that creates it.
+- When the GPU-local NUMA node runs out of free memory, pages land on another node.
+
+### Step 1: Check where pinned host memory landed
+
+On a host with more than one NUMA node, FlexTensor logs one line for each GPU when it sets up inference:
+
+```text
+Pinned host memory for cuda:0: 18.1 GiB on NUMA node 0; its GPU-local NUMA node is 0.
+```
+
+When more than 1% of it is remote host memory, the line is a warning that names the GPU-local NUMA node and the fix:
+
+```text
+Pinned host memory for cuda:2 is 100% remote host memory (18.1 GiB on NUMA node 0); its GPU-local NUMA node is 1, ...
+```
+
+The line counts host blocks, SHM segments this process created, and memory pinned in place. SHM segments that another process created sit where that process placed them, so they get a separate INFO line. With `pinned_memory_mode="torch"`, it does not count weights copied into PyTorch's pinned memory. FlexTensor places those copies when PyTorch allocates new pinned memory for them; a block that PyTorch's pinned cache reuses keeps the NUMA node it was first allocated on. `numastat` shows where they are.
+
+To check a running process yourself, run `numastat -p <pid>`. To see each GPU's NUMA node, run `nvidia-smi topo -m` and read the NUMA Affinity column.
+
+### Step 2: Run each process on its GPU's NUMA node
+
+Bind each process to its GPU-local NUMA node. This fixes both a binding to another node and, without any binding, weights that your code loaded on another node's CPUs before FlexTensor pinned them in place:
+
+- For vLLM 0.20 or later, start the server with `vllm serve <model> --numa-bind`.
+- For other servers and scripts, run one process per GPU under `numactl --cpunodebind=<node> <command>`.
+- In a container whose seccomp profile blocks memory-policy calls, such as Docker's default profile without `--cap-add SYS_NICE`, `numactl` can fail. Run `taskset -c <cpus> <command>` instead, with the node's CPU list from `/sys/devices/system/node/node<node>/cpulist`; the warning prints that list.
+
+### Step 3: Free memory on the GPU-local NUMA node
+
+If the warning remains while the process runs on the GPU-local NUMA node's CPUs, that node is short of free memory. Run `numactl --hardware` to see free memory per node, and stop other processes that hold memory on that node.
+
+---
+
 ## Fix Unexpected Behavior After Modifying a Patched Model
 
 **Problem**: You added, removed, or replaced a module in your model after calling `offload()`, and the new module is not being offloaded, or you observe incorrect behavior such as device mismatch errors or missing tensor coverage.

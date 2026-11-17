@@ -5,11 +5,12 @@
 
 import gc
 import logging
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from flextensor import host_pinning
+from flextensor import _numa, host_pinning
 from flextensor._logging import (
     _BRIDGE_MARKER,
     _DEGRADED_NOTIFIED_MARKER,
@@ -83,6 +84,84 @@ def mock_cuda_device_properties():
     fake_props.name = "Mock GPU"
     with patch("flextensor.utils.torch.cuda.get_device_properties", return_value=fake_props):
         yield
+
+
+@pytest.fixture(autouse=True)
+def no_numa_topology(monkeypatch):
+    """Hide the runner's NUMA topology, so no unit test places host memory unless it installs ``fake_numa``."""
+    missing = Path("/nonexistent-numa-root")
+    monkeypatch.setattr(_numa, "NUMA_HOST", _numa.NumaHost(sys_root=missing, proc_root=missing))
+
+
+class FakeNuma:
+    """A host with NUMA nodes 0 (CPUs 0-3) and 1 (CPUs 4-7), node 2 of GPU memory only, and every GPU on node 1.
+
+    The calling thread starts on all eight CPUs; :attr:`mask` follows every accepted ``set_affinity`` call.
+    :meth:`map_pages` adds a mapping to the fake ``/proc/self/maps`` and ``/proc/self/numa_maps``.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.mask: frozenset[int] = frozenset(range(8))
+        self.accept_affinity = True
+        sys_root, self._proc = root / "sys", root / "proc"
+        for node, cpulist in {0: "0-3", 1: "4-7", 2: ""}.items():
+            (sys_root / f"devices/system/node/node{node}").mkdir(parents=True)
+            (sys_root / f"devices/system/node/node{node}/cpulist").write_text(f"{cpulist}\n")
+        (sys_root / "bus/pci/devices/0000:01:00.0").mkdir(parents=True)
+        (sys_root / "bus/pci/devices/0000:01:00.0/numa_node").write_text("1\n")
+        (self._proc / "self").mkdir(parents=True)
+        (self._proc / "self/maps").write_text("")
+        (self._proc / "self/numa_maps").write_text("")
+        self.host = _numa.NumaHost(
+            sys_root=sys_root,
+            proc_root=self._proc,
+            pci_address=lambda _device: "0000:01:00.0",
+            affinity=lambda: self.mask,
+            set_affinity=self._set_affinity,
+        )
+
+    def _set_affinity(self, cpus: frozenset[int]) -> bool:
+        if self.accept_affinity:
+            self.mask = cpus
+        return self.accept_affinity
+
+    def map_pages(self, start: int, end: int, pages_by_node: dict[int, int], *, page_kib: int = 4) -> None:
+        counts = " ".join(f"N{node}={pages}" for node, pages in pages_by_node.items())
+        with (self._proc / "self/maps").open("a") as maps:
+            maps.write(f"{start:x}-{end:x} rw-p 00000000 00:00 0\n")
+        with (self._proc / "self/numa_maps").open("a") as numa_maps:
+            numa_maps.write(
+                f"{start:x} default anon={sum(pages_by_node.values())} {counts} kernelpagesize_kB={page_kib}\n"
+            )
+
+
+@pytest.fixture
+def fake_numa(monkeypatch, tmp_path) -> FakeNuma:
+    """Install :class:`FakeNuma` as the host NUMA topology."""
+    fake = FakeNuma(tmp_path)
+    monkeypatch.setattr(_numa, "NUMA_HOST", fake.host)
+    return fake
+
+
+@pytest.fixture
+def fake_pinned_allocations(monkeypatch) -> list:
+    """Serve PyTorch pinned allocations (``pin_memory=True``) from ordinary memory and record each one.
+
+    Torch-mode pinning allocates its pinned copy with ``torch.empty_strided``; this lets tests of it run without CUDA.
+    """
+    import torch
+
+    made: list[torch.Tensor] = []
+    empty_strided = torch.empty_strided
+
+    def fake_empty_strided(*args, pin_memory: bool = False, **kwargs):
+        tensor = empty_strided(*args, **kwargs)
+        if pin_memory:
+            made.append(tensor)
+        return tensor
+
+    monkeypatch.setattr(torch, "empty_strided", fake_empty_strided)
+    return made
 
 
 class _RegisteringCudart:

@@ -12,6 +12,7 @@
 *[external caller]: Code outside the root model's forward pass that runs modules of the root model, such as a speculative-decoding draft model.
 *[forward patching]: The mechanism where offload() replaces a module's forward method with a wrapper that manages weight transfers. Also called "auto trap."
 *[gap trap]: A trap whose module contains no offloadable weights. Gap traps extend the transfer window for neighboring traps.
+*[GPU-local NUMA node]: The host NUMA node nearest a GPU, as its PCI device reports it; never a NUMA node backed by GPU memory.
 *[host block]: A pinned CPU memory region that packs offloaded weights for copying to a memory block.
 *[in-place module extension]: Preparing caller modules without copying their structure; getter paths temporarily change their classes while preserving module identity.
 *[include pattern]: A glob-style string in OffloadConfig.include_patterns that selects which modules or parameters to include for offloading.
@@ -29,6 +30,7 @@
 *[plain tensor attribute]: A tensor stored directly on a module without registration as a parameter or buffer, such as module.scale.
 *[profiling phase]: Second active phase — measures per-trap execution timing using CUDA events across profiling_iters iterations. "Profiling" is the process; the offload profile is the artifact.
 *[release strategy]: Algorithm that decides when to free GPU memory after a trap finishes executing its module.
+*[remote host memory]: Pinned memory on a NUMA node other than the GPU-local NUMA node of the GPU that copies it; copies run slower.
 *[root model]: The nn.Module that FlexTensor offloads; in vLLM speculative decoding, the target model.
 *[shared module]: A root-model module that an external caller also runs, such as the target model's embedding and LM head in speculative decoding.
 *[source weights]: Original weight values available for a one-shot strategy replan: retained CPU copies on the raw path, or reconstructible canonical backing on the CPU-ANS path.

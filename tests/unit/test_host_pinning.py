@@ -5,14 +5,17 @@
 
 from __future__ import annotations
 
+import mmap
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from torch.testing._internal.two_tensor import TwoTensor
 
-from flextensor import host_pinning
+from flextensor import _numa, host_pinning
 from flextensor.host_pinning import HostPinner, HostPinRegistry, NoOpHostPinner, make_host_pinner
 
 
@@ -791,42 +794,39 @@ class TestHostPinner:
         pinner = HostPinner(registry)
         assert pinner.registry is registry
 
-    def test_pin_torch_mode_calls_pin_memory(self):
-        # No real CUDA needed: we mock the tensor's pin_memory.
-        pinner = HostPinner()
-        tensor = MagicMock(spec=torch.Tensor)
-        tensor.device = torch.device("cpu")
-        tensor.is_meta = False
-        tensor.numel.return_value = 16
-        tensor.is_pinned.return_value = False
-        pinned = MagicMock(spec=torch.Tensor)
-        tensor.pin_memory.return_value = pinned
+    def test_pin_torch_mode_copies_into_pinned_memory(self, monkeypatch):
+        # No real CUDA needed: the pinned allocation is recorded and served from pageable memory.
+        requested = []
+        empty_strided = torch.empty_strided
 
-        result = pinner.pin(tensor)
+        def recording_empty_strided(*args, pin_memory=False, **kwargs):
+            requested.append(pin_memory)
+            return empty_strided(*args, **kwargs)
 
-        tensor.pin_memory.assert_called_once_with()
-        assert result is pinned
+        monkeypatch.setattr(torch, "empty_strided", recording_empty_strided)
+        tensor = torch.arange(16.0)
 
-    def test_pin_torch_mode_raises_on_pin_memory_failure(self, monkeypatch):
-        """torch-mode :meth:`pin` must raise on ``tensor.pin_memory()``
-        failure (e.g. RLIMIT_MEMLOCK exhaustion) so callers that need
+        result = HostPinner().pin(tensor)
+
+        assert requested == [True]
+        assert result is not tensor and torch.equal(result, tensor)
+
+    def test_pin_torch_mode_raises_on_pinned_allocation_failure(self, monkeypatch):
+        """torch-mode :meth:`pin` must raise when the pinned allocation
+        fails (e.g. RLIMIT_MEMLOCK exhaustion) so callers that need
         strict semantics — like :class:`BenchmarkReplace`, which would
         otherwise record pageable transfer times into
         ``TensorStatistics.load_time_ms`` — can abort instead of
         contaminating downstream strategy data. Best-effort callers
         should use :meth:`try_pin`."""
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
 
-        pinner = HostPinner()
-        tensor = MagicMock(spec=torch.Tensor)
-        tensor.device = torch.device("cpu")
-        tensor.is_meta = False
-        tensor.numel.return_value = 16
-        tensor.is_pinned.return_value = False
-        tensor.pin_memory.side_effect = RuntimeError("CUDA error: out of memory")
+        def failing_empty_strided(*args, **kwargs):
+            raise RuntimeError("CUDA error: out of memory")
+
+        monkeypatch.setattr(torch, "empty_strided", failing_empty_strided)
 
         with pytest.raises(RuntimeError, match="out of memory"):
-            pinner.pin(tensor)
+            HostPinner().pin(torch.arange(16.0))
 
     def test_pin_host_register_mode_uses_registry_in_place(self, fake_cudart):
         registry = HostPinRegistry()
@@ -1023,15 +1023,14 @@ class TestHostPinnerAllocate:
     @pytest.mark.parametrize("mode", ["torch", "host_register", "disabled"])
     @pytest.mark.parametrize("zeroed", [False, True])
     def test_small_block_ignores_non_cpu_default_device(
-        self, fake_cudart: _FakeCudart, monkeypatch: pytest.MonkeyPatch, mode: str, zeroed: bool
+        self, fake_cudart: _FakeCudart, fake_pinned_allocations: list[torch.Tensor], mode: str, zeroed: bool
     ) -> None:
         pinner = {
             "torch": HostPinner(),
             "host_register": HostPinner(HostPinRegistry()),
             "disabled": NoOpHostPinner(),
         }[mode]
-        copied: list[torch.Tensor] = []
-        monkeypatch.setattr(torch.Tensor, "pin_memory", lambda tensor: copied.append(tensor) or tensor.clone())
+        copied = fake_pinned_allocations
         try:
             with torch.device("meta"):
                 block = pinner.allocate(4096, zeroed=zeroed)
@@ -1048,17 +1047,19 @@ class TestHostPinnerAllocate:
             pinner.release_all()
         assert not fake_cudart.registered
 
-    def test_torch_mode_pins_with_pin_memory(self, monkeypatch):
-        pinned = torch.zeros(_HUGE_PAGE or 4096, dtype=torch.uint8)
-        monkeypatch.setattr(torch.Tensor, "pin_memory", lambda _self: pinned)
+    def test_torch_mode_pins_a_zeroed_copy(self, fake_pinned_allocations):
+        nbytes = _HUGE_PAGE or 4096
 
-        assert HostPinner().allocate(pinned.numel(), zeroed=True) is pinned
+        block = HostPinner().allocate(nbytes, zeroed=True)
+
+        assert fake_pinned_allocations == [block]
+        assert block.numel() == nbytes and int(block.count_nonzero()) == 0
 
     @_needs_thp
-    def test_torch_mode_registers_huge_page_blocks_but_copies_pinned_weights(self, fake_cudart, monkeypatch):
+    def test_torch_mode_registers_huge_page_blocks_but_copies_pinned_weights(
+        self, fake_cudart, fake_pinned_allocations
+    ):
         pinner = make_host_pinner(True, "torch")
-        copies = []
-        monkeypatch.setattr(torch.Tensor, "pin_memory", lambda t: copies.append(t) or t.clone())
 
         block = pinner.allocate(2 * _HUGE_PAGE)
         weight = torch.ones(16)
@@ -1068,8 +1069,9 @@ class TestHostPinnerAllocate:
         assert block.data_ptr() % _HUGE_PAGE == 0
         assert fake_cudart.register_calls == [(block.data_ptr(), 2 * _HUGE_PAGE, 1)]
         assert pinner.is_pinned(block)
-        assert copies == [weight]
+        assert fake_pinned_allocations == [pinned_weight]
         assert pinned_weight is not weight
+        assert torch.equal(pinned_weight, weight)
         pinner.release_all()
         assert fake_cudart.unregister_calls == [block.data_ptr()]
 
@@ -1084,13 +1086,13 @@ class TestHostPinnerAllocate:
         assert fake_cudart.registered == {kept.data_ptr()}
         assert not pinner.is_pinned(dropped)
 
-    def test_torch_mode_without_cudart_pins_blocks_by_copy(self, monkeypatch):
+    def test_torch_mode_without_cudart_pins_blocks_by_copy(self, monkeypatch, fake_pinned_allocations):
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: None)
-        pinned = torch.zeros(_HUGE_PAGE or 4096, dtype=torch.uint8)
-        monkeypatch.setattr(torch.Tensor, "pin_memory", lambda _self: pinned)
 
-        assert make_host_pinner(True, "torch").allocate(pinned.numel()) is pinned
+        block = make_host_pinner(True, "torch").allocate(_HUGE_PAGE or 4096)
+
+        assert fake_pinned_allocations == [block]
 
     def test_noop_pinner_returns_unpinned_zeroed_block(self, fake_cudart):
         block = NoOpHostPinner().allocate(4096, zeroed=True)
@@ -1098,6 +1100,165 @@ class TestHostPinnerAllocate:
         assert block.numel() == 4096
         assert int(block.count_nonzero()) == 0
         assert fake_cudart.register_calls == []
+
+    @pytest.mark.parametrize("mode", ["torch", "host_register"])
+    def test_small_block_gets_its_own_zeroed_mapping(self, fake_cudart, mode):
+        pinner = make_host_pinner(True, mode)
+        nbytes = 3 * mmap.PAGESIZE + 7
+
+        block = pinner.allocate(nbytes)
+        start = block.data_ptr()
+
+        assert start % mmap.PAGESIZE == 0
+        assert fake_cudart.register_calls == [(start, nbytes, 1)]
+        assert int(block.count_nonzero()) == 0
+        del block
+        pinner.release_all()
+        assert not _is_mapped(start)
+
+
+_GPU = torch.device("cuda", 0)
+_ALL_CPUS = frozenset(range(8))
+_GPU_LOCAL_CPUS = frozenset(range(4, 8))
+
+
+class _WeightParameter(torch.nn.Parameter):
+    """A ``Parameter`` subclass such as vLLM's ``ModelWeightParameter``."""
+
+
+class _Marked(torch.Tensor):
+    """A tensor subclass that keeps PyTorch's default ``__torch_function__`` and dispatch."""
+
+
+class TestHostPinnerPlacement:
+    """Host memory that a :class:`HostPinner` touches first lands on the GPU-local NUMA node of its device."""
+
+    @pytest.fixture
+    def masks_at_register(self, fake_cudart, fake_numa, monkeypatch) -> list[frozenset[int]]:
+        """The calling thread's CPU mask at each ``cudaHostRegister``, which touches every page first."""
+        masks: list[frozenset[int]] = []
+        register = fake_cudart.cudaHostRegister
+
+        def recording_register(ptr, size, flags):
+            masks.append(fake_numa.mask)
+            return register(ptr, size, flags)
+
+        monkeypatch.setattr(fake_cudart, "cudaHostRegister", recording_register)
+        return masks
+
+    @pytest.mark.parametrize("mode", ["torch", "host_register"])
+    @pytest.mark.parametrize("nbytes", [4096, _HUGE_PAGE or 8192])
+    def test_allocate_registers_blocks_on_gpu_local_cpus(self, masks_at_register, fake_numa, mode, nbytes):
+        pinner = make_host_pinner(True, mode, device=_GPU)
+
+        pinner.allocate(nbytes)
+
+        assert masks_at_register == [_GPU_LOCAL_CPUS]
+        assert fake_numa.mask == _ALL_CPUS
+
+    def test_pin_in_place_leaves_the_mask_alone(self, masks_at_register):
+        """Pinning in place registers pages that are already resident, so there is nothing to place."""
+        HostPinner(HostPinRegistry(), device=_GPU).pin(torch.zeros(64))
+
+        assert masks_at_register == [_ALL_CPUS]
+
+    def test_torch_mode_pin_allocates_on_gpu_local_cpus_and_copies_outside(self, fake_numa, monkeypatch):
+        """Only the pinned allocation runs on the node's CPUs; threads that the copy starts keep the full mask."""
+        events = []
+        empty_strided, copy = torch.empty_strided, torch.Tensor.copy_
+
+        def recording_empty_strided(*args, pin_memory=False, **kwargs):
+            events.append(("alloc", fake_numa.mask))
+            return empty_strided(*args, **kwargs)
+
+        def recording_copy(dst, src, *args):
+            events.append(("copy", fake_numa.mask))
+            return copy(dst, src, *args)
+
+        monkeypatch.setattr(torch, "empty_strided", recording_empty_strided)
+        monkeypatch.setattr(torch.Tensor, "copy_", recording_copy)
+        weight = torch.arange(64.0).reshape(8, 8).t()  # non-contiguous, so the copy must keep its strides
+
+        pinned = HostPinner(device=_GPU).pin(weight)
+
+        assert events == [("alloc", _GPU_LOCAL_CPUS), ("copy", _ALL_CPUS)]
+        assert torch.equal(pinned, weight) and pinned.stride() == weight.stride()
+
+    @pytest.mark.parametrize(
+        ("make", "pinned_type"),
+        [
+            (lambda: _WeightParameter(torch.ones(4), requires_grad=False), torch.Tensor),
+            (lambda: torch.ones(4).as_subclass(_Marked), _Marked),
+        ],
+        ids=["parameter subclass", "plain subclass"],
+    )
+    def test_torch_mode_places_subclasses_without_their_own_dispatch(self, fake_numa, monkeypatch, make, pinned_type):
+        """Such subclasses hold plain strided bytes, so they take the placed copy and get ``pin_memory()``'s type."""
+        masks = []
+        empty_strided = torch.empty_strided
+
+        def recording_empty_strided(*args, pin_memory=False, **kwargs):
+            masks.append(fake_numa.mask)
+            return empty_strided(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "empty_strided", recording_empty_strided)
+        weight = make()
+
+        pinned = HostPinner(device=_GPU).pin(weight)
+
+        assert masks == [_GPU_LOCAL_CPUS]
+        assert type(pinned) is pinned_type and torch.equal(pinned, weight)
+
+    @pytest.mark.parametrize(
+        ("make", "kind"),
+        [
+            (
+                lambda: TwoTensor(torch.ones(4), torch.ones(4)),
+                "TwoTensor, a tensor subclass with its own __torch_dispatch__",
+            ),
+            (lambda: torch.eye(4).to_sparse(), "a torch.sparse_coo tensor"),
+            (lambda: torch.quantize_per_tensor(torch.ones(4), 0.1, 0, torch.quint8), "a quantized tensor"),
+        ],
+        ids=["wrapper subclass", "sparse", "quantized"],
+    )
+    def test_torch_mode_rejects_tensors_a_strided_copy_cannot_hold(self, fake_numa, make, kind):
+        with pytest.raises(
+            TypeError, match=re.escape(f"pinned_memory_mode='torch' pins strided tensors only, not {kind}")
+        ):
+            HostPinner(device=_GPU).pin(make())
+
+    def test_pinner_without_device_leaves_the_mask_alone(self, masks_at_register):
+        HostPinner(HostPinRegistry()).allocate(4096)
+
+        assert masks_at_register == [_ALL_CPUS]
+
+    def test_make_host_pinner_keeps_the_device(self, fake_cudart):
+        assert make_host_pinner(True, "host_register", device=_GPU).device == _GPU
+        assert make_host_pinner(True, "torch", device=_GPU).device == _GPU
+        assert make_host_pinner(False, "host_register", device=_GPU).device is None
+
+    def test_host_memory_by_node_counts_registered_blocks(self, fake_cudart, fake_numa):
+        pinner = HostPinner(HostPinRegistry(), device=_GPU)
+        block = pinner.allocate(4 * mmap.PAGESIZE)
+        start = block.data_ptr()
+        fake_numa.map_pages(start, start + 4 * mmap.PAGESIZE, {0: 1, 1: 3}, page_kib=mmap.PAGESIZE // 1024)
+
+        assert pinner.host_memory_by_node() == {0: mmap.PAGESIZE, 1: 3 * mmap.PAGESIZE}
+
+    def test_host_memory_by_node_is_empty_without_a_registry(self, fake_numa):
+        assert HostPinner(device=_GPU).host_memory_by_node() == {}
+
+    @_needs_thp
+    @pytest.mark.skipif(not Path("/proc/self/numa_maps").exists(), reason="kernel has no NUMA support")
+    def test_host_memory_by_node_counts_a_partial_huge_page_tail(self, fake_cudart, monkeypatch):
+        """The tail past the last whole huge page counts in full, apart from the block's untouched padding."""
+        monkeypatch.setattr(_numa, "NUMA_HOST", _numa.NumaHost())
+        pinner = HostPinner(HostPinRegistry())
+        nbytes = _HUGE_PAGE + 5 * mmap.PAGESIZE + 3
+        block = pinner.allocate(nbytes)
+        block.fill_(1)  # the fake cudart does not fault pages in as cudaHostRegister does
+
+        assert sum(pinner.host_memory_by_node().values()) == nbytes
 
 
 class TestMakeHostPinner:
@@ -1446,6 +1607,25 @@ class TestHostRegisterRealCuda:
 
         assert len(registry) == 0
         assert not registry.is_registered(tensor.untyped_storage().data_ptr())
+
+    @pytest.mark.skipif(
+        not torch.cuda.is_available() or not Path("/proc/self/numa_maps").exists(),
+        reason="needs a real CUDA host to call cudaHostRegister, on a kernel with NUMA support",
+    )
+    def test_host_memory_by_node_counts_every_registered_byte(self, monkeypatch):
+        """``cudaHostRegister`` makes every page resident, and ``numa_maps`` counts each block on its own."""
+        monkeypatch.setattr(_numa, "NUMA_HOST", _numa.NumaHost())
+        pinner = HostPinner(HostPinRegistry(), device=torch.device("cuda", 0))
+        try:
+            sizes = [3 * mmap.PAGESIZE + 5, 17 * mmap.PAGESIZE]
+            for nbytes in sizes:
+                pinner.allocate(nbytes)
+            by_node = pinner.host_memory_by_node()
+        finally:
+            pinner.release_all()
+
+        assert sum(by_node.values()) == sum(sizes)
+        assert set(by_node) <= set(_numa.NumaHost().node_cpus()) | {0}
 
     @pytest.mark.skipif(
         not torch.cuda.is_available(),

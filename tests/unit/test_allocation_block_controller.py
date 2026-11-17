@@ -766,3 +766,20 @@ def test_wrapper_construction_failure_aborts_controller_and_same_tensors_retry(
     assert torch.equal(retry_controller.get_tensor_id_to_view_mapping()[tensor_id], expected)
     retry_controller.shutdown()
     assert weight.numel() == 0
+
+
+def test_shm_host_ranges_split_blocks_and_payloads_by_which_process_created_the_segment() -> None:
+    controller = AllocationBlockController.__new__(AllocationBlockController)
+    own, attached, private = (torch.zeros(n, dtype=torch.uint8) for n in (64, 32, 16))
+    controller.block_map_cpu = {
+        "own": SimpleNamespace(shm_block=object(), block=own, is_memory_creator=True),
+        "attached": SimpleNamespace(shm_block=object(), block=attached, is_memory_creator=False),
+        "private": SimpleNamespace(shm_block=None, block=private, is_memory_creator=True),
+        "retired": SimpleNamespace(shm_block=object(), block=None, is_memory_creator=True),
+    }
+    controller.ans_transfer = SimpleNamespace(shm_host_ranges=lambda: ([(1, 2)], [(3, 4)]))
+
+    created, attached_ranges = controller.shm_host_ranges()
+
+    assert created == [(own.data_ptr(), own.data_ptr() + 64), (1, 2)]
+    assert attached_ranges == [(attached.data_ptr(), attached.data_ptr() + 32), (3, 4)]

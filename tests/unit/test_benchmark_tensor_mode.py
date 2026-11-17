@@ -13,6 +13,14 @@ from flextensor.collectors import TensorStatistics
 from flextensor.host_pinning import HostPinner
 
 
+def _pass_through_pinner() -> MagicMock:
+    """A :class:`HostPinner` double whose ``pin`` returns the tensor it gets, for mock tensors it cannot copy."""
+    pinner = MagicMock(spec=HostPinner)
+    pinner.is_pinned.return_value = False
+    pinner.pin.side_effect = lambda tensor: tensor
+    return pinner
+
+
 class TestBenchmarkReplace:
     """Test cases for BenchmarkReplace class."""
 
@@ -102,7 +110,7 @@ class TestBenchmarkReplace:
     def test_torch_function_basic(self, mock_wrap_trace):
         """Test __torch_function__ basic functionality."""
         iterations = 2
-        benchmark = BenchmarkReplace(self.device_gpu, iterations=iterations, host_pinner=HostPinner())
+        benchmark = BenchmarkReplace(self.device_gpu, iterations=iterations, host_pinner=_pass_through_pinner())
 
         # Create mock tensor
         mock_tensor = Mock(spec=torch.Tensor)
@@ -151,18 +159,11 @@ class TestBenchmarkReplace:
         assert len(results["tensor_statistics_map"]) == 1
         assert len(results["tensors_map"]) == 1
 
-    @patch("torch.cuda.is_available", return_value=True)
     @patch("flextensor.benchmark_tensor_mode.wrap_trace_tensor")
-    def test_torch_function_pinned_memory_enabled(self, mock_wrap_trace, _mock_cuda_available):
-        """Test __torch_function__ with pinned memory enabled.
-
-        ``torch.cuda.is_available`` is patched to ``True`` because the
-        default ``HostPinner()`` short-circuits ``tensor.pin_memory()`` on
-        CPU-only hosts (per the documented unit-test environment) — without
-        this patch the assertion below would only pass on dev machines
-        that happen to have CUDA installed.
-        """
-        benchmark = BenchmarkReplace(self.device_gpu, pinned_memory=True, iterations=1, host_pinner=HostPinner())
+    def test_torch_function_pinned_memory_enabled(self, mock_wrap_trace):
+        """Test __torch_function__ pins a small tensor when pinned memory is enabled."""
+        pinner = _pass_through_pinner()
+        benchmark = BenchmarkReplace(self.device_gpu, pinned_memory=True, iterations=1, host_pinner=pinner)
 
         # Create mock tensor - small size, not pinned
         mock_tensor = Mock(spec=torch.Tensor)
@@ -170,7 +171,6 @@ class TestBenchmarkReplace:
         mock_tensor.is_pinned.return_value = False
         mock_tensor.numel.return_value = 1024  # Small tensor
         mock_tensor.element_size.return_value = 4
-        mock_tensor.pin_memory.return_value = mock_tensor
         mock_tensor.device.type = "cpu"
         mock_tensor.is_meta = False
 
@@ -192,19 +192,15 @@ class TestBenchmarkReplace:
 
             benchmark.__torch_function__(mock_func, (), ())
 
-        # Verify pin_memory was called for small tensor
-        mock_tensor.pin_memory.assert_called_once()
+        # Verify the small tensor was pinned
+        pinner.pin.assert_called_once_with(mock_tensor)
 
     @patch("flextensor.benchmark_tensor_mode.wrap_trace_tensor")
     def test_torch_function_routes_pin_through_host_pinner(self, mock_wrap_trace):
         """Wiring guard: ``BenchmarkReplace.__torch_function__`` must dispatch
-        pinning through the configured ``host_pinner``. The other tests in
-        this class only assert ``tensor.pin_memory()`` was called — which
-        still passes if a regression drops ``host_pinner=self.host_pinner``
-        from the ``BenchmarkReplace(...)`` constructor inside
-        ``TensorManager.benchmark_context`` (the default ``HostPinner()``
-        falls back to ``tensor.pin_memory()`` too). This test fails in
-        that scenario.
+        pinning through the configured ``host_pinner`` and never call
+        ``tensor.pin_memory()`` itself, so a regression that pins natively
+        instead of through the pinner fails here.
 
         Asserts on ``pin`` (not ``try_pin``) because the benchmark uses the
         strict variant: a pin failure must surface as a RuntimeError instead

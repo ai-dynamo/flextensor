@@ -115,7 +115,9 @@ def test_ans_env_requires_host_register(mode: str | None, monkeypatch: pytest.Mo
 @pytest.mark.parametrize("kind", ["raw_block_transfer", "allocation_block_transfer"])
 @pytest.mark.parametrize("failure", ["non_cuda", "missing_codec"])
 def test_ans_loader_rejects_before_packing(kind: str, failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("flextensor.tensor_manager.make_host_pinner", lambda *_args: HostPinner(HostPinRegistry()))
+    monkeypatch.setattr(
+        "flextensor.tensor_manager.make_host_pinner", lambda *_args, **_kwargs: HostPinner(HostPinRegistry())
+    )
     monkeypatch.setattr(torch.cuda, "Event", Mock())
     missing_package = Mock(side_effect=PackageNotFoundError)
     monkeypatch.setattr(nvcomp_ans, "distribution", missing_package)

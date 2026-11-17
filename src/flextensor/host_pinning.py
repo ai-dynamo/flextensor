@@ -20,6 +20,8 @@ from typing import Any, Final, Literal
 
 import torch
 
+from flextensor import _numa
+
 __all__ = [
     "HostPinRegistry",
     "HostPinner",
@@ -174,6 +176,8 @@ def _warn_unregister_failed(ptr: int, detail: str, *, exc_info: bool = False) ->
 
 
 _THP_SYSFS: Final[Path] = Path("/sys/kernel/mm/transparent_hugepage")
+# Windows' mmap has no anonymous mappings, so blocks there come from PyTorch's allocator.
+_ANONYMOUS_MAPPINGS: Final[bool] = hasattr(mmap, "MAP_ANONYMOUS")
 
 # Set once the first huge-page block has been checked, so the check (a /proc/self/smaps scan) runs once per process.
 _huge_page_backing_checked = False
@@ -188,21 +192,55 @@ def _huge_page_bytes() -> int:
         return 0
 
 
-def _huge_page_buffer(nbytes: int, huge_page_bytes: int) -> torch.Tensor:
-    """Map ``nbytes`` of zeroed host memory that starts on a huge-page boundary.
+def _block_buffer(nbytes: int, huge_page_bytes: int) -> torch.Tensor:
+    """Map ``nbytes`` of zeroed host memory for a host block, in a mapping of its own.
 
-    DMA from 4 KiB-page host memory runs below PCIe line rate on many hosts, most where the IOMMU translates DMA
-    addresses; huge pages fix it only when the registered range also starts on a huge-page boundary. The range is
-    advised for transparent huge pages, which fault in on first touch (``cudaHostRegister`` touches every page). The
-    returned tensor keeps the mapping alive; its storage starts at the aligned address, so pinning the storage
-    registers exactly the aligned range.
+    No page of a new mapping is resident yet, so ``cudaHostRegister`` on the calling thread touches every page first
+    and places it (see :meth:`flextensor._numa.HostPlacement.first_touch`); memory from PyTorch's allocator may
+    already be resident, or be zero-filled by its worker threads. A block of at least one huge page starts on a
+    huge-page boundary and is advised for transparent huge pages: DMA from 4 KiB-page host memory runs below PCIe line
+    rate on many hosts, most where the IOMMU translates DMA addresses, and huge pages fix it only when the registered
+    range also starts on a huge-page boundary. The returned tensor keeps the mapping alive; its storage starts at the
+    block's first byte, so pinning the storage registers exactly the block.
     """
-    mapping = mmap.mmap(-1, nbytes + huge_page_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-    offset = -ctypes.addressof(ctypes.c_char.from_buffer(mapping)) % huge_page_bytes
-    huge_bytes = nbytes // huge_page_bytes * huge_page_bytes
-    if huge_bytes:
-        mapping.madvise(mmap.MADV_HUGEPAGE, offset, huge_bytes)
+    alignment = huge_page_bytes if 0 < huge_page_bytes <= nbytes else 0
+    mapping = mmap.mmap(-1, nbytes + alignment, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    offset = -ctypes.addressof(ctypes.c_char.from_buffer(mapping)) % alignment if alignment else 0
+    if hasattr(mmap, "MADV_DONTDUMP"):
+        # Keeps weights out of core dumps, and the block's pages in kernel mappings of their own, apart from the
+        # untouched alignment padding and neighbouring memory, so /proc/self/numa_maps counts exactly the block
+        # (see HostPinner.host_memory_by_node).
+        mapping.madvise(mmap.MADV_DONTDUMP, offset, nbytes)
+    if alignment:
+        mapping.madvise(mmap.MADV_HUGEPAGE, offset, nbytes // alignment * alignment)
     return torch.frombuffer(memoryview(mapping)[offset : offset + nbytes], dtype=torch.uint8)
+
+
+def _pinned_copy(tensor: torch.Tensor, placement: _numa.HostPlacement) -> torch.Tensor:
+    """Return a copy of ``tensor`` in PyTorch's pinned memory, on the node ``placement`` chooses when the memory is new.
+
+    Only the allocation runs on the node's CPUs. The copy runs after it, so threads that the copy starts, such as
+    PyTorch's intra-op pool, do not inherit the narrowed CPU mask. A block that PyTorch's pinned cache reuses keeps the
+    node it was first allocated on. The copy has the type ``pin_memory()`` would return: a plain tensor for a
+    ``Parameter`` or its subclasses.
+
+    Raises:
+        TypeError: For a tensor subclass with its own ``__torch_dispatch__``, and for sparse and quantized tensors,
+            whose bytes a strided copy cannot hold.
+    """
+    if type(tensor).__torch_dispatch__ is not torch.Tensor.__torch_dispatch__:
+        kind = f"{type(tensor).__name__}, a tensor subclass with its own __torch_dispatch__"
+    elif tensor.layout is not torch.strided:
+        kind = f"a {tensor.layout} tensor"
+    elif tensor.is_quantized:
+        kind = "a quantized tensor"
+    else:
+        kind = None
+    if kind is not None:
+        raise TypeError(f"pinned_memory_mode='torch' pins strided tensors only, not {kind}")
+    with placement.first_touch():
+        pinned = torch.empty_strided(tensor.size(), tensor.stride(), dtype=tensor.dtype, device="cpu", pin_memory=True)
+    return pinned.copy_(tensor)
 
 
 def _anon_huge_page_bytes(start: int, end: int) -> int:
@@ -289,6 +327,11 @@ class HostPinRegistry:
     def is_registered(self, ptr: int) -> bool:
         with self._lock:
             return ptr in self._entries
+
+    def _ranges(self) -> list[tuple[int, int]]:
+        """Return the registered address ranges as ``(start, end)`` pairs."""
+        with self._lock:
+            return [(ptr, ptr + size) for ptr, (size, _tensor) in self._entries.items()]
 
     def pin_in_place(self, tensor: torch.Tensor) -> torch.Tensor:
         """Pin ``tensor``'s storage in place via ``cudaHostRegister``.
@@ -436,17 +479,21 @@ class HostPinner:
 
     Encapsulates the ``pinned_memory_mode`` dispatch so call sites don't have
     to branch on ``"torch"`` vs ``"host_register"``. Always usable: an instance
-    constructed without a registry maps :meth:`pin` to
-    :meth:`torch.Tensor.pin_memory` so callers can hold a single object whether
+    constructed without a registry maps :meth:`pin` to a copy in PyTorch's
+    pinned memory so callers can hold a single object whether
     or not manual pinning is in effect.
 
     Construction
     ------------
     - ``HostPinner()`` — torch mode (no copy avoidance).
     - ``HostPinner(block_registry=HostPinRegistry())`` — torch mode whose
-      :meth:`allocate` registers huge-page blocks in that registry.
+      :meth:`allocate` registers its blocks in that registry.
     - ``HostPinner(HostPinRegistry())`` — host_register mode; the registry
       serves both :meth:`pin` and :meth:`allocate`.
+
+    Pass ``device`` to place the host memory that :meth:`pin` and
+    :meth:`allocate` touch first on that GPU's GPU-local NUMA node, on hosts
+    with more than one NUMA node.
 
     Call :meth:`release_all` on shutdown when a registry is attached.
 
@@ -455,15 +502,41 @@ class HostPinner:
     """
 
     def __init__(
-        self, registry: HostPinRegistry | None = None, *, block_registry: HostPinRegistry | None = None
+        self,
+        registry: HostPinRegistry | None = None,
+        *,
+        block_registry: HostPinRegistry | None = None,
+        device: torch.device | None = None,
     ) -> None:
         self._registry = registry
         self._block_registry = registry if registry is not None else block_registry
+        self._device = device
 
     @property
     def registry(self) -> HostPinRegistry | None:
         """The bound :class:`HostPinRegistry`, or ``None`` in torch mode."""
         return self._registry
+
+    @property
+    def device(self) -> torch.device | None:
+        """The GPU whose GPU-local NUMA node receives the host memory this pinner touches first, or ``None``."""
+        return self._device
+
+    @functools.cached_property
+    def _placement(self) -> _numa.HostPlacement:
+        return _numa.HostPlacement(self._device)
+
+    def host_memory_by_node(self) -> dict[int, int]:
+        """Return how many bytes of the host memory this pinner registered sit on each NUMA node.
+
+        Counts the blocks from :meth:`allocate` and, in host_register mode, the tensors that :meth:`pin` pinned in
+        place; torch-mode copies from :meth:`pin` are not tracked. Empty when nothing is registered or
+        ``/proc/self/numa_maps`` is unreadable, such as on non-Linux hosts.
+        """
+        if self._block_registry is None:
+            return {}
+        [by_node] = _numa.bytes_by_node(self._block_registry._ranges())  # noqa: SLF001 - same-module registry
+        return by_node
 
     def pin(self, tensor: torch.Tensor) -> torch.Tensor:
         """Pin ``tensor`` for fast non-blocking GPU transfer.
@@ -474,8 +547,9 @@ class HostPinner:
           its existing storage pinned in place via ``cudaHostRegister``.
         - **torch mode** (no registry): a new tensor backed by a fresh
           pinned allocation from PyTorch's caching pinned allocator. A
-          ``tensor.pin_memory()`` failure (e.g. ``RLIMIT_MEMLOCK``
-          exhaustion) raises.
+          pinning failure (e.g. ``RLIMIT_MEMLOCK`` exhaustion) raises, and
+          tensor subclasses with their own ``__torch_dispatch__``, sparse
+          tensors and quantized tensors raise ``TypeError``.
 
         Requires a CUDA host; constructing a :class:`HostPinner` on a
         CPU-only host is a misuse. :func:`make_host_pinner` enforces this
@@ -485,31 +559,39 @@ class HostPinner:
 
         No-op (returns the tensor unchanged) for non-CPU tensors, meta
         tensors, empty tensors, and tensors that are already pinned.
+
+        In torch mode, a copy in newly allocated pinned memory lands on the
+        GPU-local NUMA node of :attr:`device`. Pinning in place leaves pages
+        where they are.
         """
         if self._should_skip_pin(tensor):
             return tensor
         if self._registry is not None:
             self._registry.pin_in_place(tensor)
             return tensor
-        return tensor.pin_memory()
+        return _pinned_copy(tensor, self._placement)
 
     def allocate(self, nbytes: int, *, zeroed: bool = False) -> torch.Tensor:
         """Return a new pinned ``uint8`` CPU tensor of ``nbytes`` bytes.
 
-        With a block registry (host_register mode, or torch mode on a host with a usable CUDA runtime), a block of
-        at least one huge page is mapped on a huge-page boundary and advised for transparent huge pages before
-        ``cudaHostRegister``, which lifts host-to-device bandwidth on many hosts. Such a block is always zeroed.
-        Smaller blocks, and pinners without a block registry, allocate with PyTorch and pin via :meth:`pin`.
+        With a block registry (host_register mode, or torch mode on a host with a usable CUDA runtime), each block
+        gets an anonymous mapping of its own (not on Windows, which has none), always zeroed, which
+        ``cudaHostRegister`` registers in place; a block of at least
+        one huge page starts on a huge-page boundary and is advised for transparent huge pages, which lifts
+        host-to-device bandwidth on many hosts. Pinners without a block registry allocate with PyTorch and pin via
+        :meth:`pin`. Either way, pages first touched here land on the GPU-local NUMA node of :attr:`device`.
 
         Args:
             nbytes: Size of the block in bytes.
             zeroed: Whether the block must start zero-filled; otherwise its contents are undefined.
         """
-        huge_page_bytes = _huge_page_bytes()
-        if self._block_registry is not None and huge_page_bytes and nbytes >= huge_page_bytes:
-            block = _huge_page_buffer(nbytes, huge_page_bytes)
-            self._block_registry.pin_in_place(block)
-            _check_huge_page_backing(block, huge_page_bytes)
+        if self._block_registry is not None and nbytes > 0 and _ANONYMOUS_MAPPINGS:
+            huge_page_bytes = _huge_page_bytes()
+            with self._placement.first_touch():
+                block = _block_buffer(nbytes, huge_page_bytes)
+                self._block_registry.pin_in_place(block)
+            if 0 < huge_page_bytes <= nbytes:
+                _check_huge_page_backing(block, huge_page_bytes)
             return block
         block = (
             torch.zeros(nbytes, dtype=torch.uint8, device="cpu")
@@ -597,7 +679,7 @@ class NoOpHostPinner(HostPinner):
         return tensor
 
 
-def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode) -> HostPinner:
+def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode, *, device: torch.device | None = None) -> HostPinner:
     """Build a :class:`HostPinner` from the public ``(pinned_memory, mode)`` config.
 
     Returns :class:`NoOpHostPinner` when ``pinned_memory=False`` (the
@@ -610,9 +692,9 @@ def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode) -> HostPinner:
     where cudart is broken or missing, falls back to torch mode and
     surfaces a ``WARNING`` log naming the cause.
 
-    For ``mode="torch"``, :meth:`HostPinner.pin` copies through
-    :meth:`torch.Tensor.pin_memory`, while :meth:`HostPinner.allocate`
-    registers huge-page blocks in a fresh block registry when cudart is usable.
+    For ``mode="torch"``, :meth:`HostPinner.pin` copies into PyTorch's
+    pinned memory, while :meth:`HostPinner.allocate`
+    registers its blocks in a fresh block registry when cudart is usable.
 
     Args:
         pinned_memory: Whether pinning is requested at all. ``False``
@@ -620,6 +702,8 @@ def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode) -> HostPinner:
             ``mode``.
         mode: Pinning strategy when ``pinned_memory=True`` —
             :class:`PinnedMemoryMode` (``"torch"`` or ``"host_register"``).
+        device: GPU whose GPU-local NUMA node receives the pinned host
+            memory; ``None`` leaves pages where they are first touched.
 
     Returns:
         A :class:`HostPinner` (or :class:`NoOpHostPinner` when pinning is
@@ -653,7 +737,7 @@ def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode) -> HostPinner:
 
     if mode == "host_register":
         if is_available():
-            return HostPinner(HostPinRegistry())
+            return HostPinner(HostPinRegistry(), device=device)
         reason, cause = _host_register_unavailability_reason()
         logger.warning(
             "pinned_memory_mode='host_register' requested but the CUDA runtime is not usable "
@@ -661,7 +745,7 @@ def make_host_pinner(pinned_memory: bool, mode: PinnedMemoryMode) -> HostPinner:
             reason or "no specific cause detected by re-probe",
             exc_info=cause,
         )
-        return HostPinner()
+        return HostPinner(device=device)
 
-    # torch mode pins weights with pin_memory(); blocks from allocate() still use registered huge pages.
-    return HostPinner(block_registry=HostPinRegistry()) if is_available() else HostPinner()
+    # torch mode copies weights into PyTorch's pinned memory; blocks from allocate() are still registered in place.
+    return HostPinner(block_registry=HostPinRegistry(), device=device) if is_available() else HostPinner(device=device)

@@ -240,23 +240,23 @@ class TestMakeBaseBlockPinning:
             )
             assert block.shm_block is not None
 
-    def test_torch_mode_failure_propagates(self):
-        """torch-mode pin_memory failures must propagate as RuntimeError from
+    def test_torch_mode_failure_propagates(self, monkeypatch):
+        """torch-mode pinned allocation failures must propagate as RuntimeError from
         ``_make_base_block`` — silent fallback to pageable would mask
         RLIMIT_MEMLOCK / pinned-pool misconfigurations as a perf regression."""
         pinner = HostPinner()  # torch mode
+        empty_strided = torch.empty_strided
 
-        original_pin_memory = torch.Tensor.pin_memory
-        try:
-            torch.Tensor.pin_memory = lambda self: (_ for _ in ()).throw(  # type: ignore[assignment]
-                RuntimeError("simulated pin_memory failure")
-            )
-            block = self._block_with_pinner(pinner)
+        def failing_pinned_allocation(*args, pin_memory=False, **kwargs):
+            if pin_memory:
+                raise RuntimeError("simulated pinned allocation failure")
+            return empty_strided(*args, **kwargs)
 
-            with pytest.raises(RuntimeError, match="simulated pin_memory failure"):
-                block._make_base_block(32, device="cpu", pin_memory=True)
-        finally:
-            torch.Tensor.pin_memory = original_pin_memory  # type: ignore[assignment]
+        monkeypatch.setattr(torch, "empty_strided", failing_pinned_allocation)
+        block = self._block_with_pinner(pinner)
+
+        with pytest.raises(RuntimeError, match="simulated pinned allocation failure"):
+            block._make_base_block(32, device="cpu", pin_memory=True)
 
 
 class _RecordingCudart:

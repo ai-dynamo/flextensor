@@ -13,6 +13,7 @@ from typing import Any
 
 import torch
 
+from flextensor import _numa
 from flextensor.compression.binding import AnsDecodeBinding, AnsEncodeBinding, ByteRange, validate_ranges
 from flextensor.compression.nvcomp_ans import AnsLibrary  # noqa: TC001 - runtime annotations.
 from flextensor.core.transfer import synchronize_transfer_stream
@@ -249,6 +250,16 @@ def _download_packed(
     return packed
 
 
+def _write_placed(written: torch.Tensor, base: int, data: torch.Tensor, placement: _numa.HostPlacement) -> None:
+    """Copy ``data`` into ``written`` at ``base``, after ``placement`` faults the destination pages in.
+
+    The copy runs on PyTorch's intra-op threads, which would otherwise touch the pages first and place them.
+    """
+    start = written.data_ptr() + base
+    placement.fault_in(start, start + data.numel())
+    written[base : base + data.numel()].copy_(data)
+
+
 def _finish_payload(
     mapping: mmap.mmap,
     size: int,
@@ -283,6 +294,7 @@ def encode_block(
     with torch.cuda.device(stream.device):
         stride = validate_capacity(library, capacity, stream=stream.cuda_stream)
     batch_chunks = min(ENCODE_BATCH_BYTES // CHUNK_BYTES, capacity // stride)
+    placement = _numa.HostPlacement(stream.device)
     # Reserved at the raw size; only the pages written are backed, and the rest is unmapped at the end.
     mapping = mmap.mmap(-1, aligned(source.numel(), mmap.PAGESIZE), flags=mmap.MAP_PRIVATE)
     written = torch.frombuffer(mapping, dtype=torch.uint8, count=source.numel())
@@ -335,12 +347,13 @@ def encode_block(
                 # Sized for the first, largest batch so later batches reuse it.
                 size = max(cursor - base, count * output_stride)
                 admit_host(pinned_allocation_bytes(size))
-                staging = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
+                with placement.first_touch():
+                    staging = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
             packed = _download_packed(encoded, completed, ranges[-count:], base, cursor - base, staging, stream)
             owners.extend((packed, staging))
             synchronize_transfer_stream(stream)
             admit_host(aligned(cursor, mmap.PAGESIZE) - aligned(base, mmap.PAGESIZE))
-            written[base:cursor].copy_(staging[: cursor - base])
+            _write_placed(written, base, staging[: cursor - base], placement)
             owners.clear()
             del binding, raw, encoded, workspace, tables, statuses, packed
             LOGGER.info(
@@ -480,6 +493,8 @@ class Decoder:
         block, output = self.targets[label]
         admit_host(block.metadata.original_bytes)
         result = torch.empty(block.metadata.original_bytes, dtype=torch.uint8, device="cpu")
+        # The copies below fault these pages in on this thread; fault them in on the GPU-local NUMA node's CPUs first.
+        _numa.HostPlacement(self.stream.device).fault_in(result.data_ptr(), result.data_ptr() + result.numel())
         caller = torch.cuda.current_stream(self.stream.device)
         with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream):
             self.stream.wait_stream(caller)

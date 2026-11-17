@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import mmap
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -18,6 +19,7 @@ from flextensor.collectors import TensorStatistics
 from flextensor.core.transfer import TransferStreamSynchronizationError
 from flextensor.host_pinning import HostPinner, HostPinRegistry
 from flextensor.loaders import (
+    AllocationBlockController,
     PreallocatedBatchTransferTensorLoader,
     PreallocatedBatchTransferTensorLoaderReordered,
     PreallocatedLoader,
@@ -122,7 +124,7 @@ def test_unavailable_registration_only_allows_raw_fallback(
 
 
 def test_ans_rejects_factory_returning_torch_pinner(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tm_module, "make_host_pinner", lambda *_args: HostPinner())
+    monkeypatch.setattr(tm_module, "make_host_pinner", lambda *_args, **_kwargs: HostPinner())
     with pytest.raises(RuntimeError, match=r"CPU-ANS requires.*host_register.*unavailable"):
         _make_manager(cpu_ans_enabled=True, pinned_memory_mode="host_register")
 
@@ -368,6 +370,30 @@ def test_setup_raw_block_loader_routes_host_pinner_through_to_blocks(_fake_cudar
         "host_pin_registry is empty — host_pinner was not threaded through "
         "TensorManager → RawBlockController → host_pinner.pin"
     )
+
+
+def test_inference_loader_reports_where_its_pinned_host_memory_landed(
+    _fake_cudart_available, fake_numa, caplog
+) -> None:
+    """The report combines ``host_pinner``'s blocks with the SHM segments that the loader's controller holds."""
+    tm = _make_manager(pinned_memory=True, pinned_memory_mode="host_register")
+    tm.device_gpu = torch.device("cuda", 0)
+    page = mmap.PAGESIZE
+    pinned = tm.host_pinner.allocate(page)
+    fake_numa.map_pages(pinned.data_ptr(), pinned.data_ptr() + page, {1: 1}, page_kib=page // 1024)
+    created, attached = (0x10000, 0x10000 + 3 * page), (0x90000, 0x90000 + 4 * page)
+    fake_numa.map_pages(*created, {0: 3}, page_kib=page // 1024)
+    fake_numa.map_pages(*attached, {0: 4}, page_kib=page // 1024)
+    controller = MagicMock(spec=AllocationBlockController)
+    controller.shm_host_ranges.return_value = ([created], [attached])
+    tm.tensor_layer_loader = MagicMock(spec=PreallocatedLoader, allocation_controller=controller)
+
+    with caplog.at_level(logging.INFO, logger="flextensor._numa"):
+        tm._log_host_memory_placement()
+
+    placed, shared = caplog.records
+    assert placed.levelno == logging.WARNING and "75% remote host memory" in placed.getMessage()
+    assert shared.levelno == logging.INFO and "creating process placed these segments" in shared.getMessage()
 
 
 def test_shutdown_releases_pins_when_loader_shutdown_raises(_fake_cudart_available) -> None:
