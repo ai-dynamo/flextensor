@@ -21,6 +21,7 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - Add speculative decoding with a draft model (`mtp`, `eagle`, `eagle3`) to the vLLM worker. The draft model stays on
   the GPU and counts against `FT_MAX_GPU_MEM_FRACTION`. Other draft-model methods, such as `draft_model` and `medusa`,
   stop the server before loading with `does not support speculative decoding method=...`.
+- Add optional shared GPU stage buffers to LTX LipDub and Outpaint profile-backed serving.
 - Add serializable `SharedGpuPoolSpec` configurations that restore process-local GPU pool sharing after a JSON round
   trip.
 - Add `claim_memory(..., prepare_weights=False)` to defer weight loading to inference traps.

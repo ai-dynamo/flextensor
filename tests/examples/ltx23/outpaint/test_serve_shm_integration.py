@@ -557,3 +557,202 @@ def test_serve_scopes_shared_session_around_leader_lifecycle(
 
     assert events == ["session-enter", "service", "warmup", "serve-forever", "finalize-shutdown", "session-exit"]
     assert not session.active
+
+
+@pytest.fixture(params=["outpaint", "lipdub"])
+def stage_serve_module(request, serve_module, monkeypatch):
+    """Import both real serving scripts with only upstream LTX dependencies stubbed."""
+    if request.param == "outpaint":
+        return serve_module
+    stub = ModuleType("ltx_pipelines.lipdub")
+    stub.LipDubPipeline = None
+    stub._snap_frames_to_8k1 = None
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    path = SERVE_PATH.parent.parent / "lipdub/serve_infer.py"
+    spec = importlib.util.spec_from_file_location("lipdub_serve", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_stage_hooks_scope_claims_and_recover(stage_serve_module, monkeypatch, tmp_path, shared):
+    """Run the actual cache hook, with preparation before any stage can execute."""
+    module = stage_serve_module
+    events = []
+    active = []
+    pool = SimpleNamespace(allocate=lambda: events.append("allocate"))
+    fail_second = True
+
+    class Stage:
+        def __init__(self, index):
+            self.index = index
+
+        def _build_transformer(self, **kwargs):
+            assert kwargs["device"] == torch.device("cpu")
+            index = 1 + sum(isinstance(event, str) and event.startswith("build") for event in events)
+            events.append(f"build{index}")
+            return index
+
+        def run(self, model, **kwargs):
+            assert model == cache.stage_index
+            assert active == ([f"ltx_stage{model}"] if shared else [])
+            if fail_second and model == 2:
+                raise RuntimeError("stage failed")
+            return model
+
+    @contextmanager
+    def claim(name, *, prepare_weights):
+        assert not prepare_weights
+        assert not active
+        active.append(name)
+        try:
+            yield
+        finally:
+            active.clear()
+
+    def restore(model, profile, *, config, name):
+        assert config.gpu_blocks is (pool if shared else None)
+        return model
+
+    monkeypatch.setattr(module, "DiffusionStage", Stage)
+    if hasattr(module, "install_context_parallel"):
+        monkeypatch.setattr(module, "install_context_parallel", lambda *args: None)
+    monkeypatch.setattr(module.flextensor, "SharedGpuBlocks", lambda **kwargs: pool)
+    monkeypatch.setattr(module.flextensor, "offload_from_profile", restore)
+    monkeypatch.setattr(module.flextensor, "claim_memory", claim)
+    monkeypatch.setattr(module.flextensor, "release", lambda name, **kwargs: events.append(name))
+    extra = {"context_parallel": FakeContextParallel()} if hasattr(module, "ContextParallelRuntime") else {}
+    cache = module.RequestTransformerCache(
+        module.OffloadConfig(), tmp_path, from_profile=True, shared_buffers=shared, **extra
+    )
+    pipeline = SimpleNamespace(stage_1=Stage(1), stage_2=Stage(2))
+    if not hasattr(module, "ContextParallelRuntime"):
+        # Real LipDub has one stage object, invoked twice; no stage_1/stage_2 attributes.
+        pipeline = SimpleNamespace(stage=Stage(1))
+        first_stage = second_stage = pipeline.stage
+    else:
+        first_stage, second_stage = pipeline.stage_1, pipeline.stage_2
+    cache.install()
+    cache.prepare_shared(pipeline)
+    assert events == (["build1", "build2", "allocate"] if shared else [])
+    with pytest.raises(RuntimeError, match="stage failed"):
+        first_stage()
+        second_stage()
+    assert active == []
+    cache.reset_request()
+    fail_second = False
+    assert first_stage() == 1
+    assert second_stage() == 2
+    cache.validate_request_complete()
+    cache.close()
+    if shared:
+        assert not cache.cache
+        assert events[-2:] == ["ltx_stage2", "ltx_stage1"]
+
+
+def test_shared_buffers_cli_is_serve_only(stage_serve_module, monkeypatch):
+    module = stage_serve_module
+    outpaint = hasattr(module, "ContextParallelRuntime")
+    input_flag = "--conditioning-video" if outpaint else "--reference-video"
+    # Local paths avoid downloads or license prompts in either parser.
+    common = [
+        input_flag,
+        "input.mp4",
+        "--distilled-checkpoint-path",
+        "model.safetensors",
+        "--spatial-upsampler-path",
+        "upscale.safetensors",
+        "--lora-path",
+        "lora.safetensors",
+        "--gemma-root",
+        "/models/gemma",
+    ]
+    monkeypatch.setattr(sys, "argv", ["serve_infer.py", "serve", *common, "--shared-buffers"])
+    assert module.parse_args().shared_buffers
+    monkeypatch.setattr(sys, "argv", ["serve_infer.py", "profile", *common, "--shared-buffers"])
+    with pytest.raises(SystemExit) as exc:
+        module.parse_args()
+    assert exc.value.code == 2
+
+
+def test_main_rejects_shared_gpu_with_host_shm_before_startup(
+    serve_module: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unexpected_startup(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Invalid options must fail before distributed initialization or artifact resolution")
+
+    monkeypatch.setattr(serve_module.ContextParallelRuntime, "initialize", unexpected_startup)
+    monkeypatch.setattr(serve_module, "resolve_model_artifacts", unexpected_startup)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["serve_infer.py", "serve", "--conditioning-video", "input.mp4", "--shared-buffers", "--shm-namespace", "run"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        serve_module.main()
+    assert exc.value.code == 2
+    assert "--shared-buffers cannot be combined with --shm-namespace" in capsys.readouterr().err
+
+
+def test_cache_rejects_shared_gpu_with_host_shm_before_allocating(
+    serve_module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def unexpected_pool(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Invalid options must fail before constructing a GPU pool")
+
+    monkeypatch.setattr(serve_module, "SharedStageBuffers", unexpected_pool)
+    with pytest.raises(ValueError, match="Shared stage GPU buffers cannot be combined with a host SHM session"):
+        serve_module.RequestTransformerCache(
+            serve_module.OffloadConfig(),
+            tmp_path,
+            from_profile=True,
+            context_parallel=FakeContextParallel(),
+            shared_buffers=True,
+            shared_session=object(),
+        )
+
+
+@pytest.mark.parametrize("fail_warmup", [False, True])
+def test_shared_stages_close_on_serve_exit(stage_serve_module, monkeypatch, fail_warmup):
+    module = stage_serve_module
+    events = []
+
+    class Service:
+        def __init__(self, *args, **kwargs):
+            self.cache = SimpleNamespace(close=lambda: events.append("close"))
+
+        def generate(self, payload):
+            events.append("warmup")
+            if fail_warmup:
+                raise RuntimeError("warmup failed")
+            return {}
+
+    server = SimpleNamespace(serve_forever=lambda: events.append("serve"), request_in_flight=False)
+    args = SimpleNamespace(
+        shared_buffers=True,
+        host="127.0.0.1",
+        port=8020,
+        warmup_output_path="warmup.mp4",
+        shm_namespace=None,
+        shm_wait_timeout=0.0,
+    )
+    if hasattr(module, "ContextParallelRuntime"):
+        monkeypatch.setattr(module, "OutpaintFlexTensorService", Service)
+        monkeypatch.setattr(module, "ReplicaRequestServer", lambda *args, **kwargs: server)
+        monkeypatch.setattr(module, "_leader_requested_shutdown", lambda *args: False)
+        runtime = SimpleNamespace(is_leader=True, enabled=False, size=1, barrier=lambda: None)
+        shutdown = SimpleNamespace(requested=False, attach_server=lambda server: None)
+        call_args = (args, runtime, shutdown, SimpleNamespace(received_signal=None))
+    else:
+        monkeypatch.setattr(module, "LipDubFlexTensorService", Service)
+        monkeypatch.setattr(module, "HTTPServer", lambda *args: server)
+        call_args = (args,)
+    if fail_warmup:
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            module.serve(*call_args)
+        assert events == ["warmup", "close"]
+    else:
+        module.serve(*call_args)
+        assert events == ["warmup", "serve", "close"]

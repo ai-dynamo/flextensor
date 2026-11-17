@@ -36,6 +36,7 @@ from _common import (
     resolve_file,
     resolve_snapshot,
 )
+from _shared_stages import SharedStageBuffers
 
 EXPECTED_STAGE_CALLS = 2
 STAGE_MANAGER_NAMES = {
@@ -64,6 +65,7 @@ class RequestTransformerCache:
         from_profile: bool,
         *,
         text_config: OffloadConfig | None = None,
+        shared_buffers: bool = False,
     ) -> None:
         """Initialize per-stage transformer cache settings.
 
@@ -72,8 +74,15 @@ class RequestTransformerCache:
             profile_dir: Directory containing one profile subdirectory per stage.
             from_profile: Whether cached transformers should load existing profiles instead of profiling.
             text_config: Optional FlexTensor config for the Gemma text encoder manager.
+            shared_buffers: Share stage GPU buffers when restoring saved profiles.
         """
-        self.config = config
+        if shared_buffers and not from_profile:
+            raise ValueError("Shared stage buffers require saved profiles; enable them with serve")
+        device = "cuda:0"
+        self.shared_stages = SharedStageBuffers(device) if shared_buffers else None
+        self.config = (
+            config.model_copy(update={"gpu_blocks": self.shared_stages.pool}) if self.shared_stages else config
+        )
         self.text_config = text_config
         self.offload_text = text_config is not None
         self.profile_dir = profile_dir
@@ -82,6 +91,19 @@ class RequestTransformerCache:
         self.text_model: torch.nn.Module | None = None
         self.stage_index = 0
         self.original_build = DiffusionStage._build_transformer  # noqa: SLF001 - example hooks into LTX lifecycle.
+
+    def prepare_shared(self, pipeline: Any) -> None:
+        """Restore both layouts before warmup; text/VAE stay outside the GPU pool."""
+        if self.shared_stages is not None:
+            # Upstream LipDub invokes the same stage object at both resolutions.
+            self.shared_stages.prepare((pipeline.stage, pipeline.stage), self.build_transformer, self.cache)
+
+    def close(self) -> None:
+        """Release shared stages after the serving loop or failed startup."""
+        if self.shared_stages is not None:
+            self.shared_stages.close()
+            self.cache.clear()
+        self.reset_request()
 
     def reset_request(self) -> None:
         """Reset stage-call accounting before or after one LipDub request."""
@@ -105,7 +127,10 @@ class RequestTransformerCache:
                 )
             if stage_index not in cache.cache:
                 cache.cache[stage_index] = cache.build_transformer(self, stage_index, **kwargs)
-            return self.run(cache.cache[stage_index], *args, **kwargs)
+            # One claim per stage: release before the pipeline enters the next stage.
+            claim = cache.shared_stages.claim(stage_index) if cache.shared_stages else contextlib.nullcontext()
+            with claim:
+                return self.run(cache.cache[stage_index], *args, **kwargs)
 
         DiffusionStage.__call__ = cached_call
 
@@ -230,6 +255,7 @@ class LipDubFlexTensorService:
             self.profile_dir,
             from_profile=from_profile,
             text_config=text_config,
+            shared_buffers=getattr(args, "shared_buffers", False),
         )
         self.cache.install()
         self.pipeline = LipDubPipeline(
@@ -238,6 +264,7 @@ class LipDubFlexTensorService:
             gemma_root=args.gemma_root,
             ic_lora=LoraPathStrengthAndSDOps(args.lora_path, args.lora_strength, LTXV_LORA_COMFY_RENAMING_MAP),
         )
+        self.cache.prepare_shared(self.pipeline)
 
     def generate(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Generate one LipDub video from an HTTP-style request payload."""
@@ -330,35 +357,40 @@ def drive_profile(args: argparse.Namespace) -> None:
 
 def serve(args: argparse.Namespace) -> None:
     """Start the from-profile HTTP service and process requests sequentially."""
-    service = LipDubFlexTensorService(args, from_profile=True)
-    LOGGER.info("Starting warmup")
-    LOGGER.info("Warmup result:\n%s", json.dumps(service.generate({"output_path": args.warmup_output_path}), indent=2))
+    with contextlib.ExitStack() as cleanup:
+        service = LipDubFlexTensorService(args, from_profile=True)
+        if getattr(args, "shared_buffers", False):
+            cleanup.callback(service.cache.close)
+        LOGGER.info("Starting warmup")
+        LOGGER.info(
+            "Warmup result:\n%s", json.dumps(service.generate({"output_path": args.warmup_output_path}), indent=2)
+        )
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802, RUF100 - BaseHTTPRequestHandler requires this method name.
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                raw_body = self.rfile.read(length) if length > 0 else b"{}"
-                payload = decode_json_payload(raw_body)
-                result = service.generate(payload)
-                status = 200
-            except (json.JSONDecodeError, ValueError) as exc:
-                result = {"ok": False, "error": f"Invalid JSON: {exc}"}
-                status = 400
-            except Exception as exc:
-                traceback.print_exc()
-                result = {"ok": False, "error": repr(exc)}
-                status = 500
-            body = json.dumps(result, indent=2).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802, RUF100 - BaseHTTPRequestHandler requires this method name.
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw_body = self.rfile.read(length) if length > 0 else b"{}"
+                    payload = decode_json_payload(raw_body)
+                    result = service.generate(payload)
+                    status = 200
+                except (json.JSONDecodeError, ValueError) as exc:
+                    result = {"ok": False, "error": f"Invalid JSON: {exc}"}
+                    status = 400
+                except Exception as exc:
+                    traceback.print_exc()
+                    result = {"ok": False, "error": repr(exc)}
+                    status = 500
+                body = json.dumps(result, indent=2).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-    server = HTTPServer((args.host, args.port), Handler)
-    LOGGER.info("Serving on http://%s:%s", args.host, args.port)
-    server.serve_forever()
+        server = HTTPServer((args.host, args.port), Handler)
+        LOGGER.info("Serving on http://%s:%s", args.host, args.port)
+        server.serve_forever()
 
 
 def parse_args() -> argparse.Namespace:
@@ -409,6 +441,11 @@ def parse_args() -> argparse.Namespace:
 
     server = subparsers.add_parser("serve", help="Start a from-profile HTTP server.")
     add_common(server)
+    server.add_argument(
+        "--shared-buffers",
+        action="store_true",
+        help="Restore both stage profiles into one shared GPU pool (text encoder remains private)",
+    )
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8020)
     server.add_argument("--warmup-output-path", default="/workspace/outputs/ltx23_lipdub_warmup.mp4")

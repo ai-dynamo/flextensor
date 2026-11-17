@@ -13,6 +13,60 @@ The example is intended for memory-constrained single-GPU serving experiments, e
 
 The example assumes Hugging Face authentication and cache handling are already configured in the environment. It does not include a native/vanilla code path and does not include benchmark artifacts.
 
+## Share GPU buffers between diffusion stages
+
+Add `--shared-buffers` to the existing `serve_infer.py serve` command below.
+Create profiles with the usual `profile` command first; this option is only
+for serving. The default retains separate GPU storage per stage.
+
+The FlexTensor integration is split into two pieces:
+
+- `RequestTransformerCache` builds the LTX models and restores their profiles.
+- [`SharedStageBuffers`](../_shared_stages.py) owns preparation, allocation,
+  stage claims and release, without HTTP or media-processing code.
+
+At startup, two logical stage profiles are restored before `pool.allocate()`.
+LipDub invokes the same upstream `pipeline.stage` twice; each call uses its own
+FlexTensor model and profile.
+The shared allocation therefore fits the larger layout even if stage 2 is
+larger. Their saved streaming schedules are preserved: this option shares
+streaming buffers, not full-model residency. Private resident weights and
+activations still consume GPU memory separately.
+
+```mermaid
+sequenceDiagram
+    participant Server
+    participant FT as FlexTensor
+    participant Pool as Shared GPU buffers
+    Server->>FT: Restore stage 1 and stage 2 profiles
+    Server->>Pool: allocate() for the larger layout
+    Server->>FT: claim_memory(stage1, prepare_weights=False)
+    FT->>Pool: Stage 1 denoising forwards
+    FT-->>Server: Release stage 1 claim
+    Note over Server: Spatial upsampling
+    Server->>FT: claim_memory(stage2, prepare_weights=False)
+    FT->>Pool: Stage 2 denoising forwards
+    FT-->>Server: Release stage 2 claim
+    Note over Server: Decode and return video
+```
+
+Claims cover one complete diffusion stage, not the HTTP request containing
+both stages. A stage exception exits its claim before request recovery; a
+startup failure releases even a partially restored second manager. Shutdown
+releases both stage managers. Gemma, the VAE, conditioning and upsampling
+remain outside this pool and keep their existing placement.
+
+Offline lifecycle tests and small-model CUDA regressions cover the integration.
+The [full-checkpoint L1 suite](../../../tests/integration/L1_example_ltx_shared/README.md)
+compares private and shared buffers, outputs, repeated requests, recovery and GPU
+memory. A passing run in the target environment is required before deployment.
+
+In full-checkpoint L1 on A100 80 GB, shared buffers reduced peak allocated GPU
+memory from **41.64 to 40.58 GiB** (1.06 GiB saved), and managed stage buffers
+from **2.08 to 1.04 GiB**. This uses 49 frames at 256×256, not a production-sized
+video; see the [L1 measurements](../../../tests/integration/L1_example_ltx_shared/README.md#measured-gpu-memory)
+for runtime and methodology.
+
 ## Files
 
 - `serve_infer.py`: FlexTensor-only profile and serving entrypoint.
@@ -191,8 +245,12 @@ Clone LTX-2 and install the pipeline packages. The commands below keep the LTX c
 ```bash
 git clone https://github.com/Lightricks/LTX-2.git /workspace/LTX-2
 cd /workspace/LTX-2
+git checkout 9377758131b1ffde4b7f766804590a6617bf2ab9
 uv sync --frozen
 ```
+
+This revision retains the `LipDubPipeline` API used here; newer upstream versions
+renamed it to Dub-It.
 
 Install this FlexTensor checkout into the LTX environment:
 

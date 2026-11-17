@@ -71,3 +71,46 @@ def test_integration_scripts_preserve_cuda_visible_devices(
     masks = mask_log.read_text().splitlines()
     assert masks
     assert set(masks) == {":" if visible_devices is None else f"x:{visible_devices}"}
+
+
+@pytest.mark.parametrize("ci", [None, "false", "true"])
+@pytest.mark.parametrize("override", [None, "0", "1"])
+@pytest.mark.parametrize("variable", ["NCCL_P2P_DISABLE", "HF_HUB_DISABLE_XET"])
+def test_ltx_script_sets_ci_transport_defaults(
+    ci: str | None, override: str | None, variable: str, tmp_path: Path
+) -> None:
+    script = tmp_path / "test.sh"
+    shutil.copyfile(REPO_ROOT / "tests/integration/L1_example_ltx_shared/test.sh", script)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python_stub = bin_dir / "python3"
+    python_stub.write_text(
+        f'#!/bin/sh\nif [ "$1" = "-m" ]; then\n  printf "%s\\n" "${{{variable}-unset}}" > "$TRANSPORT_ENV_LOG"\nfi\n'
+    )
+    python_stub.chmod(0o755)
+    timeout_stub = bin_dir / "timeout"
+    timeout_stub.write_text('#!/bin/sh\nwhile [ "${1#--}" != "$1" ]; do shift; done\nshift\nexec "$@"\n')
+    timeout_stub.chmod(0o755)
+    for name in ("dirname", "mkdir"):
+        executable = shutil.which(name)
+        assert executable is not None
+        (bin_dir / name).symlink_to(executable)
+    env_log = tmp_path / "transport_env.txt"
+    env = {
+        **os.environ,
+        "PATH": str(bin_dir),
+        "TRANSPORT_ENV_LOG": str(env_log),
+        "LTX_TEST_RESULTS_DIR": str(tmp_path / "results"),
+    }
+    for name, value in (("CI", ci), (variable, override)):
+        env.pop(name, None)
+        if value is not None:
+            env[name] = value
+
+    result = subprocess.run(  # noqa: S603 - repository script with stubbed Python entrypoints
+        ["/bin/bash", str(script)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30, check=False
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = override if override is not None else ("1" if ci == "true" else "unset")
+    assert env_log.read_text().strip() == expected

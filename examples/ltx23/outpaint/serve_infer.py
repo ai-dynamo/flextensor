@@ -60,6 +60,7 @@ from _common import (
     resolve_file,
     resolve_snapshot,
 )
+from _shared_stages import SharedStageBuffers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -135,9 +136,18 @@ class RequestTransformerCache:
         *,
         context_parallel: ContextParallelRuntime,
         text_config: OffloadConfig | None = None,
+        shared_buffers: bool = False,
         shared_session: flextensor.SharedOffloadSession | None = None,
     ) -> None:
-        self.config = config
+        if shared_buffers and not from_profile:
+            raise ValueError("Shared stage buffers require saved profiles; enable them with serve")
+        if shared_buffers and shared_session is not None:
+            raise ValueError("Shared stage GPU buffers cannot be combined with a host SHM session")
+        device = f"cuda:{context_parallel.local_rank}"
+        self.shared_stages = SharedStageBuffers(device) if shared_buffers else None
+        self.config = (
+            config.model_copy(update={"gpu_blocks": self.shared_stages.pool}) if self.shared_stages else config
+        )
         self.context_parallel = context_parallel
         self.text_config = text_config
         self.offload_text = text_config is not None
@@ -172,6 +182,18 @@ class RequestTransformerCache:
                 f"but this server requested CP{self.context_parallel.size}."
             )
 
+    def prepare_shared(self, pipeline: Any) -> None:
+        """Restore both layouts before warmup; text/VAE stay outside the GPU pool."""
+        if self.shared_stages is not None:
+            self.shared_stages.prepare((pipeline.stage_1, pipeline.stage_2), self.build_transformer, self.cache)
+
+    def close(self) -> None:
+        """Release shared stages after the serving loop or failed startup."""
+        if self.shared_stages is not None:
+            self.shared_stages.close()
+            self.cache.clear()
+        self.reset_request()
+
     def reset_request(self) -> None:
         self.stage_index = 0
 
@@ -194,7 +216,10 @@ class RequestTransformerCache:
             # Intentionally call run() directly instead of DiffusionStage.__call__.
             # The latter enters LTX's gpu_model context and tears the transformer
             # down itself; FlexTensor exclusively owns the stage lifecycle here.
-            return self.run(cache.cache[stage_index], *args, **kwargs)
+            # One claim per stage: release before the pipeline enters the next stage.
+            claim = cache.shared_stages.claim(stage_index) if cache.shared_stages else contextlib.nullcontext()
+            with claim:
+                return self.run(cache.cache[stage_index], *args, **kwargs)
 
         DiffusionStage.__call__ = cached_call
 
@@ -733,6 +758,7 @@ class OutpaintFlexTensorService:
             from_profile=from_profile,
             context_parallel=context_parallel,
             text_config=text_config,
+            shared_buffers=getattr(args, "shared_buffers", False),
             shared_session=shared_session,
         )
         self.cache.install()
@@ -746,6 +772,7 @@ class OutpaintFlexTensorService:
             gemma_root=args.gemma_root,
             loras=[LoraPathStrengthAndSDOps(args.lora_path, args.lora_strength, LTXV_LORA_COMFY_RENAMING_MAP)],
         )
+        self.cache.prepare_shared(self.pipeline)
 
     def generate(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not self.context_parallel.is_leader:
@@ -1079,13 +1106,15 @@ def serve(
         if args.shm_namespace is not None
         else contextlib.nullcontext(None)
     )
-    with session_context as shared_session:
+    with session_context as shared_session, contextlib.ExitStack() as cleanup:
         service = OutpaintFlexTensorService(
             args,
             context_parallel,
             from_profile=True,
             shared_session=shared_session,
         )
+        if getattr(args, "shared_buffers", False):
+            cleanup.callback(service.cache.close)
         context_parallel.barrier()
         if _leader_requested_shutdown(shutdown, signal_handlers, context_parallel):
             LOGGER.info("Shutdown requested during service construction")
@@ -1202,6 +1231,11 @@ def parse_args() -> argparse.Namespace:
 
     server = subparsers.add_parser("serve", help="Start a from-profile HTTP server.")
     add_common(server)
+    server.add_argument(
+        "--shared-buffers",
+        action="store_true",
+        help="Restore both stage profiles into one shared GPU pool (text encoder remains private)",
+    )
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8020)
     server.add_argument("--warmup-output-path", default="/workspace/outputs/ltx23_outpaint_warmup.mp4")
@@ -1222,6 +1256,8 @@ def parse_args() -> argparse.Namespace:
 
     args = parser.parse_args()
     if args.command == "serve" and args.shm_namespace is not None:
+        if args.shared_buffers:
+            parser.error("--shared-buffers cannot be combined with --shm-namespace; choose GPU sharing or host SHM")
         try:
             flextensor.SharedOffloadSession.validate_options(
                 args.shm_namespace,

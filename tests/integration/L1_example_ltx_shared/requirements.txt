@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Last upstream revision before LipDub was renamed to Dub-It; both existing example APIs are present.
+# https://github.com/Lightricks/LTX-2/commit/10c99798cd4077d3fb1afd19e5285067935c0456
+ltx-core @ https://github.com/Lightricks/LTX-2/archive/9377758131b1ffde4b7f766804590a6617bf2ab9.tar.gz#subdirectory=packages/ltx-core
+ltx-pipelines @ https://github.com/Lightricks/LTX-2/archive/9377758131b1ffde4b7f766804590a6617bf2ab9.tar.gz#subdirectory=packages/ltx-pipelines
+# Match the Gemma integration in the pinned upstream lockfile, rather than resolving a new Transformers API.
+# https://github.com/Lightricks/LTX-2/blob/9377758131b1ffde4b7f766804590a6617bf2ab9/uv.lock
+transformers==4.57.6
+imageio-ffmpeg>=0.6.0
+# PyTorch 2.8 supplies NCCL 2.27.3, avoiding 2.26.2's illegal memory accesses on multi-GPU Blackwell.
+# https://github.com/pytorch/pytorch/issues/152780
+torch==2.8.0
+torchaudio==2.8.0

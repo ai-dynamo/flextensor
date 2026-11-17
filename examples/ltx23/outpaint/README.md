@@ -26,6 +26,65 @@ Related upstream references:
 - [Gemma text encoder](https://huggingface.co/google/gemma-3-12b-it-qat-q4_0-unquantized)
 - [Official `ICLoraPipeline` source](https://github.com/Lightricks/LTX-2/blob/main/packages/ltx-pipelines/src/ltx_pipelines/ic_lora.py)
 
+## Share GPU buffers between diffusion stages
+
+Add `--shared-buffers` to the existing `serve_infer.py serve` command below.
+Create profiles with the usual `profile` command first; this option is only
+for serving. The default retains separate GPU storage per stage.
+
+The FlexTensor integration is split into two pieces:
+
+- `RequestTransformerCache` builds the LTX models and restores their profiles.
+- [`SharedStageBuffers`](../_shared_stages.py) owns preparation, allocation,
+  stage claims and release, without HTTP or media-processing code.
+
+At startup, both `stage_1` and `stage_2` are restored before `pool.allocate()`.
+The shared allocation therefore fits the larger layout even if stage 2 is
+larger. Their saved streaming schedules are preserved: this option shares
+streaming buffers, not full-model residency. Private resident weights and
+activations still consume GPU memory separately.
+
+```mermaid
+sequenceDiagram
+    participant Server
+    participant FT as FlexTensor
+    participant Pool as Shared GPU buffers
+    Server->>FT: Restore stage 1 and stage 2 profiles
+    Server->>Pool: allocate() for the larger layout
+    Server->>FT: claim_memory(stage1, prepare_weights=False)
+    FT->>Pool: Stage 1 denoising forwards
+    FT-->>Server: Release stage 1 claim
+    Note over Server: Spatial upsampling
+    Server->>FT: claim_memory(stage2, prepare_weights=False)
+    FT->>Pool: Stage 2 denoising forwards
+    FT-->>Server: Release stage 2 claim
+    Note over Server: Decode and return video
+```
+
+Claims cover one complete diffusion stage, not the HTTP request containing
+both stages. A stage exception exits its claim before request recovery; a
+startup failure releases even a partially restored second manager. Shutdown
+releases both stage managers. Gemma, the VAE, conditioning and upsampling
+remain outside this pool and keep their existing placement.
+
+Offline lifecycle tests and small-model CUDA regressions cover the integration.
+The [full-checkpoint L1 suite](../../../tests/integration/L1_example_ltx_shared/README.md)
+compares private and shared buffers, outputs, repeated requests, recovery and GPU
+memory. A passing run in the target environment is required before deployment.
+
+`--shared-buffers` cannot be combined with `--shm-namespace`: the CLI rejects
+this combination before distributed initialization or model loading. Use the
+direct serving command without SHM; the NGINX launcher enables SHM and does
+not enable GPU sharing automatically.
+
+With context parallelism each rank owns its own local GPU pool. Full-checkpoint
+L1 passed for CP1, CP2 and CP4. Peak allocated GPU memory fell by **1.07 GiB**
+on A100 80 GB (CP1), **1.26 GiB per GPU** on H100 (CP2), and **1.31 GiB per GPU**
+on RTX PRO 6000 Blackwell (CP4), compared with private buffers. These measurements
+use 49 frames at 256×256, not production-sized videos; see the
+[L1 measurements](../../../tests/integration/L1_example_ltx_shared/README.md#measured-gpu-memory)
+for buffer sizes, runtime and methodology. CP8 is not covered by this CI matrix.
+
 ## Files
 
 - `serve_infer.py`: FlexTensor-only profile and serving entrypoint.

@@ -79,6 +79,12 @@ per replica. They compare context-parallel configurations, not FlexTensor agains
 
 </details>
 
+**Share stage buffers to free more GPU memory.** In separate full-checkpoint tests,
+LipDub and Outpaint saved **1.06–1.31 GiB of peak allocated memory per GPU** with
+`--shared-buffers` versus private stage buffers, while passing output-parity checks.
+These tests used 49-frame, 256×256 videos on one to four GPUs, not the longer-video workload above.
+[See the measurements and test setup →](tests/integration/L1_example_ltx_shared/README.md#measured-gpu-memory)
+
 ### Cosmos-Transfer2.5: from out of memory to a finished video on a desktop GPU
 
 The reference recipe calls for roughly **65 GB of GPU memory**. The FlexTensor example completed
