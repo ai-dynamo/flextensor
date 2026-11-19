@@ -300,6 +300,10 @@ class NoOpTensorManager:
         # Disabled offload never builds a loader, so there is nothing to replan.
         return False
 
+    @property
+    def ans_planning_cleanup(self) -> None:
+        return None
+
     def clear_replan_state(self) -> None:
         pass
 

@@ -15,6 +15,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from flextensor import offload_state_builder
 from flextensor.config import OffloadConfig
+from flextensor.host_pinning import HostPinner, HostPinRegistry
 from flextensor.model_state_capture import capture_model_state
 from flextensor.strategy import BlockStrategyData, StrategyResult
 
@@ -167,6 +168,7 @@ def test_budget_excludes_gpu_memory_kept_by_ans_planning(
         torch.device("cuda:1"),
         memory_stats={64: 0.1},
         tensors={},
+        host_pinner=HostPinner(HostPinRegistry()),
     )
     assert reserve.call_count == 1 and reserve.call_args.args[2] == torch.device("cuda:1")
     # The strategy leaves the codec's footprint free; the stored budget keeps it as runtime CPU-ANS headroom.
@@ -206,12 +208,57 @@ def test_failed_ans_planning_builds_the_raw_strategy_and_times_every_block(
         torch.device("cuda:0"),
         memory_stats={64: 0.1},
         tensors={id(parameter): parameter for parameter in model.parameters()},
+        host_pinner=HostPinner(HostPinRegistry()),
     )
     # The configured strategy itself ran, on the raw transfer table rather than the ANS cost.
     assert compute.call_count == 1 and compute.call_args.args[1] == {64: 0.1}
     assert f"CPU-ANS planning unavailable, timing every block instead: {error}" in caplog.text
     assert "Set cpu_ans_planning=False or FT_CPU_ANS_PLANNING=0" in caplog.text
     assert state.ans_plan == {}
+
+
+@pytest.mark.parametrize("host_pinner", [None, HostPinner()], ids=["missing", "torch"])
+def test_planning_enabled_builder_requires_raw_host_pinner_before_measurement(
+    bootstrap_module: Any, monkeypatch: pytest.MonkeyPatch, model: StorageModel, host_pinner: HostPinner | None
+) -> None:
+    from flextensor.compression import planning
+
+    measured = Mock(side_effect=AssertionError("Calibration started without the raw pinner"))
+    monkeypatch.setattr(planning, "measure_planning_inputs", measured)
+    with pytest.raises(bootstrap_module.VllmFlexTensorV2Error, match="supply it or set cpu_ans_planning=False"):
+        bootstrap_module.state_builder.build_conservative_state(
+            scan_model(bootstrap_module, model),
+            OffloadConfig(cpu_ans_enabled=True),
+            torch.device("cuda:0"),
+            memory_stats={64: 0.1},
+            tensors={id(parameter): parameter for parameter in model.parameters()},
+            host_pinner=host_pinner,
+        )
+    measured.assert_not_called()
+
+
+def test_vllm_builder_does_not_swallow_or_translate_calibration_cleanup_error(
+    bootstrap_module: Any, monkeypatch: pytest.MonkeyPatch, model: StorageModel
+) -> None:
+    from flextensor.compression import planning
+
+    pinner = HostPinner(HostPinRegistry())
+    resources = planning._CalibrationResources(pinner, Mock(spec=torch.cuda.Stream), None)
+    error = planning.CalibrationCleanupError(resources)
+    measured = Mock(side_effect=error)
+    monkeypatch.setattr(planning, "measure_planning_inputs", measured)
+    with pytest.raises(planning.CalibrationCleanupError) as raised:
+        bootstrap_module.state_builder.build_conservative_state(
+            scan_model(bootstrap_module, model),
+            OffloadConfig(cpu_ans_enabled=True),
+            torch.device("cuda:0"),
+            memory_stats={64: 0.1},
+            tensors={id(parameter): parameter for parameter in model.parameters()},
+            host_pinner=pinner,
+        )
+    assert raised.value is error
+    assert measured.call_args.kwargs == {"host_pinner": pinner, "use_shm": False}
+    error.close()
 
 
 @pytest.mark.parametrize("loader_type", ["strategy", "allocation_block_transfer", "raw_block_transfer"])

@@ -17,7 +17,9 @@ import torch
 
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.config import OFFLOAD_TRANSFER_MODES, OffloadConfig, resolve_load_strategy
+from flextensor.core.transfer import TransferStreamSynchronizationError
 from flextensor.gpu_budget import STATE_ADOPTION_GPU_RESERVE_BYTES, CUDAMemorySnapshot, ans_codec_reserve_bytes
+from flextensor.host_pinning import HostPinner  # noqa: TC001 - beartype resolves annotations at runtime.
 from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
 from flextensor.model_offload_scan import LoadedModelScan  # noqa: TC001 - beartype resolves annotations at runtime.
 from flextensor.state_handler import TensorManagerState
@@ -329,9 +331,10 @@ def _ans_planning_strategy(
     config: OffloadConfig,
     device_gpu: torch.device,
     log: logging.Logger,
+    host_pinner: HostPinner,
 ) -> Strategy:
-    """``strategy`` planning with CPU-ANS cost; unchanged if calibration or sampling fails."""
-    from flextensor.compression.planning import SKIP_PLANNING_HINT, measure_planning_inputs
+    """``strategy`` planning with CPU-ANS cost; unchanged on safely cleaned-up calibration failures."""
+    from flextensor.compression.planning import SKIP_PLANNING_HINT, CalibrationCleanupError, measure_planning_inputs
     from flextensor.strategy.cpu_ans import AnsPlannedStrategy
 
     layers = {tensor.tensor_id: layer.label for layer in layer_stats for tensor in layer.tensors}
@@ -342,7 +345,11 @@ def _ans_planning_strategy(
             MemoryTransferInterpolator(memory_stats),
             device_gpu,
             config.ans_buffer_bytes,
+            host_pinner=host_pinner,
+            use_shm=config.shm_enabled,
         )
+    except (CalibrationCleanupError, TransferStreamSynchronizationError):
+        raise
     except (RuntimeError, ValueError) as error:
         log.warning("CPU-ANS planning unavailable, timing every block instead: %s. %s", error, SKIP_PLANNING_HINT)
         return strategy
@@ -387,8 +394,12 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
     logger: logging.Logger | None = None,
     external_gpu_resident_bytes: int = 0,
     tensors: Mapping[int, torch.Tensor] | None = None,
+    host_pinner: HostPinner | None = None,
 ) -> TensorManagerState:
-    """``tensors`` (the live candidates by ``tensor_id``) enable ``config.cpu_ans_planning``."""
+    """``tensors`` enable ``config.cpu_ans_planning`` with the raw benchmark's ``host_pinner``.
+
+    A planning caller borrows the pinner and must retry ``CalibrationCleanupError.close()`` if cleanup fails.
+    """
     loader_type = config.transfer_mode
     if type(external_gpu_resident_bytes) is not int or external_gpu_resident_bytes < 0:
         raise OffloadStateBuildError(
@@ -438,8 +449,15 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
     strategy_name = type(strategy).__name__
     ans_tensors = tensors if config.cpu_ans_enabled and config.cpu_ans_planning else None
     if ans_tensors is not None:
+        if host_pinner is None or host_pinner.registry is None:
+            raise OffloadStateBuildError(
+                "CPU-ANS planning requires the raw benchmark's host_pinner with pinned_memory_mode='host_register'; "
+                "supply it or set cpu_ans_planning=False"
+            )
         # Before the snapshot: the codec, kernels and calibration keep GPU memory the budget must not count.
-        strategy = _ans_planning_strategy(strategy, layer_stats, memory_stats, ans_tensors, config, device_gpu, log)
+        strategy = _ans_planning_strategy(
+            strategy, layer_stats, memory_stats, ans_tensors, config, device_gpu, log, host_pinner
+        )
     snapshot = CUDAMemorySnapshot.capture(device_gpu)
     target_device = device_gpu
     current_gpu_storage = {

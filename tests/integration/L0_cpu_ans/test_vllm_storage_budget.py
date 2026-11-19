@@ -22,6 +22,7 @@ from torch import nn
 
 import flextensor as ft
 from flextensor.contrib.vllm.v2.model_scan import scan_loaded_model
+from flextensor.host_pinning import HostPinner, HostPinRegistry
 from flextensor.model_state_capture import capture_model_state
 from flextensor.strategy import NthLayerStrategy
 from flextensor.tensor_processors import compute_reachable_tensor_map
@@ -110,9 +111,16 @@ def test_cpu_ans_plan_is_built_into_state_and_followed_untimed(
         ans_buffer_bytes=2 << 20,
     )
     tensors = {id(tensor): tensor for tensor in model.parameters()}
+    pinner = HostPinner(HostPinRegistry())
     state = state_builder.build_conservative_state(
-        scan, config, device, memory_stats=benchmark_memory_transfers(scan.layer_stats, device), tensors=tensors
+        scan,
+        config,
+        device,
+        memory_stats=benchmark_memory_transfers(scan.layer_stats, device, host_pinner=pinner),
+        tensors=tensors,
+        host_pinner=pinner,
     )
+    assert not pinner.registry  # Calibration releases each payload before state takeover.
     assert state.ans_plan
     assert set(state.ans_plan) == {label for label, row in state.load_strategy.items() if row}
     assert planning.measure is runtime.measure

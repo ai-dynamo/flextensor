@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from flextensor.collectors import LayerStatistics, TensorStatistics  # noqa: TC001
 from flextensor.config import OffloadConfig  # noqa: TC001
 from flextensor.contrib.vllm.v2.errors import VllmFlexTensorV2Error
+from flextensor.host_pinning import HostPinner  # noqa: TC001 - beartype resolves annotations at runtime.
 from flextensor.model_offload_scan import LoadedModelScan  # noqa: TC001
 from flextensor.offload_state_builder import OffloadStateBuildError
 from flextensor.offload_state_builder import _compute_strategy_result as _shared_compute_strategy_result
@@ -97,6 +98,7 @@ def build_conservative_state(
     memory_stats: dict[int, float],
     external_gpu_resident_bytes: int = 0,
     tensors: Mapping[int, torch.Tensor] | None = None,
+    host_pinner: HostPinner | None = None,
 ) -> TensorManagerState:
     try:
         return _shared_build_conservative_state(
@@ -107,6 +109,7 @@ def build_conservative_state(
             logger=LOGGER,
             external_gpu_resident_bytes=external_gpu_resident_bytes,
             tensors=tensors,
+            host_pinner=host_pinner,
         )
     except OffloadStateBuildError as error:
         raise _translate_build_error(error) from error

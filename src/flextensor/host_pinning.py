@@ -689,20 +689,28 @@ class HostPinner:
             nbytes: Size of the block in bytes.
             zeroed: Whether the block must start zero-filled; otherwise its contents are undefined.
         """
-        if self._block_registry is not None and nbytes > 0 and _ANONYMOUS_MAPPINGS:
-            huge_page_bytes = _huge_page_bytes()
-            with self._placement.first_touch():
-                block = _block_buffer(nbytes, huge_page_bytes)
-                self._block_registry.pin_in_place(block)
-            if 0 < huge_page_bytes <= nbytes:
-                _check_huge_page_backing(block, huge_page_bytes)
-            return block
-        block = (
-            torch.zeros(nbytes, dtype=torch.uint8, device="cpu")
-            if zeroed
-            else torch.empty(nbytes, dtype=torch.uint8, device="cpu")
-        )
-        return self.pin(block)
+        block: torch.Tensor | None = None
+        try:
+            if self._block_registry is not None and nbytes > 0 and _ANONYMOUS_MAPPINGS:
+                huge_page_bytes = _huge_page_bytes()
+                with self._placement.first_touch():
+                    block = _block_buffer(nbytes, huge_page_bytes)
+                    self._block_registry.pin_in_place(block)
+                if 0 < huge_page_bytes <= nbytes:
+                    _check_huge_page_backing(block, huge_page_bytes)
+                return block
+            block = (
+                torch.zeros(nbytes, dtype=torch.uint8, device="cpu")
+                if zeroed
+                else torch.empty(nbytes, dtype=torch.uint8, device="cpu")
+            )
+            return self.pin(block)
+        except BaseException as error:
+            # A caller retiring individual allocations must also own backing whose registration or
+            # post-registration check failed before allocate() returned. The registry still owns its pin.
+            if block is not None:
+                error.__dict__["_host_allocation_owner"] = block
+            raise
 
     def release(self, block: torch.Tensor) -> None:
         """Unregister a block returned by :meth:`allocate` before dropping it early.

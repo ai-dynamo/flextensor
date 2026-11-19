@@ -144,6 +144,7 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         self._runtime_manager: OffloadManager | None = None
         self._runtime_state: TensorManagerState | None = None
         self._state_built = False
+        self._ans_planning_cleanup: Any = None
         self.profile_rejection_reason: str | None = None
         self.last_coordinate: tuple[int, int] | None = None
 
@@ -282,6 +283,11 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
             sum(parameter.untyped_storage().nbytes() for parameter, _names in parameters),
         )
 
+    def _close_ans_planning(self) -> None:
+        if self._ans_planning_cleanup is not None:
+            self._ans_planning_cleanup.close()
+            self._ans_planning_cleanup = None
+
     def build_state(
         self,
         model: nn.Module,
@@ -302,6 +308,7 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
                 a speculative draft model. Tensors of ``model`` that share their storage stay on GPU, and their
                 unshared GPU bytes count against ``max_gpu_mem_fraction``.
         """
+        self._close_ans_planning()
         if not self._post_init_validated:
             raise VllmFlexTensorV2Error("state construction requires successful bootstrap post_init")
         if self._state_built:
@@ -363,16 +370,29 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
                 for layer in scan_result.layer_stats
                 for tensor in layer.tensors
             }
+        try:
+            state = state_builder.build_conservative_state(
+                scan_result,
+                config,
+                resolved_device,
+                memory_stats=memory_stats,
+                external_gpu_resident_bytes=external_bytes,
+                tensors=tensors,
+                host_pinner=host_pinner,
+            )
+        except RuntimeError as error:
+            if tensors is not None:
+                self._retain_ans_planning_cleanup(error)
+            raise
         self._state_built = True
         self._live_units.clear()
-        return state_builder.build_conservative_state(
-            scan_result,
-            config,
-            resolved_device,
-            memory_stats=memory_stats,
-            external_gpu_resident_bytes=external_bytes,
-            tensors=tensors,
-        )
+        return state
+
+    def _retain_ans_planning_cleanup(self, error: RuntimeError) -> None:
+        from flextensor.compression.planning import CalibrationCleanupError
+
+        if isinstance(error, CalibrationCleanupError):
+            self._ans_planning_cleanup = error
 
     def takeover(
         self,
@@ -461,6 +481,11 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         if self._runtime_state is None:
             raise VllmFlexTensorV2Error("runtime state is unavailable before successful takeover")
         return self._runtime_state
+
+    @property
+    def ans_planning_cleanup(self) -> Any:
+        """The retained ``CalibrationCleanupError`` whose cleanup must be retried, or ``None``."""
+        return self._ans_planning_cleanup
 
     def reset_offload_timing_sampling(self) -> None:
         if self._runtime_manager is not None:

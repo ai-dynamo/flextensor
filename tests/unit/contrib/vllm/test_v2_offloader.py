@@ -10,14 +10,16 @@ import sys
 import types
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import Mock
 from weakref import ref
 
 import pytest
 import torch
 from torch import nn
 
-from flextensor.collectors import LayerStatistics
+from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.config import OffloadConfig
+from flextensor.host_pinning import HostPinner, HostPinRegistry
 from flextensor.state_handler import TensorManagerState
 
 from ._v2_test_utils import (
@@ -555,6 +557,56 @@ def test_build_state_benchmarks_transfers_for_every_profile_mode(
     expected_layer_stats = merged.layer_stats if profile_mode == "accepted" else scan.layer_stats
     assert benchmark_calls == [(expected_layer_stats, device, {"host_pinner": None})]
     assert build_calls[0][1].get("memory_stats") is benchmark_result
+
+
+@pytest.mark.parametrize("failure", [False, True], ids=["success", "retry-cleanup"])
+def test_planning_borrows_the_raw_benchmark_pinner_and_retains_failed_cleanup(
+    bootstrap_module, monkeypatch, failure: bool
+) -> None:
+    from flextensor.compression import planning
+
+    offloader = bootstrap_module.VllmBootstrapOffloader()
+    offloader._post_init_validated = True
+    model = nn.Linear(4, 4, bias=False)
+    offloader._live_units = [(0, 0, model)]
+    device = torch.device("cuda:0")
+    pinner = HostPinner(HostPinRegistry())
+    config = OffloadConfig(cpu_ans_enabled=True)
+    tensors = [TensorStatistics(tensor_id=id(model.weight), name="weight", size_bytes=64, load_time_ms=0.1)]
+    scan = SimpleNamespace(layer_stats=[LayerStatistics(label="unit", tensors=tensors, duration=1.0)])
+    monkeypatch.setattr(bootstrap_module.state_builder, "resolve_cuda_device", lambda _device: device)
+    monkeypatch.setattr(bootstrap_module.model_scan, "scan_loaded_model", lambda *_args, **_kwargs: scan)
+    make_pinner = Mock(return_value=pinner)
+    monkeypatch.setattr(bootstrap_module, "make_host_pinner", make_pinner)
+    benchmark = Mock(return_value={64: 0.1})
+    monkeypatch.setattr(bootstrap_module, "benchmark_memory_transfers", benchmark)
+    expected = object.__new__(TensorManagerState)
+    build = Mock(return_value=expected)
+    monkeypatch.setattr(bootstrap_module.state_builder, "build_conservative_state", build)
+    stream = Mock(spec=torch.cuda.Stream)
+    resources = planning._CalibrationResources(pinner, stream, None)
+    pending = planning.CalibrationCleanupError(resources)
+    if failure:
+        build.side_effect = [pending, expected]
+        with pytest.raises(planning.CalibrationCleanupError):
+            offloader.build_state(model, config, device)
+        assert offloader._ans_planning_cleanup is pending
+        assert not offloader._state_built and offloader._live_units == [(0, 0, model)]
+        stream.synchronize.side_effect = RuntimeError("injected pending calibration")
+        with pytest.raises(RuntimeError, match="injected pending calibration"):
+            offloader.build_state(model, config, device)
+        assert build.call_count == 1 and benchmark.call_count == 1
+        stream.synchronize.side_effect = None
+    assert offloader.build_state(model, config, device) is expected
+    assert offloader._ans_planning_cleanup is None and offloader._state_built and not offloader._live_units
+    assert all(
+        call.args == (True, config.pinned_memory_mode) and call.kwargs == {"device": device}
+        for call in make_pinner.call_args_list
+    )
+    assert all(call.kwargs["host_pinner"] is pinner for call in benchmark.call_args_list)
+    assert all(call.kwargs["host_pinner"] is pinner for call in build.call_args_list)
+    assert build.call_args.kwargs["tensors"] == {id(model.weight): model.weight}
+    assert not pinner.registry
 
 
 def test_takeover_releases_adopted_default_manager_when_proxy_has_no_manager(

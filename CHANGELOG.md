@@ -49,10 +49,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - Place host blocks, SHM segments and CPU-ANS payloads on the GPU-local NUMA node on hosts with several NUMA nodes.
   A memory or CPU binding you set still wins, and a warning names remote host memory above 1% of pinned memory.
   Offload profiles saved on such hosts still load; re-create them to measure the new placement.
-- CPU-ANS releases host memory block by block: a compressed block's raw copy is freed as soon as calibration keeps
-  it, a state takeover frees each source as its block is built, and encoded payloads are written into their own
-  page-aligned mapping and registered in place instead of being copied, so startup no longer keeps both a raw and
-  a compressed copy of every block.
+- CPU-ANS now releases each accepted block's raw copy before encoding the next block; state takeover frees sources as
+  their blocks are built. Private payloads use the same huge-page-eligible allocation as raw in planning and execution,
+  with one extra compressed host buffer and CPU copy for the active block during startup. SHM backing is unchanged.
 - **Breaking:** Extend modules in place during `offload()`. Until `release()`, use managed forwards and avoid exact-type
   checks and whole-model pickling. Apply or remove pruning and parametrizations before offload or after release;
   see [the lifecycle contract](docs/explanation/phases.md).
@@ -141,8 +140,8 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   an `AttributeError` or "before inference mode is initialized". Include the original exception and traceback in logs.
 - Fix strategy-profile restore failing with `Expected all tensors to be on the same device`
   when weights outside `include_patterns` stay on GPU.
-- Release independent memory pools even if profile teardown fails. Stop cleanup on transfer synchronization failures
-  to retain ownership of pinned storage still in use.
+- Release independent memory pools even if profile teardown fails. Retain pinned storage still in use after transfer
+  synchronization failures. Failed CPU-ANS planning cleanup still attempts vLLM shutdown and reports the original error.
 - Save `profile.json` with plain-file permissions (`0o666` masked by the umask, typically `0o644`) instead of `0o600`,
   so another user can load it; saving over an existing profile fixes its mode.
   Sync the profile and its directory entries to disk before the save returns.

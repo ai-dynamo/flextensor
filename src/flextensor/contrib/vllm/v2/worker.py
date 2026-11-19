@@ -238,6 +238,15 @@ def _publish_model_to_runner(model_runner: _ModelRunner, raw_model: nn.Module, p
         raise VllmFlexTensorV2Error("could not publish OffloadModelProxy through model runner")
 
 
+def _record_shutdown_error(primary: BaseException | None, error: BaseException, action: str) -> BaseException:
+    """Keep the first failure without capturing resource-owning tracebacks in a runtime-checked closure."""
+    if primary is None:
+        return error
+    if add_note := getattr(primary, "add_note", None):
+        add_note(f"FlexTensor shutdown also failed while {action}: {error!r}")
+    return primary
+
+
 class FlexTensorOffloadWorker(Worker):
     """State-takeover worker for FlexTensor vLLM integration v2."""
 
@@ -246,6 +255,8 @@ class FlexTensorOffloadWorker(Worker):
         *args: Any,
         **kwargs: Any,
     ) -> None:
+        if getattr(self, "_flextensor_failed_ans_planning", None) is not None:
+            raise VllmFlexTensorV2Error("CPU-ANS planning cleanup is pending; retry shutdown() before loading a model")
         if self.device.index is None:
             raise VllmFlexTensorV2Error(f"worker CUDA device must have an explicit index, got {self.device}")
         offload_config = load_config(gpu_device=self.device.index)
@@ -326,6 +337,7 @@ class FlexTensorOffloadWorker(Worker):
         previous = get_offloader()
         _validate_native_offloader(previous)
         manager_active = False
+        bootstrap_offloader: VllmBootstrapOffloader | None = None
         try:
             bootstrap_offloader = VllmBootstrapOffloader()
             set_offloader(bootstrap_offloader)
@@ -373,6 +385,10 @@ class FlexTensorOffloadWorker(Worker):
             self._flextensor_replay_patch: inference_profile.ReplayPatch | None = None
             LOGGER.info("FlexTensor vLLM state takeover complete")
         except Exception:
+            pending = bootstrap_offloader.ans_planning_cleanup if bootstrap_offloader is not None else None
+            if pending is not None:
+                # No runtime manager exists yet; keep the calibration stream/pinner reachable for shutdown retry.
+                self._flextensor_failed_ans_planning = pending
             try:
                 if manager_active:
                     flextensor.release()
@@ -380,7 +396,7 @@ class FlexTensorOffloadWorker(Worker):
                 set_offloader(previous)
             LOGGER.exception(
                 "FlexTensor vLLM load failed: last_coordinate=%s",
-                getattr(locals().get("bootstrap_offloader"), "last_coordinate", None),
+                bootstrap_offloader.last_coordinate if bootstrap_offloader is not None else None,
             )
             raise
 
@@ -422,6 +438,7 @@ class FlexTensorOffloadWorker(Worker):
         cleanup = session.close
         cleanup_registered = False
         cleanup_failed = False
+        bootstrap_offloader: VllmBootstrapOffloader | None = None
         try:
             atexit.register(cleanup)
             cleanup_registered = True
@@ -501,7 +518,7 @@ class FlexTensorOffloadWorker(Worker):
                 LOGGER.exception("FlexTensor could not restore the native vLLM offloader after SHM load failure")
             LOGGER.exception(
                 "FlexTensor vLLM SHM load failed: last_coordinate=%s cleanup_failed=%s",
-                getattr(locals().get("bootstrap_offloader"), "last_coordinate", None),
+                bootstrap_offloader.last_coordinate if bootstrap_offloader is not None else None,
                 cleanup_failed,
             )
             raise
@@ -605,6 +622,16 @@ class FlexTensorOffloadWorker(Worker):
         )
 
     def shutdown(self) -> None:  # noqa: C901 - all teardown stages run while retaining the first failure.
+        primary_error: BaseException | None = None
+        pending = getattr(self, "_flextensor_failed_ans_planning", None)
+        if pending is not None:
+            try:
+                pending.close()
+            except BaseException as error:
+                # Retain in-flight calibration owners without blocking independent vLLM teardown.
+                primary_error = _record_shutdown_error(primary_error, error, "closing CPU-ANS planning resources")
+            else:
+                del self._flextensor_failed_ans_planning
         replay_patch = getattr(self, "_flextensor_replay_patch", None)
         if replay_patch is not None:
             inference_profile.restore_cudagraph_replay(replay_patch)
@@ -612,57 +639,48 @@ class FlexTensorOffloadWorker(Worker):
         try:
             previous = self._flextensor_previous_offloader
         except AttributeError:
-            super().shutdown()
-            return
-        _get_offloader, set_offloader = _offloader_api()
-        shared_lifecycle = getattr(self, "_flextensor_shared_lifecycle", False)
-        shared_session = getattr(self, "_flextensor_shared_session", None)
-        primary_error: BaseException | None = None
-
-        def record_error(error: BaseException, action: str) -> None:
-            nonlocal primary_error
-            if primary_error is None:
-                primary_error = error
-            elif add_note := getattr(primary_error, "add_note", None):
-                add_note(f"FlexTensor shutdown also failed while {action}: {error!r}")
-
-        try:
-            set_offloader(previous)
-        except BaseException as error:
-            record_error(error, "restoring the native vLLM offloader")
-
-        cleanup_succeeded = False
-        try:
-            if shared_lifecycle:
-                if shared_session is not None:
-                    shared_session.close(preserve_models=False)
-            else:
-                flextensor.release()
-        except BaseException as error:
-            record_error(error, "closing the FlexTensor runtime")
+            pass  # Pre-runtime failure: no FlexTensor runtime to release.
         else:
-            cleanup_succeeded = True
-
-        if shared_lifecycle and cleanup_succeeded:
+            _get_offloader, set_offloader = _offloader_api()
+            shared_lifecycle = getattr(self, "_flextensor_shared_lifecycle", False)
+            shared_session = getattr(self, "_flextensor_shared_session", None)
             try:
-                cleanup = getattr(self, "_flextensor_atexit_cleanup", None)
-                if cleanup is not None:
-                    atexit.unregister(cleanup)
+                set_offloader(previous)
             except BaseException as error:
-                record_error(error, "unregistering the SHM atexit cleanup")
-            else:
-                if hasattr(self, "_flextensor_shared_session"):
-                    del self._flextensor_shared_session
-                if hasattr(self, "_flextensor_atexit_cleanup"):
-                    del self._flextensor_atexit_cleanup
+                primary_error = _record_shutdown_error(primary_error, error, "restoring the native vLLM offloader")
 
-        if primary_error is None:
-            del self._flextensor_previous_offloader
+            cleanup_succeeded = False
+            try:
+                if shared_lifecycle:
+                    if shared_session is not None:
+                        shared_session.close(preserve_models=False)
+                else:
+                    flextensor.release()
+            except BaseException as error:
+                primary_error = _record_shutdown_error(primary_error, error, "closing the FlexTensor runtime")
+            else:
+                cleanup_succeeded = True
+
+            if shared_lifecycle and cleanup_succeeded:
+                try:
+                    cleanup = getattr(self, "_flextensor_atexit_cleanup", None)
+                    if cleanup is not None:
+                        atexit.unregister(cleanup)
+                except BaseException as error:
+                    primary_error = _record_shutdown_error(primary_error, error, "unregistering the SHM atexit cleanup")
+                else:
+                    if hasattr(self, "_flextensor_shared_session"):
+                        del self._flextensor_shared_session
+                    if hasattr(self, "_flextensor_atexit_cleanup"):
+                        del self._flextensor_atexit_cleanup
+
+            if primary_error is None:
+                del self._flextensor_previous_offloader
 
         try:
             super().shutdown()
         except BaseException as error:
-            record_error(error, "shutting down the vLLM worker")
+            primary_error = _record_shutdown_error(primary_error, error, "shutting down the vLLM worker")
 
         if primary_error is not None:
             raise primary_error

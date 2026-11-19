@@ -75,6 +75,7 @@ def _install_bootstrap_fakes(  # noqa: C901
     class BootstrapOffloader:
         last_coordinate = (0, 1)
         profile_rejection_reason = None
+        ans_planning_cleanup = None
 
         def __init__(self) -> None:
             fail_construction("bootstrap-constructor")

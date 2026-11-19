@@ -172,8 +172,8 @@ each trap on the cheaper of a raw copy and an ANS upload plus decode, so it can
 offload more where compression pays off, and each offloaded block is set to ANS or
 raw from that plan instead of the timing comparison in step 3 above. Correctness
 checks are unchanged: every compressed block is still verified byte-exact, and a
-block that fails admission stays raw. If planning cannot run, for example when
-calibration fails, every block is timed instead.
+block that fails admission stays raw. If planning cannot run and cleanup succeeds,
+for example after a fit or admission failure, every block is timed instead.
 
 Planning measures two inputs on the GPU before the strategy runs, once per model;
 replans reuse them:
@@ -184,7 +184,9 @@ replans reuse them:
    payload. Sizes up to 256 MiB keep the fastest of two passes; larger sizes, which
    double up to the largest layer as GPU and host memory allow, are measured once.
    The fit is a floor up to a knee (one chunk's decode latency), then a line or a
-   flat step where decode past the knee hides behind the upload.
+   flat step where decode past the knee hides behind the upload. For private
+   offloading, calibration and execution use the same final host-allocation policy
+   as raw blocks, including huge-page eligibility; see [Pinned-memory footprint](#pinned-memory-footprint).
 2. **Ratio sampling.** 1024 chunks of 1 MiB, the codec's chunk size, are spread over
    each layer's bytes and compressed; only their compressed lengths are kept. Each
    weight gets the ratio of its own chunks, so any subset of a layer can be priced.
@@ -203,7 +205,14 @@ lists every measured size, `CPU-ANS planning inputs` reports the fitted decode
 model and the time each input took, `CPU-ANS plan` shows how many blocks and GiB
 use ANS, and each block logs `decision=ans reason=plan` or `decision=raw
 reason=plan`. `CPU-ANS planning unavailable, timing every block instead` means
-planning fell back to timing every block.
+planning fell back to timing every block. Failed transfer synchronization or payload
+cleanup aborts setup instead of falling back with resources still in use; `release()`
+retries manager-owned cleanup. A vLLM worker retries its pre-runtime planning cleanup
+in `shutdown()` and blocks loading another model until that cleanup succeeds. If the
+retry fails, the worker keeps the calibration buffers alive but still attempts vLLM's
+independent teardown, then re-raises the planning cleanup error. Any later shutdown
+failure is attached to that error. A persistent CUDA device fault may require a process
+restart; attempting teardown does not guarantee device recovery.
 
 `cpu_ans_planning=False` (`FT_CPU_ANS_PLANNING=0`) plans raw transfers and times
 every selected block. It is a testing switch for comparison and may be removed in a
@@ -324,13 +333,28 @@ pinned allocator can round allocations up to a power of two and retain freed blo
 For example, a 4 MiB raw block compressed to just over 2 MiB can still occupy a
 4 MiB pinned allocation, before counting cached raw and scratch blocks.
 
-Private CPU-ANS payloads avoid this overhead: encoding writes each payload into its
-own page-aligned CPU mapping, which is registered in place with
-`cudaHostRegisterPortable` using the controller's existing host-pin registry, just
-like raw `"host_register"` offloading. CPU-ANS requires that mode for both retained
-raw blocks and compressed payloads. The payload's locked size is its compressed
-length rounded up to a system page, so large winners' pinned-memory savings approach
-their byte compression ratio. Shared payloads use the existing registered SHM mappings.
+Private CPU-ANS payloads use the same allocator as raw host blocks in both planning
+and execution. Once encoding determines the compressed length, FlexTensor allocates
+exactly that many bytes and copies the encoded bytes, including padding, into the
+final buffer. On Linux, every nonempty private payload gets its own page-aligned,
+zero-initialized anonymous mapping, just like raw host blocks. Registration first
+touches the pages with best-effort placement on the
+[GPU-local NUMA node](../glossary.md#gpu-local-numa-node), the host NUMA node nearest
+the GPU.
+
+With kernel support, allocations of at least one transparent huge page (typically
+2 MiB) additionally start on a huge-page boundary and receive `MADV_HUGEPAGE`
+advice before `cudaHostRegisterPortable`. Actual physical backing depends on the
+kernel; huge pages are not guaranteed. Smaller allocations and Linux hosts without
+huge-page support still use the same page-aligned mapping path.
+
+CPU-ANS requires `"host_register"` for both retained raw blocks and compressed payloads.
+Payloads are not rounded to a PyTorch pinned-allocation bucket or to the raw block's
+size. On Linux, a private payload's registered page footprint is its compressed
+length rounded up to a system page. Large winners' pinned-memory savings approach
+their byte compression ratio. Shared payloads and SHM calibration retain their
+existing policies; this private allocation change does not add huge-page backing
+to SHM.
 Rejected, replaced, and closed private payloads are unregistered after transfers
 finish; failed synchronization or cleanup retains ownership for retry.
 
@@ -350,11 +374,25 @@ can also prevent the whole process's pinned-memory reduction from matching the
 compression ratio. RSS includes pageable memory too; PyTorch's host allocator
 statistics do **not** include manually registered private or shared mappings.
 
-Startup holds a block's raw source next to its compressed candidate only until
-calibration keeps or rejects the candidate; a kept block's raw copy is freed right
-away. Verification decodes on the GPU, so no host copy is made. Codec scratch is
-bounded. Host admission accounts for payload pages as they are written, and for
-PyTorch pinned-allocation rounding against available system/container memory; shared publication additionally checks `/dev/shm`.
+Encoding still runs in bounded GPU batches through one reused pinned staging buffer
+into a temporary CPU mapping. Finalizing a private payload adds one CPU copy and,
+for the active block only, a second compressed buffer. Near that copy, a block with
+raw size R and compressed size C contributes roughly R + 2C host bytes, plus scratch
+and page alignment; this is not a whole-process memory estimate. The temporary mapping
+is dropped before retrieval timing. Once the candidate is verified, accepted and
+admitted, its raw copy is freed **before the next block encodes**. Rejected candidates
+keep their raw backing. Verification compares on GPU without a decoded host copy.
+
+Planning checks room for the sample, both compressed buffers and bounded codec scratch.
+Runtime admits temporary pages as they are written and the final allocation before
+copying. Admission accounts for page rounding and PyTorch's pinned-scratch rounding
+against available system/container memory. The host-allocation estimate includes a
+conservative extra-page allowance for potentially unaligned PyTorch allocations,
+including calibration samples and, where anonymous mappings are unavailable, fallback
+buffers. This allowance does not enlarge the final buffer or its registered range.
+Shared publication additionally checks `/dev/shm`. There is no extra inference-time copy or
+new GPU buffer for a fixed plan. Fresh calibration can change ANS selection or placement,
+so the existing decoder and resident GPU memory requirements can change with the plan.
 For each finite cgroup limit, including ancestor limits, admission subtracts inactive
 file cache from usage: `inactive_file` on cgroup v2 or `total_inactive_file` on v1,
 bounded by reported usage. This estimates reclaimable checkpoint page cache; it does

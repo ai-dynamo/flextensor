@@ -259,6 +259,8 @@ class TensorManagerProtocol(Protocol):
 
     @property
     def replan_source_weights_available(self) -> bool: ...
+    @property
+    def ans_planning_cleanup(self) -> Any: ...
 
     def set_model(self, model: nn.Module) -> None: ...
     def build_parameters_mapping(self, model: nn.Module | dict[str, torch.Tensor]) -> None: ...
@@ -2748,16 +2750,30 @@ class OffloadManager:
         retry_ans_cleanup = (
             self._tensor_manager is not None
             and getattr(self._tensor_manager, "cpu_ans_enabled", False) is True
-            and self._current_phase is OffloadPhase.INFERENCE
-            and not self._failed_state_takeover_parameter_data
+            and (
+                (self._current_phase is OffloadPhase.INFERENCE and not self._failed_state_takeover_parameter_data)
+                or self._tensor_manager.ans_planning_cleanup is not None
+            )
         )
         if self._cleanup_blocked and not (owns_shared_reservation or retry_ans_cleanup):
             raise RuntimeError(
                 "Manager cleanup is incomplete; TensorManager resources remain retained and cannot be released safely."
             )
+        if retry_ans_cleanup and preserve_model:
+            # Pending calibration can accompany a failed state takeover. Restore its retained
+            # parameter homes before teardown may drop their last independent storage owners.
+            try:
+                for parameter, migrated_data in self._failed_state_takeover_parameter_data:
+                    set_tensor_data(parameter, migrated_data)
+            except Exception as error:
+                self._cleanup_blocked = True
+                raise RuntimeError(
+                    "Manager cleanup is incomplete; post-migration parameter data could not be restored. "
+                    "TensorManager resources remain retained; retry release() after resolving the error."
+                ) from error
         if owns_shared_reservation or retry_ans_cleanup:
-            # A failed sole-source decode retains its loader. Retry restoration
-            # rather than permanently blocking release of an otherwise live model.
+            # Failed sole-source restoration or planner cleanup retains its owner.
+            # Retry rather than permanently blocking safe resource release.
             self._cleanup_blocked = False
         # Undo any compile_fn substitutions and tear down the compiled-offload
         # tail before restoring forwards, so the model is left as it was handed in.

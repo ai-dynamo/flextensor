@@ -25,7 +25,9 @@ from flextensor.compression.codec import (
     validate_capacity,
 )
 from flextensor.compression.nvcomp_ans import AnsLibrary
+from flextensor.compression.payload import finalize_payload
 from flextensor.compression.runtime import RESTORE_MIN_STAGING_BYTES
+from flextensor.host_pinning import HostPinner, HostPinRegistry
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -230,6 +232,63 @@ def test_encode_64_mib_bound_does_not_limit_decode(library: AnsLibrary, monkeypa
         assert byte_equal(source, decoder.restore("b", _admit))
     finally:
         decoder.close()
+
+
+@pytest.mark.parametrize("capacity", [2 << 20, 512 << 20])
+def test_raw_policy_payload_decodes_exactly_without_changing_fixed_plan_gpu_memory(
+    capacity: int, library: AnsLibrary
+) -> None:
+    """Same encoded bytes, capacity, output and decoder on ordinary versus raw-policy CPU backing."""
+    generator = torch.Generator().manual_seed(3)
+    source = (torch.randn(9 * CHUNK_BYTES + 257, generator=generator) * 0.05).to(torch.float8_e4m3fn).view(torch.uint8)
+    stream = torch.cuda.Stream(device="cuda:0")
+    pinner = HostPinner(HostPinRegistry())
+    payloads: list[torch.Tensor] = []
+    temporary: list[StorageWeakRef] = []
+
+    def finalize(payload: torch.Tensor) -> torch.Tensor:
+        temporary.append(StorageWeakRef(payload.untyped_storage()))
+        return finalize_payload(payload, pinner, _admit, payloads.append)
+
+    decoder = None
+    try:
+        block = encode_block(source, library, stream, capacity, _admit, _admit, pin_payload=finalize)
+        assert block is not None and all(storage.expired() for storage in temporary)
+        assert block.payload.is_pinned() and block.payload.numel() == block.metadata.payload_bytes
+        assert block.payload.untyped_storage().nbytes() == block.metadata.payload_bytes
+        assert pinner.registry.is_registered(block.payload.data_ptr())
+        output = torch.empty(source.numel(), dtype=torch.uint8, device=stream.device)
+        ordinary = torch.empty(block.payload.numel(), dtype=torch.uint8, device="cpu", pin_memory=True).copy_(
+            block.payload
+        )
+        # Warm native kernels before comparing application buffer allocations.
+        measured = []
+        for payload in (ordinary, block.payload, ordinary, block.payload):
+            stream.synchronize()
+            before = torch.cuda.memory_allocated(stream.device)
+            torch.cuda.reset_peak_memory_stats(stream.device)
+            candidate = type(block)(payload, block.metadata)
+            decoder = Decoder(library, stream, {"b": (candidate, output)}, capacity, _admit)
+            with torch.cuda.stream(stream):
+                decoder.enqueue("b")
+            decoder.check()
+            assert byte_equal(source, output.cpu())
+            measured.append((decoder.gpu_bytes, torch.cuda.max_memory_allocated(stream.device) - before))
+            decoder.close()
+            decoder = None
+            assert torch.cuda.memory_allocated(stream.device) == before
+        assert measured[2] == measured[3]
+        cursor = 0
+        for span in block.metadata.encoded:
+            assert not block.payload[cursor : span.offset].any()
+            cursor = span.offset + span.size
+    finally:
+        stream.synchronize()
+        if decoder is not None:
+            decoder.close()
+        for payload in payloads:
+            pinner.release_registered(payload)
+    assert not pinner.registry
 
 
 def test_block_encoded_with_default_staging_restores_through_the_smallest(library: AnsLibrary) -> None:

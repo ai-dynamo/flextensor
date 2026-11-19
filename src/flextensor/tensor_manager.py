@@ -429,6 +429,7 @@ class TensorManager:
         self._ans_memory_accounting_warned = False
         self.cpu_ans_planning = cpu_ans_enabled and cpu_ans_planning
         self.cpu_ans_verify_plan = cpu_ans_verify_plan
+        self._ans_planning_cleanup: Any = None
         self._reset_ans_planning()
         self._ans_replan_available = False
         self.host_pinner: HostPinner = make_host_pinner(pinned_memory, pinned_memory_mode, device=self.device_gpu)
@@ -653,6 +654,11 @@ class TensorManager:
         """The :class:`HostPinRegistry` backing host_register mode, or ``None`` in torch mode."""
         return self.host_pinner.registry
 
+    @property
+    def ans_planning_cleanup(self) -> Any:
+        """The retained ``CalibrationCleanupError`` whose cleanup must be retried, or ``None``."""
+        return self._ans_planning_cleanup
+
     def should_pin_in_preprocess(self) -> bool:
         """Whether ``preprocess_model`` should pin during model preparation.
 
@@ -740,6 +746,9 @@ class TensorManager:
         self.tensors_map = types.MappingProxyType(self.tensors_map)
 
     def set_model(self, model: torch.nn.Module | dict[str, object] | ModelDict) -> None:
+        # Quiesce the previous model's calibration before changing any per-model state.
+        # Replan assigns ``self.model`` directly, so it keeps the measured inputs.
+        self._reset_ans_planning()
         self.model = model
         # A new model invalidates the once-per-model preprocessing guard.
         # ``_move_non_offloaded_tensors_to_gpu`` is idempotent *per model*; left
@@ -753,12 +762,16 @@ class TensorManager:
         # entries themselves are replaced by ``preprocess_model``.
         if isinstance(self.tensors_map, types.MappingProxyType):
             self.tensors_map = dict(self.tensors_map)
-        # Ratios are keyed by the previous model's tensor ids, and its plan names its blocks.
-        # Replan assigns ``self.model`` directly, so it keeps the measured inputs.
-        self._reset_ans_planning()
         self.build_parameters_mapping(self.model)
 
+    def _close_ans_planning(self) -> None:
+        pending = getattr(self, "_ans_planning_cleanup", None)
+        if pending is not None:
+            pending.close()
+            self._ans_planning_cleanup = None
+
     def _reset_ans_planning(self) -> None:
+        self._close_ans_planning()
         self._ans_planning_inputs: Any = None
         self._ans_plan: dict[str, bool] | None = None
         # True once this cycle computed a strategy; a restored saved state carries no plan.
@@ -1562,12 +1575,13 @@ class TensorManager:
     def _plan_restored_blocks(self, controller: Any) -> dict[str, bool] | None:
         """Plan CPU-ANS for blocks packed from a saved state, which carries no plan.
 
-        Without ``cpu_ans_planning``, a transfer curve, or if measuring fails, the runtime
-        times every block instead.
+        Without ``cpu_ans_planning``, a transfer curve, or on safely cleaned-up measurement failures,
+        the runtime times every block instead. Incomplete cleanup must be retried before reuse.
         """
+        self._close_ans_planning()
         if not getattr(self, "cpu_ans_planning", False) or not self.memory_transfer_stats:
             return None
-        from flextensor.compression.planning import SKIP_PLANNING_HINT, plan_packed_blocks
+        from flextensor.compression.planning import SKIP_PLANNING_HINT, CalibrationCleanupError, plan_packed_blocks
         from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
 
         blocks = {}
@@ -1580,8 +1594,15 @@ class TensorManager:
                 MemoryTransferInterpolator(self.memory_transfer_stats),
                 self.device_gpu,
                 self.ans_buffer_bytes,
+                host_pinner=controller.host_pinner,
+                use_shm=getattr(controller, "use_shm", False),
                 verify=getattr(self, "cpu_ans_verify_plan", False),
             )
+        except CalibrationCleanupError as error:
+            self._ans_planning_cleanup = error
+            raise
+        except TransferStreamSynchronizationError:
+            raise
         except (RuntimeError, ValueError) as error:
             logger.warning(
                 "CPU-ANS planning unavailable for restored blocks, timing every block instead: %s. %s",
@@ -1983,13 +2004,14 @@ class TensorManager:
     def _planning_strategy(self, memory_stats: dict[int, float] | None) -> Any:
         """The load strategy, wrapped to plan with CPU-ANS cost when ``cpu_ans_planning`` is on.
 
-        Decode calibration and ratio sampling run once and are reused by a re-plan. If they
-        fail, planning stays raw and the runtime times every block as without planning.
+        Decode calibration and ratio sampling run once and are reused by a re-plan. Safely cleaned-up
+        failures leave planning raw and the runtime timing every block. Incomplete cleanup aborts setup.
         """
+        self._close_ans_planning()
         strategy = self.tensor_manager_load_strategy
         if not getattr(self, "cpu_ans_planning", False) or not memory_stats or self.load_from_shm:
             return strategy
-        from flextensor.compression.planning import SKIP_PLANNING_HINT, measure_planning_inputs
+        from flextensor.compression.planning import SKIP_PLANNING_HINT, CalibrationCleanupError, measure_planning_inputs
         from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
         from flextensor.strategy.cpu_ans import AnsPlannedStrategy
 
@@ -1998,8 +2020,19 @@ class TensorManager:
             tensors = {tensor_id: self.tensors_map[tensor_id] for tensor_id in layers}
             try:
                 self._ans_planning_inputs = measure_planning_inputs(
-                    tensors, layers, MemoryTransferInterpolator(memory_stats), self.device_gpu, self.ans_buffer_bytes
+                    tensors,
+                    layers,
+                    MemoryTransferInterpolator(memory_stats),
+                    self.device_gpu,
+                    self.ans_buffer_bytes,
+                    host_pinner=self.host_pinner,
+                    use_shm=self.use_shm,
                 )
+            except CalibrationCleanupError as error:
+                self._ans_planning_cleanup = error
+                raise
+            except TransferStreamSynchronizationError:
+                raise
             except (RuntimeError, ValueError) as error:
                 logger.warning(
                     "CPU-ANS planning unavailable, timing every block instead: %s. %s", error, SKIP_PLANNING_HINT
@@ -2844,6 +2877,9 @@ class TensorManager:
                 tensors without copying their values; the model is unusable
                 afterward and must be discarded.
         """
+        # A failed planner can still have in-flight uploads on its own stream. Quiesce it before
+        # any loader teardown or registry-wide release, and retain it if cleanup must be retried.
+        self._close_ans_planning()
         self._restore_owned_module_classes()
 
         if preserve_model:

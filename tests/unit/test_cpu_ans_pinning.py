@@ -23,6 +23,7 @@ from flextensor.compression import binding, codec, runtime
 from flextensor.compression.binding import ByteRange
 from flextensor.compression.codec import AnsMetadata, Decoder, EncodedBlock, pinned_allocation_bytes
 from flextensor.compression.nvcomp_ans import AnsLibrary
+from flextensor.compression.payload import finalize_payload, host_allocation_bytes
 from flextensor.compression.runtime import AnsMemoryError, CpuAnsTransfer
 from flextensor.core.transfer import TransferStreamSynchronizationError
 from flextensor.host_pinning import HostPinner, HostPinRegistry
@@ -64,7 +65,7 @@ def transfer(cudart: SimpleNamespace) -> Iterator[CpuAnsTransfer]:
 
 
 def _payload(transfer: CpuAnsTransfer, label: str, size: int) -> torch.Tensor:
-    """Pin a payload in its own page-aligned mapping, as ``encode_block`` hands it over."""
+    """Finalize a payload from a temporary mapping, as ``encode_block`` hands it over."""
     mapping = mmap.mmap(-1, codec.aligned(size, mmap.PAGESIZE), flags=mmap.MAP_PRIVATE)
     return transfer._pin_payload(label, torch.frombuffer(mapping, dtype=torch.uint8, count=size))
 
@@ -74,19 +75,26 @@ def test_torch_pinned_admission_accounts_for_allocator_rounding(size: int, expec
     assert pinned_allocation_bytes(size) == expected
 
 
-def test_payload_is_registered_in_place_and_owned(
+def test_payload_copies_into_exact_length_raw_allocation_and_is_owned(
     transfer: CpuAnsTransfer, cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     admit = Mock()
     monkeypatch.setattr(runtime, "admit_host", admit)
+    allocate = Mock(wraps=transfer.controller.host_pinner.allocate)
+    monkeypatch.setattr(transfer.controller.host_pinner, "allocate", allocate)
     size = mmap.PAGESIZE + 17
     mapping = mmap.mmap(-1, 2 * mmap.PAGESIZE, flags=mmap.MAP_PRIVATE)
     encoded = torch.frombuffer(mapping, dtype=torch.uint8, count=size)
+    encoded.copy_(torch.arange(size, dtype=torch.uint8))
+    temporary = StorageWeakRef(encoded.untyped_storage())
     with torch.device("meta"):
         payload = transfer._pin_payload("a", encoded)
+    assert codec.byte_equal(payload, encoded)
     del encoded, mapping
-    assert payload.device.type == "cpu" and payload.numel() == size
-    admit.assert_not_called()  # The codec admitted the pages it wrote.
+    assert temporary.expired()
+    assert payload.device.type == "cpu" and payload.numel() == payload.untyped_storage().nbytes() == size
+    admit.assert_called_once_with(3 * mmap.PAGESIZE)
+    allocate.assert_called_once_with(size)
     cudart.cudaHostRegister.assert_called_once_with(payload.data_ptr(), size, 1)
     assert transfer._payload_pinner is transfer.controller.host_pinner
     registry = transfer._payload_pinner.registry
@@ -98,6 +106,149 @@ def test_payload_is_registered_in_place_and_owned(
     gc.collect()
     cudart.cudaHostUnregister.assert_called_once_with(ptr)
     assert storage.expired() and not registry and not transfer._private_payloads
+
+
+@pytest.mark.parametrize("size", [0, 1, mmap.PAGESIZE - 1, mmap.PAGESIZE, mmap.PAGESIZE + 1, (2 << 20) + 17])
+def test_raw_policy_admission_charges_page_rounding_and_boundary(size: int) -> None:
+    expected = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE + mmap.PAGESIZE if size else 0
+    assert host_allocation_bytes(size) == expected
+
+
+@pytest.mark.parametrize("size", [(2 << 20) - 1, 2 << 20, (2 << 20) + 17])
+@pytest.mark.parametrize("huge_pages", [0, 2 << 20], ids=["no-thp", "thp"])
+def test_payload_uses_raw_allocator_threshold_without_ans_rounding(
+    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch, size: int, huge_pages: int
+) -> None:
+    from flextensor import host_pinning
+
+    monkeypatch.setattr(host_pinning, "_huge_page_bytes", lambda: huge_pages)
+    monkeypatch.setattr(host_pinning, "_check_huge_page_backing", Mock())
+    raw = transfer.controller.host_pinner.allocate(size)
+    payload = _payload(transfer, "a", size)
+    try:
+        for block in (raw, payload):
+            assert block.numel() == block.untyped_storage().nbytes() == size
+            assert block.data_ptr() % mmap.PAGESIZE == 0
+            if huge_pages and size >= huge_pages:
+                assert block.data_ptr() % huge_pages == 0
+            assert transfer._payload_pinner.registry.is_registered(block.data_ptr())
+    finally:
+        transfer.controller.host_pinner.release_registered(raw)
+
+
+def test_shared_creator_keeps_in_place_policy(
+    transfer: CpuAnsTransfer, cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transfer.controller.use_shm = True
+    allocate = Mock(side_effect=AssertionError("SHM must not use private raw allocation"))
+    monkeypatch.setattr(transfer._payload_pinner, "allocate", allocate)
+    admit = Mock()
+    monkeypatch.setattr(runtime, "admit_host", admit)
+    encoded = torch.arange(17, dtype=torch.uint8)
+    assert transfer._pin_payload("a", encoded) is encoded
+    assert transfer._private_payloads["a"] is encoded
+    admit.assert_not_called()
+    allocate.assert_not_called()
+    cudart.cudaHostRegister.assert_called_once_with(encoded.data_ptr(), 17, 1)
+
+
+def test_payload_admission_precedes_allocation(transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch) -> None:
+    allocate = Mock(wraps=transfer._payload_pinner.allocate)
+    monkeypatch.setattr(transfer._payload_pinner, "allocate", allocate)
+    monkeypatch.setattr(runtime, "admit_host", Mock(side_effect=AnsMemoryError("final backing rejected")))
+    with pytest.raises(AnsMemoryError, match="final backing rejected"):
+        _payload(transfer, "a", 17)
+    allocate.assert_not_called()
+    assert not transfer._private_payloads and not transfer._payload_pinner.registry
+
+
+def test_copy_failure_owns_final_backing_before_copy(transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_copy(target: torch.Tensor, _source: torch.Tensor) -> None:
+        assert transfer._private_payloads["a"] is target
+        assert transfer._payload_pinner.registry.is_registered(target.data_ptr())
+        raise RuntimeError("injected payload copy failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "copy_", fail_copy)
+        with pytest.raises(RuntimeError, match="injected payload copy"):
+            _payload(transfer, "a", 17)
+    assert "a" in transfer._private_payloads
+    transfer.close()
+    assert not transfer._private_payloads and not transfer._payload_pinner.registry
+
+
+def test_post_registration_failure_retains_the_unreturned_allocation(
+    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("flextensor.host_pinning._huge_page_bytes", lambda: 2 << 20)
+    monkeypatch.setattr(
+        "flextensor.host_pinning._check_huge_page_backing", Mock(side_effect=RuntimeError("injected backing check"))
+    )
+    with pytest.raises(RuntimeError, match="injected backing check") as raised:
+        _payload(transfer, "a", (2 << 20) + 17)
+    assert transfer._private_payloads["a"] is raised.value._host_allocation_owner
+    assert transfer._payload_pinner.registry.is_registered(transfer._private_payloads["a"].data_ptr())
+    transfer.close()
+    assert not transfer._payload_pinner.registry and not transfer._private_payloads
+
+
+@pytest.mark.parametrize("failure", ["register", "backing-check"])
+def test_placed_payload_failure_restores_affinity_and_keeps_retryable_cleanup(
+    transfer: CpuAnsTransfer, cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, fake_numa, failure: str
+) -> None:
+    pinner = HostPinner(HostPinRegistry(), device=torch.device("cuda:0"))
+    transfer.controller.host_pinner = transfer._payload_pinner = pinner
+    monkeypatch.setattr("flextensor.host_pinning._huge_page_bytes", lambda: 2 << 20)
+    check = Mock()
+    monkeypatch.setattr("flextensor.host_pinning._check_huge_page_backing", check)
+    original_mask = fake_numa.mask
+    for _cycle in range(2):
+        if failure == "register":
+            cudart.cudaHostRegister.return_value = 1
+        else:
+            check.side_effect = RuntimeError("injected backing check")
+        with pytest.raises(RuntimeError, match=r"cudaHostRegister failed|injected backing check") as raised:
+            _payload(transfer, "a", (2 << 20) + 17)
+        assert fake_numa.mask == original_mask
+        owner = transfer._private_payloads["a"]
+        assert raised.value._host_allocation_owner is owner
+        assert pinner.registry.is_registered(owner.data_ptr()) == (failure == "backing-check")
+        if failure == "backing-check":
+            cudart.cudaHostUnregister.return_value = 1
+            with pytest.raises(RuntimeError, match="retry cleanup"):
+                transfer.close()
+            assert transfer._private_payloads["a"] is owner
+            assert pinner.registry.is_registered(owner.data_ptr())
+        cudart.cudaHostRegister.return_value = cudart.cudaHostUnregister.return_value = 0
+        check.side_effect = None
+        transfer.close()
+        assert not transfer._private_payloads and not pinner.registry
+        payload = _payload(transfer, "a", 17)
+        assert pinner.registry.is_registered(payload.data_ptr())
+        transfer.close()
+        assert not transfer._private_payloads and not pinner.registry
+
+
+def test_finalization_preserves_inter_chunk_padding(transfer: CpuAnsTransfer) -> None:
+    mapping = mmap.mmap(-1, mmap.PAGESIZE, flags=mmap.MAP_PRIVATE)
+    written = torch.frombuffer(mapping, dtype=torch.uint8, count=20)
+    written.copy_(torch.arange(20, dtype=torch.uint8))
+    written[7:16].zero_()
+    expected = written.clone()
+    temporary = StorageWeakRef(written.untyped_storage())
+    del written
+    metadata = AnsMetadata(codec.CHUNK_BYTES + 1, 20, (ByteRange(0, 7), ByteRange(16, 4)), 16)
+    payload = codec._finish_payload(
+        mapping,
+        metadata.payload_bytes,
+        lambda raw: finalize_payload(
+            raw, transfer._payload_pinner, runtime.admit_host, lambda final: transfer._private_payloads.update(a=final)
+        ),
+    )
+    del mapping
+    assert temporary.expired()
+    assert codec.byte_equal(payload, expected) and payload.numel() == metadata.payload_bytes
+    assert not payload[7:16].any()
 
 
 def test_payload_reuses_manual_registry_but_does_not_release_unrelated_pins(
@@ -113,6 +264,18 @@ def test_payload_reuses_manual_registry_but_does_not_release_unrelated_pins(
     cudart.cudaHostUnregister.assert_called_once_with(payload.data_ptr())
     assert registry.is_registered(unrelated.data_ptr())
     assert registry.release(unrelated.data_ptr())
+
+
+def test_finalizer_rejects_nonregistering_pinner_before_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = torch.arange(17, dtype=torch.uint8)
+    pinner = HostPinner()
+    allocate, admit, own = Mock(), Mock(), Mock()
+    monkeypatch.setattr(pinner, "allocate", allocate)
+    with pytest.raises(ValueError, match="pinned_memory_mode='host_register'"):
+        finalize_payload(payload, pinner, admit, own)
+    allocate.assert_not_called()
+    admit.assert_not_called()
+    own.assert_not_called()
 
 
 @pytest.mark.parametrize("follower", [False, True])
@@ -364,6 +527,54 @@ def budget_controller(cudart: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(runtime.DecodeFootprint, "of", classmethod(lambda cls, *_args, **_kwargs: cls()))
     _use_timings(monkeypatch, itertools.cycle([2.0, 1.0]))
     return controller
+
+
+def test_private_finalization_keeps_block_by_block_raw_retirement_across_two_cycles(
+    budget_controller: _BudgetController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = budget_controller
+    controller.allocate()
+    expected = {label: raw.clone() for label, raw in controller.block_map_cpu.items()}
+    stream = Mock(spec=torch.cuda.Stream)
+    stream.device = torch.device("cuda:0")
+    for _cycle in range(2):
+        controller.block_map_cpu = {label: raw.clone() for label, raw in expected.items()}
+        for raw in controller.block_map_cpu.values():
+            controller.host_pinner.pin(raw)
+        del raw
+        originals = {label: StorageWeakRef(raw.untyped_storage()) for label, raw in controller.block_map_cpu.items()}
+        # a wins; b is encoded but loses timing, so its raw backing must remain authoritative.
+        _use_timings(monkeypatch, iter([2.0, 1.0, 2.0, 3.0]))
+        ans = CpuAnsTransfer(controller, 2 << 20, None)
+        candidate = ans._candidate
+
+        def observe(
+            label: str,
+            *,
+            originals: dict[str, StorageWeakRef] = originals,
+            ans: CpuAnsTransfer = ans,
+            candidate: Callable[[str], EncodedBlock | None] = candidate,
+        ) -> EncodedBlock | None:
+            if label == "b":
+                assert originals["a"].expired()
+                assert set(controller.block_map_cpu) == {"b"}
+                assert set(ans.blocks) == set(ans._private_payloads) == {"a"}
+            return candidate(label)
+
+        monkeypatch.setattr(ans, "_candidate", observe)
+        try:
+            ans.prepare(stream, slots_ready=True)
+            assert originals["a"].expired() and not originals["b"].expired()
+            assert set(ans.blocks) == set(ans._private_payloads) == {"a"}
+            assert set(controller.block_map_cpu) == {"b"}
+            assert len(controller.host_pinner.registry) == 2
+            for label, raw in expected.items():
+                torch.testing.assert_close(
+                    ans.cpu_views(label)[0], raw[4:28].view(torch.float32).view(2, 3), rtol=0, atol=0
+                )
+        finally:
+            ans.close()
+        assert not controller.host_pinner.registry and controller.codec_bytes == 0
 
 
 def _ready_messages(caplog: pytest.LogCaptureFixture) -> list[str]:

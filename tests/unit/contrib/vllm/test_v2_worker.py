@@ -3,15 +3,19 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import sys
 from contextlib import contextmanager
 from io import StringIO
 from types import ModuleType, SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
 from torch import nn
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from flextensor._logging import _BRIDGE_MARKER
 from flextensor.config import OffloadConfig
@@ -42,6 +46,119 @@ def test_worker_import_routes_core_info_to_vllm_without_shm(request, monkeypatch
     logging.getLogger("flextensor.offload_manager").info("core INFO reaches vLLM")
 
     assert output.getvalue().splitlines() == ["core INFO reaches vLLM"]
+
+
+@pytest.mark.parametrize("failure", ["synchronize", "unregister"])
+def test_worker_retains_failed_planning_until_shutdown_can_quiesce_it(
+    worker_module: ModuleType, monkeypatch: pytest.MonkeyPatch, registering_cudart: Any, failure: str
+) -> None:
+    from flextensor.compression import planning
+    from flextensor.host_pinning import HostPinner, HostPinRegistry
+
+    events: list[str] = []
+    worker = _worker(worker_module, events)
+    _install_bootstrap_fakes(worker_module, monkeypatch, events)
+    monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: OffloadConfig(cpu_ans_enabled=True))
+    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda *_args: None)
+    release = Mock(side_effect=AssertionError("Pre-runtime cleanup must not release a global manager"))
+    monkeypatch.setattr(worker_module.flextensor, "release", release)
+    base_shutdown = worker_module.Worker.shutdown
+
+    def shutdown(instance: Any) -> None:
+        instance.model_runner.shutdown_buffer = None
+        base_shutdown(instance)
+
+    monkeypatch.setattr(worker_module.Worker, "shutdown", shutdown)
+
+    def fail_planning(*_args: object) -> None:
+        worker_module._test_bootstrap.ans_planning_cleanup = pending
+        raise pending
+
+    worker_module._test_takeover_callback = fail_planning
+    for _cycle in range(2):
+        events.clear()
+        stream = Mock(spec=torch.cuda.Stream, synchronize=Mock(return_value=None))
+        pinner = HostPinner(HostPinRegistry())
+        resources = planning._CalibrationResources(
+            pinner,
+            stream,
+            torch.arange(32, dtype=torch.uint8),
+            [pinner.allocate(17)],
+            output=torch.empty(32, dtype=torch.uint8),
+            encode_owners=[torch.empty(11, dtype=torch.uint8)],
+        )
+        storages = [
+            StorageWeakRef(tensor.untyped_storage())
+            for tensor in (resources.source, resources.payloads[0], resources.output, resources.encode_owners[0])
+        ]
+        pending = planning.CalibrationCleanupError(resources)
+        worker.model_runner.shutdown_buffer = torch.ones(23, dtype=torch.uint8)
+        vllm_storage = StorageWeakRef(worker.model_runner.shutdown_buffer.untyped_storage())
+        try:
+            with pytest.raises(planning.CalibrationCleanupError):
+                worker.load_model()
+            assert worker._flextensor_failed_ans_planning is pending
+            assert not hasattr(worker, "_flextensor_previous_offloader")
+            assert events[-1] == "restore-previous-offloader"
+            with monkeypatch.context() as fault:
+                if failure == "synchronize":
+                    fault.setattr(stream, "synchronize", Mock(side_effect=RuntimeError("pending planner transfer")))
+                    message = "pending planner transfer"
+                else:
+                    fault.setattr(registering_cudart, "cudaHostUnregister", lambda _ptr: 1)
+                    message = "Could not unregister"
+                for attempt in range(2):
+                    with pytest.raises(RuntimeError, match=message):
+                        worker.shutdown()
+                    assert worker._flextensor_failed_ans_planning is pending and len(pinner.registry) == 1
+                    assert all(not storage.expired() for storage in storages)
+                    assert vllm_storage.expired() and events.count("vllm-shutdown") == attempt + 1
+                    with pytest.raises(worker_module.VllmFlexTensorV2Error, match="retry shutdown"):
+                        worker.load_model()
+                    assert events.count("vllm-load-model") == 1
+            worker.shutdown()
+            assert not hasattr(worker, "_flextensor_failed_ans_planning") and not pinner.registry
+            assert resources.source is resources.output is None
+            assert not resources.payloads and not resources.encode_owners
+            gc.collect()
+            assert all(storage.expired() for storage in storages)
+            worker.shutdown()
+            assert events.count("vllm-shutdown") == 4
+            release.assert_not_called()
+        finally:
+            pinner.release_all()
+
+
+@pytest.mark.parametrize("planning_fails", [False, True], ids=["vllm-failure", "both-fail"])
+def test_pre_runtime_shutdown_preserves_first_error_when_vllm_shutdown_fails(
+    worker_module: ModuleType, monkeypatch: pytest.MonkeyPatch, planning_fails: bool
+) -> None:
+    events: list[str] = []
+    worker = _worker(worker_module, events)
+    planning_error = RuntimeError("pending planning cleanup failed")
+    vllm_error = RuntimeError("vllm shutdown failed")
+    pending = Mock(spec=["close"])
+    pending.close.side_effect = planning_error if planning_fails else None
+    worker._flextensor_failed_ans_planning = pending
+    release = Mock(side_effect=AssertionError("Pre-runtime cleanup must not release a global manager"))
+    monkeypatch.setattr(worker_module.flextensor, "release", release)
+
+    def shutdown(_instance: object) -> None:
+        events.append("vllm-shutdown")
+        raise vllm_error
+
+    monkeypatch.setattr(worker_module.Worker, "shutdown", shutdown)
+    with pytest.raises(RuntimeError) as caught:
+        worker.shutdown()
+    assert caught.value is (planning_error if planning_fails else vllm_error)
+    assert events == ["vllm-shutdown"]
+    assert getattr(worker, "_flextensor_failed_ans_planning", None) is (pending if planning_fails else None)
+    if planning_fails:
+        assert caught.value.__notes__ == [
+            f"FlexTensor shutdown also failed while shutting down the vLLM worker: {vllm_error!r}"
+        ]
+    pending.close.assert_called_once_with()
+    release.assert_not_called()
 
 
 def test_load_model_passes_explicit_logical_device_index(worker_module, monkeypatch) -> None:

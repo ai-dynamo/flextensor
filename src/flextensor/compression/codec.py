@@ -265,7 +265,7 @@ def _finish_payload(
     size: int,
     pin_payload: Callable[[torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
-    """Unmap the unwritten tail of ``mapping``, then pin its first ``size`` bytes."""
+    """Unmap the unwritten tail, then finalize its first ``size`` bytes through the owner's policy."""
     mapping.resize(aligned(size, mmap.PAGESIZE))
     return pin_payload(torch.frombuffer(mapping, dtype=torch.uint8, count=size))
 
@@ -283,9 +283,10 @@ def encode_block(
     """Encode bounded batches while raw stays authoritative.
 
     Each batch is packed on the GPU and downloaded through one reused pinned
-    staging buffer straight into a private page-aligned mapping, the payload.
-    ``pin_payload`` pins that payload and owns the result, including cleanup
-    on failure.
+    staging buffer into a temporary private mapping. ``pin_payload`` finalizes
+    the exact compressed bytes, either pinning in place or copying to final
+    backing, and owns the result, including cleanup on failure. A copied
+    mapping is dropped before the caller measures retrieval.
     """
     if source.device.type != "cpu" or source.dtype != torch.uint8 or source.ndim != 1 or not source.is_contiguous():
         raise ValueError("ANS requires a packed CPU byte vector")

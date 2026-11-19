@@ -752,6 +752,8 @@ def _restoring_manager(*, computed: bool) -> TensorManager:
     manager.cpu_ans_planning = True
     manager.ans_buffer_bytes = 2 << 20
     manager.load_from_shm = False
+    manager.use_shm = False
+    manager.host_pinner = HostPinner(HostPinRegistry())
     manager._max_gpu_mem_fraction = None
     manager.device_gpu = torch.device("cuda:0")
     manager.memory_transfer_stats = {1 << 20: 0.05, 1 << 30: 40.0}
@@ -763,6 +765,8 @@ def _restoring_manager(*, computed: bool) -> TensorManager:
 def _restored_controller() -> SimpleNamespace:
     blocks = {"a": torch.zeros(8, dtype=torch.uint8), "b": torch.zeros(4, dtype=torch.uint8)}
     return SimpleNamespace(
+        host_pinner=HostPinner(HostPinRegistry()),
+        use_shm=False,
         tensor_id_to_view_map={},
         get_tensor_id_to_view_mapping=dict,
         get_gpu_memory_bytes=lambda: 0,
@@ -775,10 +779,12 @@ def _block_plan(use_ans: bool) -> SimpleNamespace:
     return SimpleNamespace(use_ans=use_ans)
 
 
-def test_restored_state_is_planned_from_its_packed_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("use_shm", [False, True])
+def test_restored_state_is_planned_from_its_packed_blocks(monkeypatch: pytest.MonkeyPatch, use_shm: bool) -> None:
     from flextensor.compression import planning
 
     manager, controller = _restoring_manager(computed=False), _restored_controller()
+    controller.use_shm = use_shm
     plan_blocks = Mock(return_value={"a": _block_plan(True), "b": _block_plan(False)})
     monkeypatch.setattr(planning, "plan_packed_blocks", plan_blocks)
     factory = Mock()
@@ -787,6 +793,8 @@ def test_restored_state_is_planned_from_its_packed_blocks(monkeypatch: pytest.Mo
     manager._configure_cpu_ans(controller, LoaderInputData())
 
     assert plan_blocks.call_args.args[0] == controller.block_map_cpu
+    assert plan_blocks.call_args.kwargs["host_pinner"] is controller.host_pinner
+    assert plan_blocks.call_args.kwargs["use_shm"] is use_shm
     assert factory.call_args.kwargs["plan"] == {"a": True, "b": False}
 
 
@@ -856,6 +864,192 @@ def test_failed_planning_computes_the_raw_strategy_and_times_every_block(
     monkeypatch.setattr(runtime, "CpuAnsTransfer", factory)
     manager._configure_cpu_ans(_restored_controller(), LoaderInputData())
     assert factory.call_args.kwargs["plan"] is None
+
+
+@pytest.mark.parametrize("use_shm", [False, True])
+def test_fresh_planning_forwards_raw_pinner_and_reuses_inputs_until_next_cycle(
+    monkeypatch: pytest.MonkeyPatch, use_shm: bool
+) -> None:
+    from flextensor.compression import planning
+    from flextensor.compression.cost_model import DecodeModel
+    from flextensor.compression.ratio_estimator import RatioEstimate
+    from flextensor.strategy import StrategyResult
+
+    manager = _restoring_manager(computed=False)
+    manager.use_shm = use_shm
+    tensor = TensorStatistics(tensor_id=1, name="a.weight", size_bytes=32, load_time_ms=1.0)
+    manager.stats = [LayerStatistics(label="a", tensors=[tensor], duration=1.0)]
+    manager.tensors_map = {1: torch.zeros(8)}
+    manager.memory_transfer_stats = {16: 1.0, 32: 2.0}
+    inner = NthLayerStrategy(1)
+    monkeypatch.setattr(inner, "compute", Mock(return_value=StrategyResult(strategy_map={"a": [tensor]})))
+    manager.tensor_manager_load_strategy = inner
+    inputs = planning.PlanningInputs(DecodeModel(0.0, 0, 0.0, 0.0), RatioEstimate({1: 0.5}, {1: 32}, {}))
+    measured = Mock(return_value=inputs)
+    monkeypatch.setattr(planning, "measure_planning_inputs", measured)
+    for cycle in range(2):
+        manager._reset_ans_planning()
+        for _replan in range(2):
+            strategy = manager._planning_strategy(manager.memory_transfer_stats)
+            result = strategy.compute(manager.stats, manager.memory_transfer_stats)
+            manager._record_ans_plan(result)
+            assert manager._ans_plan == {"a": True}
+            assert measured.call_count == cycle + 1
+            assert measured.call_args.kwargs == {"host_pinner": manager.host_pinner, "use_shm": use_shm}
+    assert not manager.host_pinner.registry
+
+
+@pytest.mark.parametrize("path", ["fresh", "restored"])
+@pytest.mark.parametrize("failure", ["sync", "unregister"])
+def test_failed_planning_cleanup_aborts_fallback_and_is_retried_before_manager_release(
+    monkeypatch: pytest.MonkeyPatch, registering_cudart: object, path: str, failure: str
+) -> None:
+    from flextensor.compression import planning
+    from flextensor.core.transfer import TransferStreamSynchronizationError
+
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    pinner = HostPinner(HostPinRegistry())
+    monkeypatch.setattr("flextensor.tensor_manager.make_host_pinner", lambda *_args, **_kwargs: pinner)
+    manager = TensorManager("cuda:0", NthLayerStrategy(1), cpu_ans_enabled=True)
+    manager.memory_transfer_stats = {16: 1.0, 32: 2.0}
+    manager.stats = []
+    manager.tensors_map = {}
+    payload = pinner.allocate(17)
+    unrelated = pinner.pin(torch.empty(19, dtype=torch.uint8))
+    stream = Mock(spec=torch.cuda.Stream)
+    resources = planning._CalibrationResources(pinner, stream, torch.zeros(32, dtype=torch.uint8), [payload])
+    pending = planning.CalibrationCleanupError(resources)
+    measure = Mock(side_effect=pending)
+    monkeypatch.setattr(planning, "measure_planning_inputs" if path == "fresh" else "plan_packed_blocks", measure)
+    release_all = Mock(wraps=pinner.release_all)
+    monkeypatch.setattr(pinner, "release_all", release_all)
+    try:
+        with pytest.raises(planning.CalibrationCleanupError) as raised:
+            if path == "fresh":
+                manager._planning_strategy(manager.memory_transfer_stats)
+            else:
+                manager._plan_restored_blocks(_restored_controller())
+        assert raised.value is pending and manager._ans_planning_cleanup is pending
+        assert len(pinner.registry) == 2 and manager._ans_plan is None
+        with monkeypatch.context() as patch:
+            if failure == "sync":
+                stream.synchronize.side_effect = RuntimeError("injected planning sync failure")
+            else:
+                patch.setattr(registering_cudart, "cudaHostUnregister", lambda _ptr: 1)
+            with pytest.raises((RuntimeError, TransferStreamSynchronizationError)):
+                manager.shutdown()
+            assert manager._ans_planning_cleanup is pending and len(pinner.registry) == 2
+            release_all.assert_not_called()
+        stream.synchronize.side_effect = None
+        manager._close_ans_planning()
+        assert manager._ans_planning_cleanup is None and not resources.payloads
+        assert len(pinner.registry) == 1 and pinner.registry.is_registered(unrelated.data_ptr())
+        manager.shutdown()
+        assert not pinner.registry
+    finally:
+        stream.synchronize.side_effect = None
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("phase", ["PROFILING", "NOT_INITIALIZED"])
+def test_offload_manager_release_retries_pending_planner_cleanup_before_inference(
+    monkeypatch: pytest.MonkeyPatch, registering_cudart: object, phase: str
+) -> None:
+    from flextensor.compression import planning
+    from flextensor.core.transfer import TransferStreamSynchronizationError
+    from flextensor.offload_manager import OffloadManager, OffloadPhase
+
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    pinner = HostPinner(HostPinRegistry())
+    monkeypatch.setattr("flextensor.tensor_manager.make_host_pinner", lambda *_args, **_kwargs: pinner)
+    manager = OffloadManager("ans-planner-cleanup")
+    tensor_manager = TensorManager("cuda:0", NthLayerStrategy(1), cpu_ans_enabled=True)
+    manager._tensor_manager = tensor_manager
+    manager._current_phase = getattr(OffloadPhase, phase)
+    if phase == "NOT_INITIALIZED":
+        parameter = torch.nn.Parameter(torch.ones(2))
+        manager._model = torch.nn.Module()
+        manager._model.register_parameter("weight", parameter)
+        manager._failed_state_takeover_parameter_data = [(parameter, parameter.detach())]
+    stream = Mock(spec=torch.cuda.Stream)
+    resources = planning._CalibrationResources(pinner, stream, None, [pinner.allocate(17)])
+    tensor_manager._ans_planning_cleanup = planning.CalibrationCleanupError(resources)
+    stream.synchronize.side_effect = RuntimeError("injected planning cleanup failure")
+    try:
+        with pytest.raises(TransferStreamSynchronizationError):
+            manager.release()
+        assert manager._cleanup_blocked and manager._tensor_manager is tensor_manager
+        assert pinner.registry and resources.payloads
+        stream.synchronize.side_effect = None
+        manager.release()
+        assert not manager._cleanup_blocked and manager._tensor_manager is None
+        assert not pinner.registry and not resources.payloads
+        assert not manager._failed_state_takeover_parameter_data
+    finally:
+        stream.synchronize.side_effect = None
+        manager.release()
+
+
+def test_pending_planner_cleanup_cannot_bypass_failed_takeover_parameter_restoration(
+    monkeypatch: pytest.MonkeyPatch, registering_cudart: object
+) -> None:
+    from flextensor.compression import planning
+    from flextensor.offload_manager import OffloadManager
+
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    pinner = HostPinner(HostPinRegistry())
+    monkeypatch.setattr("flextensor.tensor_manager.make_host_pinner", lambda *_args, **_kwargs: pinner)
+    manager = OffloadManager("ans-planner-takeover-restore")
+    tensor_manager = TensorManager("cuda:0", NthLayerStrategy(1), cpu_ans_enabled=True)
+    manager._tensor_manager = tensor_manager
+    manager._cleanup_blocked = True
+    model = torch.nn.Linear(2, 2, bias=False)
+    manager._model = model
+    expected = model.weight.detach().clone()
+    manager._failed_state_takeover_parameter_data = [(model.weight, model.weight.detach())]
+    model.weight.data = torch.empty(0)
+    resources = planning._CalibrationResources(pinner, Mock(spec=torch.cuda.Stream), None, [pinner.allocate(17)])
+    tensor_manager._ans_planning_cleanup = planning.CalibrationCleanupError(resources)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "flextensor.offload_manager.set_tensor_data", Mock(side_effect=RuntimeError("injected restore failure"))
+            )
+            with pytest.raises(RuntimeError, match="cleanup is incomplete"):
+                manager.release()
+            assert manager._tensor_manager is tensor_manager and manager._cleanup_blocked
+            assert pinner.registry and resources.payloads and model.weight.numel() == 0
+            assert manager._failed_state_takeover_parameter_data
+        manager.release()
+        assert manager._tensor_manager is None and not manager._cleanup_blocked
+        assert not pinner.registry and not resources.payloads
+        torch.testing.assert_close(model.weight, expected, rtol=0, atol=0)
+    finally:
+        manager.release()
+
+
+def test_model_swap_cannot_drop_previous_model_or_plan_before_pending_cleanup_succeeds() -> None:
+    from flextensor.compression import planning
+    from flextensor.core.transfer import TransferStreamSynchronizationError
+
+    manager = _restoring_manager(computed=True)
+    previous, replacement = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
+    manager.model = previous
+    manager._non_offloaded_tensors_moved = True
+    manager._ans_plan = {"a": True}
+    stream = Mock(spec=torch.cuda.Stream)
+    resources = planning._CalibrationResources(manager.host_pinner, stream, previous.weight.detach())
+    manager._ans_planning_cleanup = pending = planning.CalibrationCleanupError(resources)
+    stream.synchronize.side_effect = RuntimeError("injected pending calibration")
+    with pytest.raises(TransferStreamSynchronizationError):
+        manager.set_model(replacement)
+    assert manager.model is previous and manager._non_offloaded_tensors_moved
+    assert manager._ans_plan == {"a": True} and manager._ans_planning_cleanup is pending
+    stream.synchronize.side_effect = None
+    manager.set_model(replacement)
+    assert manager.model is replacement and not manager._non_offloaded_tensors_moved
+    assert manager._ans_plan is None and manager._ans_planning_cleanup is None
+    assert resources.source is None
 
 
 def test_unplanned_replan_drops_the_previous_plan() -> None:

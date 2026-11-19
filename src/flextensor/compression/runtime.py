@@ -31,6 +31,7 @@ from flextensor.compression.codec import (
     validate_capacity,
 )
 from flextensor.compression.nvcomp_ans import AnsLibrary
+from flextensor.compression.payload import finalize_payload
 from flextensor.core.transfer import synchronize_transfer_stream
 from flextensor.gpu_budget import CUDAMemorySnapshot
 from flextensor.host_pinning import HostPinner  # noqa: TC001 - beartype checks the attribute annotation.
@@ -263,16 +264,17 @@ class CpuAnsTransfer:
             )
 
     def _pin_payload(self, label: str, payload: torch.Tensor) -> torch.Tensor:
-        """Register an encoded payload in place and own it, even if registration fails.
-
-        The codec writes it into its own page-aligned mapping, so no allocator-neighbor pages
-        are registered; the tensor storage retains the mapping until its last view dies.
-        """
+        """Own final raw-policy backing before copying; leave SHM creator calibration unchanged."""
         if label in self._private_payloads:
             raise RuntimeError(f"CPU-ANS already owns a private payload for {label}")
-        self._private_payloads[label] = payload
-        self._private_payloads[label] = self._payload_pinner.pin(payload)
-        return self._private_payloads[label]
+        if getattr(self.controller, "use_shm", False):
+            # SHM publication still uses shared mappings, not the private raw allocator.
+            self._private_payloads[label] = payload
+            self._private_payloads[label] = self._payload_pinner.pin(payload)
+            return self._private_payloads[label]
+        return finalize_payload(
+            payload, self._payload_pinner, admit_host, partial(self._private_payloads.__setitem__, label)
+        )
 
     def _release_payload(self, label: str) -> None:
         """Retire private backing after the caller has quiesced all transfers."""
