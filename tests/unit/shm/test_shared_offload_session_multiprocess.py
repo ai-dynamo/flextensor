@@ -23,6 +23,7 @@ from shm.multiprocess_utils import (
     drain_results,
     unlink_shared_memory_if_present,
     wait_for_event,
+    wait_for_start,
 )
 from torch import nn
 
@@ -36,6 +37,7 @@ from flextensor.state_handler import TensorManagerState, TensorManagerStateHandl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from multiprocessing.process import BaseProcess
     from multiprocessing.queues import Queue
     from multiprocessing.synchronize import Event as EventType
 
@@ -209,8 +211,10 @@ def _follower_process(
     result_queue: Queue,
     building_model: EventType,
     attach_allowed: EventType,
+    start_allowed: EventType,
 ) -> None:
     """Attach after READY, materialize the meta topology, and verify values."""
+    wait_for_start(start_allowed)
     _install_process_local_cpu_manager()
     session: SharedOffloadSession | None = None
     follower_factory_calls = 0
@@ -328,6 +332,19 @@ def _assert_segments_removed(manager_namespace: str) -> None:
             pytest.fail(f"Shared-memory segment {shm_name!r} survived final session close")
 
 
+def _stop_processes(follower: BaseProcess, creator: BaseProcess, *, follower_gated: bool) -> None:
+    # A still-gated follower would attach to a failed namespace; stop it instead of releasing it.
+    if follower_gated and follower.pid is not None:
+        follower.terminate()
+    for process in (follower, creator):
+        if process.pid is None:
+            continue
+        process.join(timeout=_PROCESS_TIMEOUT)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=_PROCESS_TIMEOUT)
+
+
 @pytest.mark.parametrize("creator_closes_first", [False, True])
 def test_creator_publishes_and_spawned_follower_materializes_real_shared_state(
     tmp_path: Path, creator_closes_first: bool
@@ -344,6 +361,7 @@ def test_creator_publishes_and_spawned_follower_materializes_real_shared_state(
     close_creator = context.Event()
     building_model = context.Event()
     attach_allowed = context.Event()
+    follower_start_allowed = context.Event()
     result_queue = context.Queue()
     creator = context.Process(
         target=_creator_process,
@@ -351,11 +369,20 @@ def test_creator_publishes_and_spawned_follower_materializes_real_shared_state(
     )
     follower = context.Process(
         target=_follower_process,
-        args=(namespace, os.fspath(profile_directory), result_queue, building_model, attach_allowed),
+        args=(
+            namespace,
+            os.fspath(profile_directory),
+            result_queue,
+            building_model,
+            attach_allowed,
+            follower_start_allowed,
+        ),
     )
 
     try:
         creator.start()
+        # Spawn imports overlap with the creator; the follower touches no SHM before its start gate.
+        follower.start()
         try:
             wait_for_event(published, "shared-offload creator publication", proc=creator, timeout=_PROCESS_TIMEOUT)
         except AssertionError as error:
@@ -370,7 +397,7 @@ def test_creator_publishes_and_spawned_follower_materializes_real_shared_state(
 
         # Starting only after offload_from_profile() returned also covers a
         # follower that was not waiting when the READY notification was sent.
-        follower.start()
+        follower_start_allowed.set()
         wait_for_event(building_model, "follower model factory", proc=follower, timeout=_PROCESS_TIMEOUT)
         if creator_closes_first:
             close_creator.set()
@@ -403,13 +430,7 @@ def test_creator_publishes_and_spawned_follower_materializes_real_shared_state(
     finally:
         close_creator.set()
         attach_allowed.set()
-        for process in (follower, creator):
-            if process.pid is None:
-                continue
-            process.join(timeout=_PROCESS_TIMEOUT)
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=_PROCESS_TIMEOUT)
+        _stop_processes(follower, creator, follower_gated=not follower_start_allowed.is_set())
         for name in _fsm_names(manager_namespace):
             _cleanup_fsm_namespace(name)
 

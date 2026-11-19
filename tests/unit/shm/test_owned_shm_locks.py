@@ -415,8 +415,12 @@ def test_retired_participant_cannot_reopen_or_unlink_replacement(namespace, lock
             replacement.close()
 
 
+# Long enough that a heartbeat thread stalled on a loaded runner is not declared dead.
+_KEEP_ALIVE_SECONDS = 1.0
+
+
 def _creator_waiting_to_be_killed(namespace, lock_class, queue):
-    creator = ShmCoordinator(namespace, keep_alive_seconds=0.2)
+    creator = ShmCoordinator(namespace, keep_alive_seconds=_KEEP_ALIVE_SECONDS)
     try:
         child = FlexibleSharedMemory(namespace + "_d", 8, _owner=creator.memory_owner, lock_class=lock_class)
         queue.put(_lock_resource(child))
@@ -433,12 +437,13 @@ def test_survivor_unlinks_dead_creators_child_lock(namespace, lock_class):
     follower = None
     process.start()
     try:
-        resource = queue.get(timeout=10)
-        follower = ShmCoordinator(namespace, keep_alive_seconds=0.2)
+        # A loaded runner can take tens of seconds to spawn and import the creator.
+        resource = queue.get(timeout=60)
+        follower = ShmCoordinator(namespace, keep_alive_seconds=_KEEP_ALIVE_SECONDS)
         process.terminate()
         process.join(timeout=5)
         assert not process.is_alive()
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 10 * _KEEP_ALIVE_SECONDS
         while follower.is_creator_alive():
             assert time.monotonic() < deadline
             time.sleep(0.01)

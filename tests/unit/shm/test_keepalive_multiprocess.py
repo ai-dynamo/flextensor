@@ -26,6 +26,7 @@ from shm.multiprocess_utils import (
     unlink_semaphore_if_present,
     unlink_shared_memory_if_present,
     wait_for_event,
+    wait_for_start,
 )
 
 from flextensor.shm import KeepAlive, ProcessFileLock, SemaphoreLock
@@ -210,8 +211,9 @@ def long_holding_process(
         result_queue.put({"success": False, "error": f"{type(e).__name__}: {e}", "process_id": label})
 
 
-def _initialization_race_process(name, lock_class, is_creator, initializing, resume, finish, result_queue):
+def _initialization_race_process(name, lock_class, is_creator, start, initializing, resume, finish, result_queue):
     """Pause SHM sizing in the creator and report lock contention in the follower."""
+    wait_for_start(start)
     real_ftruncate = os.ftruncate
 
     def pause_before_sizing(fd, size):
@@ -255,21 +257,24 @@ def _check_initialization_race(lock_class):
     """A follower waits while the creator's SHM object exists with size zero."""
     context = multiprocessing.get_context("spawn")
     name = f"ka_init_{uuid.uuid4().hex[:8]}"
-    initializing, resume, finish = (context.Event() for _ in range(3))
+    creator_start, follower_start, initializing, resume, finish = (context.Event() for _ in range(5))
     result_queue = context.Queue()
     processes = [
         context.Process(
             target=_initialization_race_process,
-            args=(name, lock_class, is_creator, initializing, resume, finish, result_queue),
+            args=(name, lock_class, is_creator, start, initializing, resume, finish, result_queue),
         )
-        for is_creator in (True, False)
+        for is_creator, start in ((True, creator_start), (False, follower_start))
     ]
     creator, follower = processes
 
     try:
-        creator.start()
+        # Spawn both at once to overlap their imports; the gates keep the creator first.
+        for proc in processes:
+            proc.start()
+        creator_start.set()
         wait_for_event(initializing, "creator paused before SHM sizing", proc=creator)
-        follower.start()
+        follower_start.set()
         assert drain_results(result_queue, expected_count=1) == [("blocked", follower.pid)]
 
         resume.set()

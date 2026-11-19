@@ -54,19 +54,29 @@ def restore_logging_state():
 
 @pytest.fixture(autouse=True)
 def release_host_pin_registries_while_cudart_is_patched(monkeypatch):
-    """Finalize leaked ``HostPinRegistry`` objects before ``_probe_cudart`` patches are undone.
+    """Finalize leaked host registrations before ``_probe_cudart`` patches are undone.
 
-    ``HostPinRegistry.__del__`` unregisters its pointers. Tests that pin through a fake
-    cudart would otherwise have their leaked registries collected later against the real
-    CUDA runtime, which rejects the never-registered pointers and poisons the next CUDA
-    call. Requesting ``monkeypatch`` makes this teardown run before its undo.
+    ``HostPinRegistry.__del__`` and the finalizers of torch-mode copies unregister their
+    pointers. Tests that pin through a fake cudart would otherwise have their leaked objects
+    collected later against the real CUDA runtime, which rejects the never-registered
+    pointers and poisons the next CUDA call. Requesting ``monkeypatch`` makes this teardown
+    run before its undo.
 
     ``gc.collect()`` is slow on a torch-sized heap, so it only runs for tests that
-    actually replaced ``_probe_cudart``.
+    replaced ``_probe_cudart`` and registered host memory through it.
     """
+    registrations = 0
+    original_register = host_pinning._host_register
+
+    def counting_register(ptr, nbytes):
+        nonlocal registrations
+        registrations += 1
+        original_register(ptr, nbytes)
+
+    monkeypatch.setattr(host_pinning, "_host_register", counting_register)
     original_probe = host_pinning._probe_cudart
     yield
-    if host_pinning._probe_cudart is not original_probe:
+    if registrations and host_pinning._probe_cudart is not original_probe:
         gc.collect()
 
 

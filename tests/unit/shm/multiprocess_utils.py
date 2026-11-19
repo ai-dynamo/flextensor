@@ -12,6 +12,7 @@ slow CI runners where fork+import latency can starve the default budget.
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import queue as _queue
 import time
@@ -56,6 +57,19 @@ def wait_for_event(
             raise AssertionError(msg)
         msg = f"Timed out waiting for {description} after {timeout}s"
         raise AssertionError(msg)
+
+
+def wait_for_start(event: EventType) -> None:
+    """Block a spawned worker until the parent sets ``event``, with no deadline.
+
+    The parent decides when a gated worker may start, and terminates it on failure.
+    A deadline here would race the parent's own waits. Exit if the parent dies, so
+    a killed test run leaves no blocked worker behind.
+    """
+    parent = multiprocessing.parent_process()
+    while not event.wait(timeout=1.0):
+        if parent is not None and not parent.is_alive():
+            raise SystemExit("parent exited before releasing the start gate")
 
 
 def assert_clean_exit(proc: BaseProcess, description: str) -> None:

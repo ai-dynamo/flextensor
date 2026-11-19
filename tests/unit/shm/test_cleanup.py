@@ -15,11 +15,12 @@ from pathlib import Path
 
 import posix_ipc
 import pytest
+from shm.multiprocess_utils import wait_for_start
 
 from flextensor.shared_offload import SharedOffloadSession
 from flextensor.shm.coord_block import CoordBlockHeader
 from flextensor.shm.coordinator import DEFAULT_KEEP_ALIVE_SECONDS, ShmCoordinator, ShmCoordinatorError
-from flextensor.shm.flexible_shm import FlexibleSharedMemory
+from flextensor.shm.flexible_shm import FlexibleSharedMemory, KeepAliveDict
 from flextensor.shm.sync_primitives import ProcessFileLock
 
 
@@ -222,7 +223,8 @@ def test_cleanup_timeout_bounds_waiting_for_coordinator_lock(namespace):
         owner.close()
 
 
-def _abandoned_worker(namespace, ready):
+def _abandoned_worker(namespace, start, ready):
+    wait_for_start(start)
     owner = ShmCoordinator(_manager_namespace(namespace))
     if owner.is_creator:
         FlexibleSharedMemory(name=_manager_namespace(namespace) + "_data", shm_size=8, _owner=owner.memory_owner)
@@ -232,15 +234,39 @@ def _abandoned_worker(namespace, ready):
         signal.pause()
 
 
+def _expire_heartbeats(namespace):
+    # Age the dead participants' leases instead of sleeping them out. Shift the stored values, so a
+    # wrongly written heartbeat stays wrong. Mirrors cleanup._has_live_participants' open sequence.
+    name = _manager_namespace(namespace) + "_crd"
+    timestamps = posix_ipc.SharedMemory(f"/{name}_km")
+    size = timestamps.size
+    timestamps.close_fd()
+    with contextlib.closing(ProcessFileLock(f"{name}_ks", locked=False)) as lock:
+        lock.acquire(timeout=10.0)
+        try:
+            with contextlib.closing(
+                KeepAliveDict(f"{name}_kd", size=size, is_creator=False, meta_name=f"{name}_km")
+            ) as participants:
+                heartbeats = dict(participants.items())
+                assert len(heartbeats) == 2
+                for participant_id, slot in participants.dict.items():
+                    participants.set_by_slot(slot, heartbeats[participant_id] - DEFAULT_KEEP_ALIVE_SECONDS - 1)
+        finally:
+            lock.release()
+
+
 def test_cleanup_after_sigkill_of_creator_and_follower_waits_for_leases(namespace):
     context = multiprocessing.get_context("spawn")
     workers = []
     try:
-        for _ in range(2):
-            ready = context.Event()
-            worker = context.Process(target=_abandoned_worker, args=(namespace, ready))
+        # Spawn both at once to overlap their imports; the gates keep the creator first.
+        gates = [(context.Event(), context.Event()) for _ in range(2)]
+        for start, ready in gates:
+            worker = context.Process(target=_abandoned_worker, args=(namespace, start, ready))
             workers.append(worker)
             worker.start()
+        for worker, (start, ready) in zip(workers, gates, strict=True):
+            start.set()
             assert ready.wait(20), worker.exitcode
         for worker in workers:
             worker.kill()
@@ -250,7 +276,7 @@ def test_cleanup_after_sigkill_of_creator_and_follower_waits_for_leases(namespac
         # their real heartbeat leases, not decide they are dead via kill(pid, 0).
         with pytest.raises(TimeoutError):
             _cleanup(namespace)
-        time.sleep(DEFAULT_KEEP_ALIVE_SECONDS + 0.1)
+        _expire_heartbeats(namespace)
         # Reuse must fail without registering a survivor that prolongs the old
         # generation. Repeated launches must leave it immediately reclaimable.
         for _ in range(2):
