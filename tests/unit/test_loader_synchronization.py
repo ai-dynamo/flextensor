@@ -1683,6 +1683,39 @@ class TestLoaderTimingHookWiring:
         compute_end = next(i for i, (n, a, _) in enumerate(calls) if n == "record_compute_end" and a[0] == "embed")
         assert compute_start < windows[0][0] < compute_end
 
+    @pytest.mark.parametrize(
+        "loader_cls",
+        [PreallocatedBatchTransferTensorLoader, PreallocatedBatchTransferTensorLoaderReordered],
+    )
+    def test_bulk_fill_records_transfer_start_directly_before_its_copy(self, loader_cls: type) -> None:
+        labels = ["embed", "L0", "L1"]
+        recorder = SyncRecorder()
+        collector = OffloadTimingCollector(trap_labels=[], enabled=True, log_every=0)
+        collector.record_transfer_start = lambda label, stream: recorder.log.append(  # type: ignore[method-assign]
+            CallLogEntry("record_transfer_start", "transfer", label)
+        )
+        with _create_loader(
+            loader_cls,
+            _make_layer_stats(labels),
+            {"embed": 0, "L0": 1},
+            {"embed": "L0", "L0": "L1"},
+            recorder,
+            offload_timing_collector=collector,
+        ) as loader:
+            _run_inference(loader, labels, recorder)
+            recorder.log.clear()
+            loader._fill_all_unique_slots()
+
+        trace = [(entry.op, entry.target) for entry in recorder.log]
+        starts = [trace.index(("record_transfer_start", label)) for label in ("embed", "L0")]
+        for label, start in zip(("embed", "L0"), starts, strict=True):
+            assert trace[start + 1] == ("schedule_transfer", label), recorder.dump()
+        # The only transfer-stream wait is begin()'s fork, before the first start.
+        transfer_waits = [
+            i for i, entry in enumerate(recorder.log) if entry.op == "wait_event" and entry.stream == "transfer"
+        ]
+        assert len(transfer_waits) == 1 and transfer_waits[0] < starts[0], recorder.dump()
+
 
 class TestLoaderDynamoDisable:
     """Inference loader enter/exit stay outside compiled subgraphs when traps run.

@@ -1845,10 +1845,9 @@ class PreallocatedLoader(Loader):
         self._transfer_runtime.begin()
         for label, block_id in ordered:
             compute_label = self.transfer_to_compute_map.get(label, label)
-            tc.record_transfer_start(label, self.transfer_stream)
             ticket = self._transfer_runtime.submit(
                 block_id,
-                partial(self.allocation_controller.schedule_transfer, label),
+                partial(self._timed_transfer, label),
                 trace_label=f"schedule={label} consume={compute_label}",
             )
             if record_events:
