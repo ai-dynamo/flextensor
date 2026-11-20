@@ -16,7 +16,9 @@ class MemoryTransferInterpolator:
     - Predict transfer duration given a size in bytes
     - Predict transfer size given a duration in milliseconds
 
-    Uses log-log linear interpolation for accurate predictions across wide ranges.
+    Interpolates linearly in log-log space over durations lifted to never decrease with size. Above the largest measured
+    size it extrapolates proportionally (bandwidth-bound); below the smallest it extends a log-log slope clamped to
+    [0, 1].
     """
 
     def __init__(self, memory_transfers: dict[int, float]):
@@ -43,24 +45,28 @@ class MemoryTransferInterpolator:
             message = "All duration values must be positive"
             raise ValueError(message)
 
-        # Store bounds for validation
-        self.min_bytes = self.bytes_array[0]
-        self.max_bytes = self.bytes_array[-1]
-        self.min_duration = self.duration_array[0]
-        self.max_duration = self.duration_array[-1]
-
         # Precompute log values for interpolation
         # Using linear interpolation in log-log space for better accuracy
         # (memory transfers typically have near-linear relationship in log space)
+        # A transfer never gets faster as it grows: lift timing-noise dips so durations never decrease with size.
+        monotonic_duration = np.maximum.accumulate(self.duration_array)
         self.log_bytes = np.log(self.bytes_array)
-        self.log_duration = np.log(self.duration_array)
+        self.log_duration = np.log(monotonic_duration)
+
+        # Store bounds for validation
+        self.min_bytes = self.bytes_array[0]
+        self.max_bytes = self.bytes_array[-1]
+        self.min_duration = monotonic_duration[0]
+        self.max_duration = monotonic_duration[-1]
+
+        self._low_slope = _low_end_slope(self.bytes_array, self.log_duration)
 
     def bytes_to_duration(self, size_bytes: int | float, label: str | None = None) -> float:
         """
         Predict transfer duration for a given size.
 
-        Supports both interpolation and extrapolation using linear
-        interpolation in log-log space.
+        Interpolates in log-log space within the measured sizes and extrapolates with the bounded slopes described on
+        the class.
 
         Args:
             size_bytes: Transfer size in bytes (int or float)
@@ -76,21 +82,12 @@ class MemoryTransferInterpolator:
 
         log_size = np.log(float(size_bytes))
 
-        # Handle single data point case
-        if len(self.log_bytes) == 1:
-            # No interpolation possible, return the single duration value
-            return float(self.duration_array[0])
-
-        # Use np.interp which does flat extrapolation by default
-        # For better extrapolation, we manually extend the linear trend
+        # Outside the measured sizes, extend a bounded slope instead of np.interp's flat clamp
         if log_size < self.log_bytes[0]:
-            # Extrapolate below: use slope from first two points
-            slope = (self.log_duration[1] - self.log_duration[0]) / (self.log_bytes[1] - self.log_bytes[0])
-            log_duration = self.log_duration[0] + slope * (log_size - self.log_bytes[0])
+            log_duration = self.log_duration[0] + self._low_slope * (log_size - self.log_bytes[0])
         elif log_size > self.log_bytes[-1]:
-            # Extrapolate above: use slope from last two points
-            slope = (self.log_duration[-1] - self.log_duration[-2]) / (self.log_bytes[-1] - self.log_bytes[-2])
-            log_duration = self.log_duration[-1] + slope * (log_size - self.log_bytes[-1])
+            # Above every measured size the transfer is bandwidth-bound: duration grows proportionally
+            log_duration = self.log_duration[-1] + (log_size - self.log_bytes[-1])
         else:
             # Interpolate within range
             log_duration = np.interp(log_size, self.log_bytes, self.log_duration)
@@ -101,15 +98,15 @@ class MemoryTransferInterpolator:
         """
         Predict transfer size for a given duration.
 
-        Supports both interpolation and extrapolation using linear
-        interpolation in log-log space.
+        Inverts ``bytes_to_duration``, including its bounded extrapolation.
 
         Args:
             duration_ms: Transfer duration in milliseconds
             label: Layer owning the transferred tensors; this curve is the same for every layer.
 
         Returns:
-            Predicted size in bytes
+            Largest size in bytes whose predicted duration fits ``duration_ms``, or 0.0 when none does (latency-bound
+            low end)
         """
         _ = label
         if duration_ms <= 0:
@@ -118,32 +115,24 @@ class MemoryTransferInterpolator:
 
         log_dur = np.log(float(duration_ms))
 
-        # Handle single data point case
-        if len(self.log_duration) == 1:
-            # No interpolation possible, return the single bytes value
-            return float(self.bytes_array[0])
-
-        # Use np.interp which does flat extrapolation by default
-        # For better extrapolation, we manually extend the linear trend
         if log_dur < self.log_duration[0]:
-            # Extrapolate below: use slope from first two points
-            dur_diff = self.log_duration[1] - self.log_duration[0]
-            if dur_diff != 0:
-                slope = (self.log_bytes[1] - self.log_bytes[0]) / dur_diff
-                log_bytes = self.log_bytes[0] + slope * (log_dur - self.log_duration[0])
-            else:
-                log_bytes = self.log_bytes[0]  # Flat extrapolation if no slope
+            if self._low_slope == 0.0:
+                # Latency-bound: no size transfers faster than the smallest measured one
+                return 0.0
+            log_bytes = self.log_bytes[0] + (log_dur - self.log_duration[0]) / self._low_slope
         elif log_dur > self.log_duration[-1]:
-            # Extrapolate above: use slope from last two points
-            dur_diff = self.log_duration[-1] - self.log_duration[-2]
-            if dur_diff != 0:
-                slope = (self.log_bytes[-1] - self.log_bytes[-2]) / dur_diff
-                log_bytes = self.log_bytes[-1] + slope * (log_dur - self.log_duration[-1])
-            else:
-                log_bytes = self.log_bytes[-1]  # Flat extrapolation if no slope
+            # Inverse of the proportional growth in bytes_to_duration
+            log_bytes = self.log_bytes[-1] + (log_dur - self.log_duration[-1])
         else:
-            # Interpolate within range
-            log_bytes = np.interp(log_dur, self.log_duration, self.log_bytes)
+            # Interpolate within range from the last point that fits; on a plateau of equal durations that is the
+            # largest size, and the next point is strictly slower
+            upper = int(np.searchsorted(self.log_duration, log_dur, side="right"))
+            lower = upper - 1
+            if upper == len(self.log_duration):
+                log_bytes = self.log_bytes[lower]
+            else:
+                fraction = (log_dur - self.log_duration[lower]) / (self.log_duration[upper] - self.log_duration[lower])
+                log_bytes = self.log_bytes[lower] + fraction * (self.log_bytes[upper] - self.log_bytes[lower])
 
         return float(np.exp(log_bytes))
 
@@ -155,8 +144,8 @@ class MemoryTransferInterpolator:
             Average bandwidth in megabytes per second
         """
         # Use largest transfer for most accurate bandwidth estimate
-        bytes_val = self.bytes_array[-1]
-        duration_sec = self.duration_array[-1] / 1000.0  # Convert ms to seconds
+        bytes_val = self.max_bytes
+        duration_sec = self.max_duration / 1000.0  # Convert ms to seconds
         mb = bytes_val / (1024 * 1024)  # Convert bytes to MB
         return cast("float", mb / duration_sec)
 
@@ -198,6 +187,20 @@ def as_interpolator(memory_stats: TransferStats) -> MemoryTransferInterpolator:
     if isinstance(memory_stats, MemoryTransferInterpolator):
         return memory_stats
     return MemoryTransferInterpolator(memory_stats)
+
+
+def _low_end_slope(bytes_array: np.ndarray, log_duration: np.ndarray) -> float:
+    """Log-log slope of duration over bytes below the smallest measured size, clamped to at most 1.
+
+    Measures from the smallest size to the first size at least twice as large: two sizes a few bytes apart turn timing
+    noise into any slope, which extrapolation amplifies by orders of magnitude. Durations never decrease with size,
+    so the slope is at least 0 (latency-bound); a transfer never takes more than proportionally longer (slope 1).
+    """
+    if len(bytes_array) < 2:
+        return 0.0
+    upper = min(int(np.searchsorted(bytes_array, 2 * bytes_array[0])), len(bytes_array) - 1)
+    slope = (log_duration[upper] - log_duration[0]) / np.log(bytes_array[upper] / bytes_array[0])
+    return float(min(slope, 1.0))
 
 
 def create_interpolator_from_benchmarks(memory_transfers: dict[int, float]) -> MemoryTransferInterpolator:

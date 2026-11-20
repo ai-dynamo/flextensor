@@ -193,7 +193,8 @@ def test_build_state_rejects_invalid_profile_compute_timings_and_uses_conservati
 
     planned_stats = strategy.calls[0][0]
     assert [layer.duration for layer in planned_stats] == [1.0, 1.0]
-    assert [tensor.load_time_ms for layer in planned_stats for tensor in layer.tensors] == pytest.approx([0.1, 0.1])
+    # The 8- and 12-byte tensors on the fresh {8: 0.1} curve, which grows proportionally above its only size
+    assert [tensor.load_time_ms for layer in planned_stats for tensor in layer.tensors] == pytest.approx([0.1, 0.15])
     assert "saved profile is incompatible" in caplog.text
 
 

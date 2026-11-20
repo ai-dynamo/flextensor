@@ -3,6 +3,8 @@
 
 """Unit tests for memory_transfer_interpolator module."""
 
+import math
+
 import pytest
 
 from flextensor.memory_transfer_interpolator import (
@@ -106,13 +108,15 @@ class TestBytesToDuration:
             interpolator.bytes_to_duration(-1024.0)
 
     def test_bytes_to_duration_single_data_point(self):
-        """Test bytes_to_duration with single data point returns constant."""
+        """Test bytes_to_duration with a single data point: flat below it, proportional above it."""
         interpolator = MemoryTransferInterpolator({1024 * 1024: 5.0})
 
-        # Any size should return the single known duration
-        assert interpolator.bytes_to_duration(512.0) == 5.0
-        assert interpolator.bytes_to_duration(float(1024 * 1024)) == 5.0
-        assert interpolator.bytes_to_duration(float(1024 * 1024 * 1024)) == 5.0
+        # No slope to extend below the only size: smaller transfers take as long (latency-bound)
+        assert interpolator.bytes_to_duration(512.0) == pytest.approx(5.0)
+        assert interpolator.bytes_to_duration(float(1024 * 1024)) == pytest.approx(5.0)
+        # Above it the transfer is bandwidth-bound and grows proportionally
+        assert interpolator.bytes_to_duration(float(4 * 1024 * 1024)) == pytest.approx(20.0)
+        assert interpolator.bytes_to_duration(float(1024 * 1024 * 1024)) == pytest.approx(5120.0)
 
 
 class TestDurationToBytes:
@@ -163,13 +167,15 @@ class TestDurationToBytes:
             interpolator.duration_to_bytes(-1.0)
 
     def test_duration_to_bytes_single_data_point(self):
-        """Test duration_to_bytes with single data point returns constant."""
+        """Test duration_to_bytes with a single data point inverts bytes_to_duration."""
         interpolator = MemoryTransferInterpolator({1024 * 1024: 5.0})
 
-        # Any duration should return the single known bytes value
-        assert interpolator.duration_to_bytes(1.0) == 1024 * 1024
-        assert interpolator.duration_to_bytes(5.0) == 1024 * 1024
-        assert interpolator.duration_to_bytes(100.0) == 1024 * 1024
+        # Nothing transfers faster than the only measured duration
+        assert interpolator.duration_to_bytes(1.0) == 0.0
+        assert interpolator.duration_to_bytes(5.0) == pytest.approx(1024 * 1024)
+        # Longer durations fit proportionally larger transfers
+        assert interpolator.duration_to_bytes(20.0) == pytest.approx(4 * 1024 * 1024)
+        assert interpolator.duration_to_bytes(100.0) == pytest.approx(20 * 1024 * 1024)
 
 
 class TestBidirectionalConsistency:
@@ -204,6 +210,101 @@ class TestBidirectionalConsistency:
         # Should be within 1% tolerance
         relative_error = abs(recovered_duration - original_duration) / original_duration
         assert relative_error < 0.01
+
+
+_MIB = 1 << 20
+# Durations of 1 MiB + 512 B from GPU runs, next to 0.128 ms for 1 MiB: superlinear and decreasing noise.
+_NOISY_NEXT_MS = (0.1284, 0.1154)
+# Durations of 16 MiB and 16 MiB + 512 B: increasing, decreasing, and nearly flat noise.
+_NOISY_TOP_PAIRS = ((2.07, 2.2), (2.2, 2.07), (2.07, 2.0700001))
+# 1 MiB and 2 MiB take equally long: latency-bound below 2 MiB.
+_LATENCY_BOUND = {_MIB: 0.1, 2 * _MIB: 0.1, 4 * _MIB: 0.2}
+
+
+class TestExtrapolationFromClosePoints:
+    """Two measured sizes 512 bytes apart: timing noise must not set the extrapolation slope."""
+
+    @pytest.mark.parametrize("next_ms", _NOISY_NEXT_MS)
+    def test_duration_below_follows_the_slope_to_twice_the_smallest_size(self, next_ms: float) -> None:
+        interpolator = MemoryTransferInterpolator({_MIB: 0.128, _MIB + 512: next_ms, 2 * _MIB: 0.25})
+
+        duration = interpolator.bytes_to_duration(4096)
+
+        assert duration == pytest.approx(0.128 * (4096 / _MIB) ** math.log2(0.25 / 0.128))
+
+    @pytest.mark.parametrize(("lower_ms", "upper_ms"), _NOISY_TOP_PAIRS)
+    def test_duration_above_grows_proportionally(self, lower_ms: float, upper_ms: float) -> None:
+        interpolator = MemoryTransferInterpolator({_MIB: 0.13, 16 * _MIB: lower_ms, 16 * _MIB + 512: upper_ms})
+
+        duration = interpolator.bytes_to_duration(1 << 30)
+
+        assert duration == pytest.approx(max(lower_ms, upper_ms) * (1 << 30) / (16 * _MIB + 512))
+
+    @pytest.mark.parametrize(("lower_ms", "upper_ms"), _NOISY_TOP_PAIRS)
+    def test_bytes_above_grow_proportionally(self, lower_ms: float, upper_ms: float) -> None:
+        interpolator = MemoryTransferInterpolator({_MIB: 0.13, 16 * _MIB: lower_ms, 16 * _MIB + 512: upper_ms})
+
+        size = interpolator.duration_to_bytes(20.0)
+
+        assert size == pytest.approx((16 * _MIB + 512) * 20.0 / max(lower_ms, upper_ms))
+
+    @pytest.mark.parametrize("next_ms", _NOISY_NEXT_MS)
+    def test_bytes_below_follow_the_slope_to_twice_the_smallest_size(self, next_ms: float) -> None:
+        interpolator = MemoryTransferInterpolator({_MIB: 0.128, _MIB + 512: next_ms, 2 * _MIB: 0.25})
+
+        size = interpolator.duration_to_bytes(0.064)
+
+        assert size == pytest.approx(_MIB * 0.5 ** (1 / math.log2(0.25 / 0.128)))
+
+    @pytest.mark.parametrize("window_ms", [0.0579, 0.1156, 0.1158, 0.2])
+    def test_bytes_for_a_window_transfer_within_it(self, window_ms: float) -> None:
+        interpolator = MemoryTransferInterpolator({_MIB: 0.1158, _MIB + 512: 0.1154, 2 * _MIB: 0.25})
+
+        size = interpolator.duration_to_bytes(window_ms)
+
+        assert interpolator.bytes_to_duration(size) == pytest.approx(window_ms)
+
+    @pytest.mark.parametrize("next_ms", _NOISY_NEXT_MS)
+    def test_bytes_below_round_trip_through_the_duration(self, next_ms: float) -> None:
+        interpolator = MemoryTransferInterpolator({_MIB: 0.128, _MIB + 512: next_ms, 2 * _MIB: 0.25})
+
+        size = interpolator.duration_to_bytes(interpolator.bytes_to_duration(4096))
+
+        assert size == pytest.approx(4096)
+
+    @pytest.mark.parametrize(("lower_ms", "upper_ms"), _NOISY_TOP_PAIRS)
+    def test_bytes_above_round_trip_through_the_duration(self, lower_ms: float, upper_ms: float) -> None:
+        interpolator = MemoryTransferInterpolator({_MIB: 0.13, 16 * _MIB: lower_ms, 16 * _MIB + 512: upper_ms})
+
+        size = interpolator.duration_to_bytes(interpolator.bytes_to_duration(1 << 30))
+
+        assert size == pytest.approx(1 << 30)
+
+    def test_duration_at_a_dipped_size_is_lifted_to_the_smaller_size_duration(self) -> None:
+        interpolator = MemoryTransferInterpolator({_MIB: 0.128, _MIB + 512: 0.1154, 2 * _MIB: 0.25})
+
+        duration = interpolator.bytes_to_duration(_MIB + 512)
+
+        assert duration == pytest.approx(0.128)
+
+
+class TestLatencyBoundLowEnd:
+    """Equal durations for different sizes: smaller transfers are no faster."""
+
+    def test_duration_below_stays_at_the_smallest_duration(self) -> None:
+        interpolator = MemoryTransferInterpolator(_LATENCY_BOUND)
+
+        assert interpolator.bytes_to_duration(4096) == pytest.approx(0.1)
+
+    def test_nothing_transfers_faster_than_the_smallest_duration(self) -> None:
+        interpolator = MemoryTransferInterpolator(_LATENCY_BOUND)
+
+        assert interpolator.duration_to_bytes(0.05) == 0.0
+
+    def test_bytes_for_the_plateau_duration_are_the_largest_size(self) -> None:
+        interpolator = MemoryTransferInterpolator(_LATENCY_BOUND)
+
+        assert interpolator.duration_to_bytes(0.1) == pytest.approx(2 * _MIB)
 
 
 class TestGetBandwidthMbps:

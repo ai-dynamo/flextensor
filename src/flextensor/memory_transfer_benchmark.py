@@ -62,7 +62,7 @@ def benchmark_memory_transfers(
     max_depth: int | None = None,
     max_size_bytes: int = 4 * 1024 * 1024 * 1024,
     pin_memory: bool = True,
-    min_size_bytes: int = 1024 * 1024,
+    min_size_bytes: int = 4 * 1024,
     host_pinner: HostPinner | None = None,
 ) -> dict[int, float]:
     """
@@ -78,11 +78,14 @@ def benchmark_memory_transfers(
             (default) halves down to ``min_size_bytes``.
         max_size_bytes: Maximum single tensor size to benchmark (default 4GB).
         pin_memory: Whether to use pinned memory for transfers (default True).
-        min_size_bytes: Smallest size to benchmark (default 1 MiB), added as the
+        min_size_bytes: Smallest size to benchmark (default 4 KiB), added as the
             last point. Partial and compressed blocks are often far below the
             largest layer, and interpolation below the smallest point is
-            extrapolation. A halved size less than 1.5x above it is replaced by
-            it, so the two smallest points are always at least 1.5x apart.
+            extrapolation. Small copies are latency-bound, up to about 64 KiB to
+            0.7 MiB depending on the GPU, so the floor measures them instead of
+            extrapolating down from larger sizes. A halved size less than 1.5x
+            above it is replaced by it, so the two smallest points are always at
+            least 1.5x apart.
         host_pinner: Pinner that allocates the offload blocks. When ``pin_memory`` is set, the source is one of
             its blocks, which can copy faster than PyTorch's pinned memory. Ignored for a no-op pinner.
 

@@ -43,25 +43,30 @@ def _benchmarked_sizes(monkeypatch: pytest.MonkeyPatch, layer_bytes: int, **kwar
 class TestBenchmarkedSizes:
     """Which sizes benchmark_memory_transfers measures."""
 
-    def test_halves_down_to_one_mib_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        assert _benchmarked_sizes(monkeypatch, 32 * _MIB) == [s * _MIB for s in (32, 16, 8, 4, 2, 1)]
+    def test_halves_down_to_4_kib_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert _benchmarked_sizes(monkeypatch, 32 * 1024) == [s * 1024 for s in (32, 16, 8, 4)]
+
+    def test_halves_down_to_the_floor(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sizes = _benchmarked_sizes(monkeypatch, 32 * _MIB, min_size_bytes=_MIB)
+        assert sizes == [s * _MIB for s in (32, 16, 8, 4, 2, 1)]
 
     def test_floor_is_added_when_halving_skips_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        assert _benchmarked_sizes(monkeypatch, 3 * _MIB) == [3 * _MIB, 3 * _MIB // 2, _MIB]
+        assert _benchmarked_sizes(monkeypatch, 3 * _MIB, min_size_bytes=_MIB) == [3 * _MIB, 3 * _MIB // 2, _MIB]
 
     def test_max_depth_caps_the_halving_and_keeps_the_floor(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        assert _benchmarked_sizes(monkeypatch, 32 * _MIB, max_depth=4) == [s * _MIB for s in (32, 16, 8, 4, 1)]
+        sizes = _benchmarked_sizes(monkeypatch, 32 * _MIB, max_depth=4, min_size_bytes=_MIB)
+        assert sizes == [s * _MIB for s in (32, 16, 8, 4, 1)]
 
     def test_halved_size_just_above_the_floor_is_replaced_by_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        sizes = _benchmarked_sizes(monkeypatch, 16 * _MIB + 8 * 1024)
+        sizes = _benchmarked_sizes(monkeypatch, 16 * _MIB + 8 * 1024, min_size_bytes=_MIB)
         assert sizes[-1] == _MIB
         assert all(larger >= 1.5 * smaller for larger, smaller in itertools.pairwise(sizes))
 
     def test_layer_below_the_floor_keeps_one_point(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        assert _benchmarked_sizes(monkeypatch, _MIB // 2) == [_MIB // 2]
+        assert _benchmarked_sizes(monkeypatch, _MIB // 2, min_size_bytes=_MIB) == [_MIB // 2]
 
     def test_every_size_slices_one_source_and_destination(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        stats, copies = _benchmark(monkeypatch, 8 * _MIB, max_depth=3)
+        stats, copies = _benchmark(monkeypatch, 8 * _MIB, max_depth=3, min_size_bytes=_MIB)
         assert len(copies) == len(stats) == 4
         assert len({source.untyped_storage().data_ptr() for _, source in copies}) == 1
         assert len({destination.untyped_storage().data_ptr() for destination, _ in copies}) == 1
@@ -132,7 +137,7 @@ def test_source_is_pinned_cpu_under_cuda_default_device(monkeypatch: pytest.Monk
     )
 
     with torch.device("cuda"):
-        stats = benchmark_memory_transfers([layer], torch.device("cuda"), pin_memory=True)
+        stats = benchmark_memory_transfers([layer], torch.device("cuda"), pin_memory=True, min_size_bytes=_MIB)
 
     assert len(stats) == len(sources) == 2
     for source in sources:
