@@ -1674,6 +1674,12 @@ class PreallocatedLoader(Loader):
         self._active_label: str | None = None
         self._last_entered_label: str | None = None
 
+    def _timed_transfer(self, label: str) -> None:
+        """Copy ``label``'s block, recording its start for the timing collector."""
+        # A method, not a per-call closure: beartype.claw wraps every nested def each time it is defined.
+        self.offload_timing_collector.record_transfer_start(label, self.transfer_stream)
+        self.allocation_controller.schedule_transfer(label)
+
     def _starts_forward(self, label: str) -> bool:
         """Return whether entering ``label`` starts a pass or recovers an unfinished one.
 
@@ -2061,13 +2067,9 @@ class PreallocatedBatchTransferTensorLoader(PreallocatedLoader):
             tc.record_compute_start(label)
             return
 
-        def transfer() -> None:
-            tc.record_transfer_start(label, self.transfer_stream)
-            self.allocation_controller.schedule_transfer(label)
-
         self.scheduled_transfers[label] = self._transfer_runtime.submit(
             block_id,
-            transfer,
+            partial(self._timed_transfer, label),
             trace_label=f"schedule={label} consume={self.transfer_to_compute_map[label]}",
         )
         pp.on_schedule(schedule_label=label, compute_label=label)
@@ -2321,13 +2323,9 @@ class PreallocatedBatchTransferTensorLoaderReordered(PreallocatedLoader):
         ):
             return
 
-        def transfer() -> None:
-            tc.record_transfer_start(label, self.transfer_stream)
-            self.allocation_controller.schedule_transfer(label)
-
         ticket = self._transfer_runtime.submit(
             block_id,
-            transfer,
+            partial(self._timed_transfer, label),
             trace_label=f"schedule={label} consume={compute_label}",
         )
         tc.record_transfer_end(label, self.transfer_stream)

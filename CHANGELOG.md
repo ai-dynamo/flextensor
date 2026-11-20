@@ -69,6 +69,7 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses. With
   `pinned_memory_mode="torch"`, these blocks are also no longer rounded up to a power of two; smaller blocks are
   pinned as before. A warning names `/sys/kernel/mm/transparent_hugepage/enabled` when blocks land on small pages.
+- Reduce host time per block transfer when beartype is enabled (the default).
 
 ### Deprecated
 
