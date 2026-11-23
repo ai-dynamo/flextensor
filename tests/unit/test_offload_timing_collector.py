@@ -855,3 +855,85 @@ class TestPublicCollectFlushBoundary:
             with patch.object(collector, "_finalize_pass") as finalize:
                 collector.on_pass_start()
             finalize.assert_not_called()
+
+    def test_selected_prefill_excludes_captured_warmup_and_cancelled_pass(
+        self, collector: OffloadTimingCollector
+    ) -> None:
+        sunk: list[OffloadTimingSnapshot] = []
+        collector.set_pass_sink(sunk.append)
+        om = OffloadManager("test_selected_sampling")
+        om.config = SimpleNamespace(offload_timing="cuda_graph")
+        om._tensor_manager = SimpleNamespace(
+            tensor_layer_loader=SimpleNamespace(offload_timing_collector=collector),
+            _clear_offload_timing_measure=sunk.clear,
+        )
+        collector._external_events = True
+
+        def snapshot(ms: float) -> OffloadTimingSnapshot:
+            return OffloadTimingSnapshot(per_trap=(TrapTimingRecord(label="L0", compute_ms=ms),))
+
+        for cycle in range(2):
+            collector._pass_active = True
+            collector._pass_was_captured = True
+            collector._has_compute["L0"] = True
+            om.reset_offload_timing_sampling()
+            with patch.object(collector, "_read_pass_snapshot", return_value=snapshot(1.0)) as read:
+                # The first eager prefill must not publish the previous graph's warmup.
+                om.begin_offload_timing_sample()
+                collector.on_pass_start()
+                read.return_value = snapshot(40.0)
+                assert om.finish_offload_timing_sample(replay_generation=None)
+
+                # Captured event handles must remain usable for a later graph replay.
+                om.begin_offload_timing_sample()
+                read.return_value = snapshot(2.0)
+                assert om.finish_offload_timing_sample(replay_generation=cycle + 1)
+
+                om.begin_offload_timing_sample()
+                collector.on_pass_start()
+                read.return_value = snapshot(99.0)
+                om.cancel_offload_timing_sample()
+                om.begin_offload_timing_sample()
+                collector.on_pass_start()
+                read.return_value = snapshot(42.0)
+                assert om.finish_offload_timing_sample(replay_generation=None)
+
+            report = OffloadTimingCollector._build_report(sunk)
+            assert report.num_passes == 3
+            assert report.total_compute_sum == 84.0
+            assert report.per_trap[0].compute_min == 2.0
+
+    def test_selected_replay_reads_retained_events(self) -> None:
+        events = {name: MagicMock(name=name) for name in ("t0", "t1", "c0", "c1", "w0", "w1", "window")}
+        sunk: list[OffloadTimingSnapshot] = []
+        with patch(
+            "flextensor.offload_timing._make_timing_cuda_event",
+            side_effect=[MagicMock(name="external_probe"), *events.values()],
+        ):
+            collector = OffloadTimingCollector(["L0"], external_events=True, log_every=0, on_pass=sunk.append)
+
+        om = OffloadManager("test_selected_replay_readback")
+        om.config = SimpleNamespace(offload_timing="cuda_graph")
+        om._tensor_manager = SimpleNamespace(
+            tensor_layer_loader=SimpleNamespace(offload_timing_collector=collector),
+            _clear_offload_timing_measure=sunk.clear,
+        )
+        with patch("flextensor.offload_timing.torch.cuda.is_current_stream_capturing", return_value=True):
+            collector.on_pass_start()
+            collector.record_compute_start("L0")
+            collector.record_compute_end("L0")
+        om.reset_offload_timing_sampling()
+
+        for generation, duration_ms in enumerate((2.5, 4.5), start=1):
+            om.begin_offload_timing_sample()
+            # Replay updates captured events without re-entering the Python recording hooks.
+            events["c0"].elapsed_time.return_value = duration_ms
+            with patch("flextensor.offload_timing.torch.cuda.synchronize"):
+                assert om.finish_offload_timing_sample(replay_generation=generation)
+            events["c0"].elapsed_time.assert_called_once_with(events["window"])
+            events["c0"].elapsed_time.reset_mock()
+
+        assert sunk == [
+            OffloadTimingSnapshot(per_trap=(TrapTimingRecord(label="L0", compute_ms=duration_ms),))
+            for duration_ms in (2.5, 4.5)
+        ]

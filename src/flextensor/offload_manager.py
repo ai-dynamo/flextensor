@@ -1522,6 +1522,9 @@ class OffloadManager:
         """Open the durable sink for one selected outer inference call."""
         collector = self._offload_timing_collector()
         if collector is not None:
+            # Drop the previous capture/replay as a pending sample, retaining its
+            # event handles. finish_offload_timing_sample re-arms actual replays.
+            collector.disarm_replay_measure()
             collector.set_measure_window(True)
 
     def finish_offload_timing_sample(self, *, replay_generation: int | None) -> bool:
