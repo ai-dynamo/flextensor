@@ -2430,6 +2430,7 @@ class TensorManager:
             transfer_to_compute_map=restored_state.transfer_to_compute_map,
             shm_block_name_map=controller.shm_block_name_map,
         )
+        exported.profile_metadata = restored_state.profile_metadata
         return copy.deepcopy(exported)
 
     def plan_state_adoption(

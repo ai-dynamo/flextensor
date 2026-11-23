@@ -16,6 +16,8 @@ import pytest
 import torch
 from torch import nn
 
+from ._v2_test_utils import _empty_state
+
 
 @pytest.fixture()
 def v2_loader_module(monkeypatch):
@@ -71,6 +73,7 @@ def v2_loader_module(monkeypatch):
 
 def _shm_context(v2_loader_module, session):
     from flextensor.config import OffloadConfig
+    from flextensor.contrib.vllm.v2.profile_identity import resolve_profile_identity
 
     return v2_loader_module.VllmShmLoadContext(
         session=session,
@@ -84,9 +87,48 @@ def _shm_context(v2_loader_module, session):
             pinned_memory=False,
         ),
         profile_directory="/profiles",
+        profile_identity=resolve_profile_identity(
+            SimpleNamespace(parallel_config=SimpleNamespace(), model_config=SimpleNamespace())
+        ),
         materialize_device=torch.device("cpu"),
         underlying_load_format="auto",
     )
+
+
+_VLLM_PROFILE_NOTE = (
+    "The vLLM worker takes its session namespace from `FT_SHM_NAMESPACE`. See how vLLM workers share a profile: "
+    "https://github.com/ai-dynamo/flextensor/blob/main/"
+    "examples/vllm/README.md#share-weights-across-local-data-parallel-workers"
+)
+_REGENERATE_NOTE = (
+    "Regenerate it in a run with `shm_enabled=False` and `profile_read_only=False` (`FT_SHM_ENABLED=0` and "
+    "`FT_PROFILE_READ_ONLY=0`)."
+)
+
+
+def _session_role_loader(v2_loader_module, load_role):
+    """A real session whose election is replaced by one role's load path."""
+    from flextensor.offload_manager import OffloadManager
+    from flextensor.shared_offload import _LoadResources
+    from flextensor.shm.coordinator import ShmCoordinator
+
+    class Coordinator(ShmCoordinator):
+        def __init__(self, ready_error: BaseException | None) -> None:
+            self.namespace = "test-run.model"
+            self.ready_error = ready_error
+
+        def wait_for_ready(self, timeout=None):
+            if self.ready_error is not None:
+                raise self.ready_error
+
+        def read_profile(self):
+            return _empty_state()
+
+    class Session(v2_loader_module.SharedOffloadSession):
+        def offload_from_profile(self, profile_directory, **kwargs):
+            return load_role(self, _LoadResources(), object.__new__(OffloadManager), Coordinator, kwargs)
+
+    return Session("test-run")
 
 
 class TestFlexTensorShmModelLoader:
@@ -107,6 +149,7 @@ class TestFlexTensorShmModelLoader:
             def offload_from_profile(self, profile_directory, **kwargs):
                 assert profile_directory == "/profiles"
                 assert kwargs["materialize_device"] == torch.device("cpu")
+                assert kwargs["profile_validator"](context.profile_identity.stamp(_empty_state())) is None
                 calls.append("creator-factory")
                 assert kwargs["creator_model_factory"]() is model
                 return proxy
@@ -136,6 +179,25 @@ class TestFlexTensorShmModelLoader:
         assert loader.load_config.load_format == v2_loader_module._SHM_LOAD_FORMAT
         assert calls == ["creator-factory", "checkpoint-load"]
         assert any("checkpoint_load=loaded" in message for message in logs)
+
+    def test_foreign_profile_rejected_before_model_construction(self, v2_loader_module, monkeypatch):
+        class Session(v2_loader_module.SharedOffloadSession):
+            def offload_from_profile(self, profile_directory, **kwargs):
+                reason = kwargs["profile_validator"](_empty_state())
+                raise v2_loader_module.ProfileMismatchError(reason, published=True)
+
+        loader = v2_loader_module.FlexTensorShmModelLoader.__new__(v2_loader_module.FlexTensorShmModelLoader)
+        context = _shm_context(v2_loader_module, Session("test-run"))
+        monkeypatch.setattr(loader, "_load_checkpoint_model", lambda *a, **kw: pytest.fail("Checkpoint loaded"))
+        monkeypatch.setattr(loader, "_build_meta_model", lambda *a, **kw: pytest.fail("Skeleton built"))
+        with (
+            v2_loader_module.use_vllm_shm_load(context),
+            pytest.raises(ValueError, match="parallel identity") as caught,
+        ):
+            loader.load_model(SimpleNamespace(), SimpleNamespace())
+        assert caught.value.__notes__ == [_VLLM_PROFILE_NOTE]
+        assert context.proxy is None
+        assert context.role is None
 
     @pytest.mark.parametrize("materialize_device", [torch.device("cpu"), torch.device("meta")])
     def test_follower_preserves_shm_storage_while_finalizing_attention(
@@ -285,3 +347,108 @@ class TestFlexTensorShmModelLoader:
         assert loader.load_config.load_format == v2_loader_module._SHM_LOAD_FORMAT
         with pytest.raises(RuntimeError, match="active worker load context"):
             loader.load_model(SimpleNamespace(), SimpleNamespace(dtype=torch.float32))
+
+
+class TestShmStartupFailureNotes:
+    """Each startup failure carries only the remedy that fits its cause and role."""
+
+    def _load(self, v2_loader_module, session):
+        loader = v2_loader_module.FlexTensorShmModelLoader.__new__(v2_loader_module.FlexTensorShmModelLoader)
+        context = _shm_context(v2_loader_module, session)
+        with v2_loader_module.use_vllm_shm_load(context), pytest.raises(Exception) as caught:
+            loader.load_model(SimpleNamespace(), SimpleNamespace())
+        assert context.proxy is None
+        return loader, caught.value
+
+    def test_creator_rejects_foreign_profile_file(self, v2_loader_module, monkeypatch, tmp_path):
+        from flextensor.state_handler import TensorManagerStateHandler
+
+        TensorManagerStateHandler.save_to_file(tmp_path / "profile.json", _empty_state())
+
+        def creator(session, resources, manager, coordinator, kwargs):
+            return session._load_creator(
+                resources,
+                manager,
+                coordinator(None),
+                name="model",
+                profile_directory=tmp_path,
+                model_factory=kwargs["creator_model_factory"],
+                compile_fn=None,
+                profile_validator=kwargs["profile_validator"],
+            )
+
+        monkeypatch.setattr(
+            v2_loader_module.FlexTensorShmModelLoader,
+            "_load_checkpoint_model",
+            lambda *a, **kw: pytest.fail("Checkpoint loaded"),
+        )
+        _, error = self._load(v2_loader_module, _session_role_loader(v2_loader_module, creator))
+
+        # A rejected profile file needs regenerating; the namespace remedy applies only to published state.
+        assert isinstance(error, v2_loader_module.ProfileMismatchError)
+        assert error.__notes__ == [
+            f"The profile at {tmp_path / 'profile.json'} does not match this worker. {_REGENERATE_NOTE}",
+        ]
+
+    def test_follower_rejects_published_profile(self, v2_loader_module, monkeypatch):
+        def follower(session, resources, manager, coordinator, kwargs):
+            return session._load_follower(
+                resources,
+                manager,
+                coordinator(None),
+                model_factory=kwargs["follower_model_factory"],
+                materialize_device=None,
+                config=kwargs["config"],
+                compile_fn=None,
+                profile_validator=kwargs["profile_validator"],
+            )
+
+        monkeypatch.setattr(
+            v2_loader_module.FlexTensorShmModelLoader,
+            "_build_meta_model",
+            lambda *a, **kw: pytest.fail("Skeleton built"),
+        )
+        _, error = self._load(v2_loader_module, _session_role_loader(v2_loader_module, follower))
+
+        assert isinstance(error, v2_loader_module.ProfileMismatchError)
+        assert error.__notes__ == [
+            "The creator published this profile in namespace 'test-run.model'; it does not match this worker. "
+            "Give each launch its own `SharedOffloadSession` namespace.",
+            _VLLM_PROFILE_NOTE,
+        ]
+
+    def test_follower_sees_published_creator_failure(self, v2_loader_module):
+        from flextensor.shm.coordinator import ShmCreatorFailedError
+
+        def follower(session, resources, manager, coordinator, kwargs):
+            return session._load_follower(
+                resources,
+                manager,
+                coordinator(ShmCreatorFailedError("test-run.model", "RuntimeError: creator crashed")),
+                model_factory=kwargs["follower_model_factory"],
+                materialize_device=None,
+                config=kwargs["config"],
+                compile_fn=None,
+                profile_validator=kwargs["profile_validator"],
+            )
+
+        _, error = self._load(v2_loader_module, _session_role_loader(v2_loader_module, follower))
+
+        assert isinstance(error, ShmCreatorFailedError)
+        assert error.__notes__ == ["The creator worker's log names the cause and the fix."]
+
+    def test_checkpoint_failure_gets_no_profile_note(self, v2_loader_module, monkeypatch):
+        failure = RuntimeError("CUDA out of memory while loading checkpoint")
+
+        def fail(*_args, **_kwargs):
+            raise failure
+
+        class Session(v2_loader_module.SharedOffloadSession):
+            def offload_from_profile(self, profile_directory, **kwargs):
+                return kwargs["creator_model_factory"]()
+
+        monkeypatch.setattr(v2_loader_module.FlexTensorShmModelLoader, "_load_checkpoint_model", fail)
+        _, error = self._load(v2_loader_module, Session("test-run"))
+
+        assert error is failure
+        assert not hasattr(error, "__notes__")

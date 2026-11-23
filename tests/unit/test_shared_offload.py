@@ -17,11 +17,12 @@ import flextensor as ft
 import flextensor.shared_offload as shared_offload
 from flextensor.config import OffloadConfig
 from flextensor.offload_manager import OffloadManager
-from flextensor.shared_offload import SharedOffloadSession
+from flextensor.shared_offload import ProfileMismatchError, SharedOffloadSession
 from flextensor.shm import ShmCoordinatorError, ShmCreatorDiedError, ShmCreatorFailedError
 from flextensor.shm.coordinator import ShmCoordinator
 from flextensor.shm.flexible_shm import FlexibleSharedMemory
 from flextensor.shm.tensor_store import SharedTensorStore
+from flextensor.state_handler import TensorManagerState, TensorManagerStateHandler
 from flextensor.strategy import NthLayerStrategy
 
 if TYPE_CHECKING:
@@ -237,6 +238,7 @@ def load(
     events: list[tuple[Any, ...]],
     *,
     materialize_device: torch.device | str = "cpu",
+    profile_validator: Callable[[Any], str | None] | None = None,
 ) -> nn.Module:
     return session.offload_from_profile(
         f"/profiles/{name}",
@@ -245,11 +247,126 @@ def load(
         creator_model_factory=lambda: (events.append(("creator_factory", name)), FakeModel("full"))[1],
         follower_model_factory=lambda: (events.append(("follower_factory", name)), FakeModel("meta"))[1],
         materialize_device=materialize_device,
+        profile_validator=profile_validator,
     )
+
+
+@pytest.mark.parametrize("creator", [True, False], ids=["creator", "follower"])
+def test_profile_validator_checks_the_consumed_state_before_model_factory(monkeypatch, creator):
+    events = []
+    managers = install_fakes(monkeypatch, events=events, roles={manager_namespace("model"): creator})
+    checked = []
+
+    def validate(state):
+        assert not any(event[0].endswith("factory") for event in events)
+        assert not any(event[0] in {"attach_store", "create_store", "materialize"} for event in events)
+        checked.append(state)
+
+    with SharedOffloadSession("run") as session:
+        load(session, "model", events, profile_validator=validate)
+        expected = managers["model"].disk_state if creator else FakeCoordinator.instances[0].state
+        assert checked == [expected]
+        restore = next(
+            event for event in events if event[0] == ("initialize_creator" if creator else "initialize_follower")
+        )
+        assert restore[3 if creator else 2] is checked[0]
+
+
+@pytest.mark.parametrize("creator", [True, False], ids=["creator", "follower"])
+def test_profile_validation_failure_releases_resources_before_model_factory(monkeypatch, creator):
+    events = []
+    managers = install_fakes(monkeypatch, events=events, roles={manager_namespace("model"): creator})
+    with SharedOffloadSession("run") as session:
+        with pytest.raises(ProfileMismatchError) as caught:
+            load(session, "model", events, profile_validator=lambda _state: "profile identity mismatch")
+        assert str(caught.value) == "profile identity mismatch"
+        assert caught.value.published is not creator
+        # The creator names the file it read; a follower names the namespace that published the state.
+        assert caught.value.__notes__ == [
+            "The profile at /profiles/model/profile.json does not match this worker. Regenerate it in a run with "
+            "`shm_enabled=False` and `profile_read_only=False` (`FT_SHM_ENABLED=0` and `FT_PROFILE_READ_ONLY=0`)."
+            if creator
+            else f"The creator published this profile in namespace {manager_namespace('model')!r}; it does not match "
+            "this worker. Give each launch its own `SharedOffloadSession` namespace."
+        ]
+        assert not any(event[0].endswith("factory") for event in events)
+        assert not any(event[0] in {"attach_store", "create_store", "materialize"} for event in events)
+        assert any(event[0] == "mark_failed" for event in events) is creator
+        assert managers["model"].reservation is None
+
+
+def test_follower_points_published_creator_failure_at_creator_log(monkeypatch):
+    events = []
+    managers = install_fakes(monkeypatch, events=events, roles={manager_namespace("model"): False})
+    error = ShmCreatorFailedError(manager_namespace("model"), "FileNotFoundError: profile.json")
+
+    def fail(_self, timeout=None):
+        raise error
+
+    monkeypatch.setattr(FakeCoordinator, "wait_for_ready", fail)
+    with SharedOffloadSession("run") as session:
+        with pytest.raises(ShmCreatorFailedError) as caught:
+            load(session, "model", events)
+        assert caught.value is error
+        assert error.__notes__ == ["The creator worker's log names the cause and the fix."]
+        assert not any(event[0].endswith("factory") for event in events)
+        assert managers["model"].reservation is None
+
+
+def test_creator_consumes_checked_state_when_profile_file_changes(monkeypatch, tmp_path):
+    events = []
+    real_load = TensorManagerStateHandler.load_from_file
+    install_fakes(monkeypatch, events=events, roles={manager_namespace("model"): True})
+    state = TensorManagerState(
+        loader_type="allocation_block_transfer",
+        tensor_id_to_name_map={},
+        allocation_ordered={},
+        label_to_size_map={},
+        block_sizes={},
+        load_strategy={},
+        release_strategy={},
+        label_to_block_id={},
+        stats=[],
+        transfer_to_compute_map={},
+        view_tensors_ids=[],
+        view_tensors_names=[],
+        gpu_tensors_names=[],
+        shm_block_name_map=None,
+        profile_metadata={"revision": "checked"},
+    )
+    profile_file = tmp_path / "profile.json"
+    TensorManagerStateHandler.save_to_file(profile_file, state)
+    reads = []
+
+    def read(path):
+        reads.append(path)
+        return real_load(path)
+
+    def validate(loaded):
+        assert loaded.profile_metadata == {"revision": "checked"}
+        state.profile_metadata = {"revision": "replacement"}
+        TensorManagerStateHandler.save_to_file(profile_file, state)
+
+    monkeypatch.setattr(TensorManagerStateHandler, "load_from_file", read)
+    with SharedOffloadSession("run") as session:
+        session.offload_from_profile(
+            tmp_path,
+            config=config(),
+            name="model",
+            creator_model_factory=lambda: FakeModel("full"),
+            follower_model_factory=lambda: FakeModel("meta"),
+            profile_validator=validate,
+            materialize_device="cpu",
+        )
+        restored = next(event[3] for event in events if event[0] == "initialize_creator")
+        assert restored.profile_metadata == {"revision": "checked"}
+        assert real_load(profile_file).profile_metadata == {"revision": "replacement"}
+        assert reads == [profile_file]
 
 
 def test_public_facade_exports_shared_offload_api() -> None:
     assert ft.SharedOffloadSession is SharedOffloadSession
+    assert ft.ProfileMismatchError is ProfileMismatchError
     assert "SharedOffloadSession" in ft.__all__
     assert ft.ShmCoordinatorError is ShmCoordinatorError
     assert ft.ShmCreatorDiedError is ShmCreatorDiedError
@@ -374,6 +491,11 @@ def test_profile_read_failure_publishes_failure_and_releases_resources(monkeypat
         load(session, "model", events)
 
     assert exc_info.value is primary_error
+    assert primary_error.__notes__ == [
+        "Shared-memory startup could not read the profile at /profiles/model/profile.json. Check file access, or "
+        "create the profile in a run with `shm_enabled=False` and `profile_read_only=False` (`FT_SHM_ENABLED=0` and "
+        "`FT_PROFILE_READ_ONLY=0`)."
+    ]
     load_profile.assert_called_once_with(Path("/profiles/model/profile.json"))
     assert [event[0] for event in events] == [
         "get_manager",

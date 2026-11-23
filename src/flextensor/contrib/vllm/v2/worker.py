@@ -416,14 +416,6 @@ class FlexTensorOffloadWorker(Worker):
         if namespace is None or profile_directory is None:
             raise VllmFlexTensorV2Error("vLLM SHM integration requires an explicit namespace and profile directory")
         identity = self._flextensor_profile_identity
-        if inference_profile.load_saved_profile(offload_config, identity) is None:
-            raise VllmFlexTensorV2Error(
-                "vLLM SHM requires a compatible saved profile at "
-                f"{identity.directory(profile_directory) / 'profile.json'}; "
-                "see the vLLM profiling guide: "
-                "https://github.com/ai-dynamo/flextensor/blob/main/"
-                "examples/vllm/README.md#share-weights-across-local-data-parallel-workers"
-            )
         profile_directory = str(identity.directory(profile_directory))
 
         get_offloader, set_offloader = _offloader_api()
@@ -449,6 +441,7 @@ class FlexTensorOffloadWorker(Worker):
                 session=session,
                 offload_config=offload_config,
                 profile_directory=profile_directory,
+                profile_identity=identity,
                 materialize_device=self.device,
                 underlying_load_format=original_load_format,
             )

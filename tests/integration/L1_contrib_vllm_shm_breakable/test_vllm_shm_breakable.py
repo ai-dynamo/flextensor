@@ -133,7 +133,7 @@ def test_v2_dp2_shm_breakable_capture_and_repeated_generation(test_output_dir: P
     assert sum("checkpoint_load=loaded" in line for line in log_lines) == 1
     assert sum("checkpoint_load=skipped" in line for line in log_lines) == 1
     assert sum("follower post-load storage identity verified" in line for line in log_lines) == 1
-    assert sum("saved profile loaded path=" in line for line in log_lines) == 2
+    assert sum("saved profile loaded path=" in line for line in log_lines) == 1
     assert sum("profile verdict=accepted" in line for line in log_lines) == 2
     captures = _assert_breakable_capture_on_both_ranks(log_lines)
     (test_output_dir / "breakable_captures.json").write_text(json.dumps(captures, indent=2) + "\n")

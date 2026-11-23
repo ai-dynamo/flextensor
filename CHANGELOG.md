@@ -32,6 +32,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   finite and needs valid transfer estimates; use `None` to leave it unset.
 - Add `device=` to `make_host_pinner`, `HostPinner` and `FlexibleSharedMemory` to place pinned memory on that GPU's
   GPU-local NUMA node, and `HostPinner.host_memory_by_node()` to report where it landed.
+- Add `profile_validator` to `SharedOffloadSession.offload_from_profile` to check the profile each worker will
+  restore before its model is built. Return a reason to reject the profile: the session cleans up and raises
+  `ProfileMismatchError`.
 
 ### Changed
 
@@ -125,6 +128,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - Fix `TransferTicket ... is still in use` when a layer runs more than once before the next layer, for example when
   a tool runs one offload unit at a time. The next layer's weights are already being loaded, so they are not loaded
   again.
+- Report clear validation errors for malformed saved profiles during shared-memory loading, matching file loading.
+- Reject profiles for the wrong vLLM parallel or speculative configuration before shared-memory workers build models.
+  Each worker checks the profile it actually uses.
 - Ship the `py.typed` marker in the wheel so type checkers such as mypy and pyright use FlexTensor's type hints.
 - `FT_ENABLED=0` now ignores the config file and all other `FT_*` variables, so a stale or mistyped variable no longer
   stops vLLM from starting with FlexTensor off. Explicit keyword arguments still apply.

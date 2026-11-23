@@ -11,6 +11,7 @@ from torch import nn
 
 import flextensor.offload_state_builder as offload_state_builder
 from flextensor.offload_manager import OffloadManager
+from flextensor.state_handler import TensorManagerState
 from flextensor.strategy import BlockStrategyData, StrategyResult
 
 
@@ -270,3 +271,22 @@ def _assert_value_only(value: object) -> None:
             _assert_value_only(item)
     else:
         assert value is None or isinstance(value, (bool, int, float, str, torch.device, torch.dtype, torch.layout))
+
+
+def _empty_state() -> TensorManagerState:
+    return TensorManagerState(
+        loader_type="allocation_block_transfer",
+        tensor_id_to_name_map={},
+        allocation_ordered={},
+        label_to_size_map={},
+        block_sizes={},
+        load_strategy={},
+        release_strategy={},
+        label_to_block_id={},
+        stats=[],
+        transfer_to_compute_map={},
+        view_tensors_ids=[],
+        view_tensors_names=[],
+        gpu_tensors_names=[],
+        shm_block_name_map=None,
+    )

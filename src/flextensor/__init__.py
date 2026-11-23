@@ -62,7 +62,7 @@ from flextensor.offload_timing import (
 )
 from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.shared_gpu_pool_spec import SharedGpuPoolSpec
-from flextensor.shared_offload import SharedOffloadSession
+from flextensor.shared_offload import ProfileMismatchError, SharedOffloadSession
 from flextensor.shm.coordinator import ShmCoordinatorError, ShmCreatorDiedError, ShmCreatorFailedError
 from flextensor.strategy import (
     AdaptiveKnapsackStrategy,
@@ -92,6 +92,7 @@ __all__ = [  # noqa: RUF022
     "OffloadConfig",
     "OffloadManager",
     "PinnedMemoryMode",
+    "ProfileMismatchError",
     "ProfileNotDurableError",
     "SharedOffloadSession",
     "ShmCoordinatorError",

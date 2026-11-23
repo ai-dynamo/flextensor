@@ -467,56 +467,66 @@ class TensorManagerState:
             )
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "TensorManagerState":
-        """Create an object from a dictionary, reconstructing Pydantic models."""
-        cls._validate_schema_version(data)
-        if not isinstance(data.get("profile_metadata", {}), dict):
-            raise ValueError("Saved profile_metadata must be a JSON object")
-        # Convert tensor_id_to_name_map keys back to integers
-        tensor_id_to_name_map = {int(k): v for k, v in data["tensor_id_to_name_map"].items()}
+    def from_dict(cls, data: object) -> "TensorManagerState":
+        """Decode a saved state with the same validation for all transports.
 
-        # Convert allocation_ordered keys back to integers
-        allocation_ordered = {int(k): v for k, v in data["allocation_ordered"].items()}
+        Raises:
+            ValueError: If the input is not a JSON object or contains malformed
+                nested maps, an unsupported schema, or inconsistent state.
+        """
+        if not isinstance(data, dict):
+            raise ValueError("Saved state must be a JSON object")
+        try:
+            cls._validate_schema_version(data)
+            if not isinstance(data.get("profile_metadata", {}), dict):
+                raise ValueError("Saved profile_metadata must be a JSON object")
+            # Convert tensor_id_to_name_map keys back to integers
+            tensor_id_to_name_map = {int(k): v for k, v in data["tensor_id_to_name_map"].items()}
 
-        label_to_size_map = {str(k): v for k, v in data["label_to_size_map"].items()}
+            # Convert allocation_ordered keys back to integers
+            allocation_ordered = {int(k): v for k, v in data["allocation_ordered"].items()}
 
-        block_sizes = {int(k): v for k, v in data["block_sizes"].items()}
+            label_to_size_map = {str(k): v for k, v in data["label_to_size_map"].items()}
 
-        # Reconstruct load_strategy: dict[str, list[TensorStatistics]]
-        load_strategy = {}
-        for label, tensor_stats_list in data["load_strategy"].items():
-            load_strategy[label] = [TensorStatistics(**ts) for ts in tensor_stats_list]
+            block_sizes = {int(k): v for k, v in data["block_sizes"].items()}
 
-        # Reconstruct release_strategy: dict[str, list[TensorStatistics]]
-        release_strategy = {}
-        for label, tensor_stats_list in data["release_strategy"].items():
-            release_strategy[label] = [TensorStatistics(**ts) for ts in tensor_stats_list]
+            # Reconstruct load_strategy: dict[str, list[TensorStatistics]]
+            load_strategy = {}
+            for label, tensor_stats_list in data["load_strategy"].items():
+                load_strategy[label] = [TensorStatistics(**ts) for ts in tensor_stats_list]
 
-        # Reconstruct stats: list[LayerStatistics]
-        stats = [LayerStatistics(**ls) for ls in data["stats"]]
+            # Reconstruct release_strategy: dict[str, list[TensorStatistics]]
+            release_strategy = {}
+            for label, tensor_stats_list in data["release_strategy"].items():
+                release_strategy[label] = [TensorStatistics(**ts) for ts in tensor_stats_list]
 
-        state = cls(
-            loader_type=data["loader_type"],
-            tensor_id_to_name_map=tensor_id_to_name_map,
-            allocation_ordered=allocation_ordered,
-            label_to_size_map=label_to_size_map,
-            block_sizes=block_sizes,
-            load_strategy=load_strategy,
-            release_strategy=release_strategy,
-            label_to_block_id=data["label_to_block_id"],
-            stats=stats,
-            transfer_to_compute_map=data["transfer_to_compute_map"],
-            view_tensors_ids=data["view_tensors_ids"],
-            view_tensors_names=data["view_tensors_names"],
-            gpu_tensors_names=data["gpu_tensors_names"],
-            shm_block_name_map=data["shm_block_name_map"],
-            managed_tensor_dtypes=data.get("managed_tensor_dtypes", {}),
-            managed_tensor_layouts=data.get("managed_tensor_layouts", {}),
-            ans_block_descriptors=data.get("ans_block_descriptors", {}),
-            profile_metadata=data.get("profile_metadata", {}),
-        )
-        state.validate_internal()
-        return state
+            # Reconstruct stats: list[LayerStatistics]
+            stats = [LayerStatistics(**ls) for ls in data["stats"]]
+
+            state = cls(
+                loader_type=data["loader_type"],
+                tensor_id_to_name_map=tensor_id_to_name_map,
+                allocation_ordered=allocation_ordered,
+                label_to_size_map=label_to_size_map,
+                block_sizes=block_sizes,
+                load_strategy=load_strategy,
+                release_strategy=release_strategy,
+                label_to_block_id=data["label_to_block_id"],
+                stats=stats,
+                transfer_to_compute_map=data["transfer_to_compute_map"],
+                view_tensors_ids=data["view_tensors_ids"],
+                view_tensors_names=data["view_tensors_names"],
+                gpu_tensors_names=data["gpu_tensors_names"],
+                shm_block_name_map=data["shm_block_name_map"],
+                managed_tensor_dtypes=data.get("managed_tensor_dtypes", {}),
+                managed_tensor_layouts=data.get("managed_tensor_layouts", {}),
+                ans_block_descriptors=data.get("ans_block_descriptors", {}),
+                profile_metadata=data.get("profile_metadata", {}),
+            )
+            state.validate_internal()
+            return state
+        except (AttributeError, TypeError) as exc:
+            raise ValueError("Saved state contains malformed nested data") from exc
 
     def to_loader_input_data(self) -> LoaderInputData:
         """Create LoaderInputData from this state for loader creation.
@@ -1547,13 +1557,7 @@ class TensorManagerStateHandler:
         """
         with pathlib.Path(file_path).open() as f:
             loaded_state = json.load(f)
-        if not isinstance(loaded_state, dict):
-            raise ValueError("Saved state must be a JSON object")
-
-        try:
-            return TensorManagerState.from_dict(loaded_state)
-        except AttributeError as exc:
-            raise ValueError("Saved state contains malformed nested data") from exc
+        return TensorManagerState.from_dict(loaded_state)
 
     @staticmethod
     def save_state_to_bytes(state: TensorManagerState) -> bytes:

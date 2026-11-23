@@ -88,6 +88,10 @@ for session setup, restoration, and cleanup.
         - offload_from_profile
         - close
 
+::: flextensor.shared_offload.ProfileMismatchError
+    options:
+      members: []
+
 Coordination, shared ownership, and resident tensor storage for cross-process
 weight sharing. See
 [Low-level SHM protocol and ownership](../explanation/configuration.md#low-level-shm-protocol-and-ownership)

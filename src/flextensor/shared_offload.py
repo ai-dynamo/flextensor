@@ -31,12 +31,32 @@ from torch import nn
 
 from flextensor.config import OffloadConfig  # noqa: TC001 - beartype resolves public annotations at runtime.
 from flextensor.offload_manager import DEFAULT_MANAGER_NAME, OffloadManager, get_offload_manager
-from flextensor.shm.coordinator import ShmCoordinator, ShmCoordinatorError
+from flextensor.shm.coordinator import ShmCoordinator, ShmCoordinatorError, ShmCreatorFailedError
 from flextensor.shm.namespace import SHM_PROTOCOL_VERSION
 from flextensor.shm.tensor_store import SharedTensorStore
-from flextensor.state_handler import TensorManagerStateHandler
+from flextensor.state_handler import TensorManagerState, TensorManagerStateHandler
 
 LOGGER = logging.getLogger(__name__)
+_PROFILE_WRITE_SETTINGS = (
+    "`shm_enabled=False` and `profile_read_only=False` (`FT_SHM_ENABLED=0` and `FT_PROFILE_READ_ONLY=0`)"
+)
+
+
+class ProfileMismatchError(ValueError):
+    """Raised when ``profile_validator`` reports that a profile cannot serve this worker.
+
+    The message is the validator's reason; a note names the profile file or the
+    namespace that published the state, and how to fix it.
+
+    Attributes:
+        published: ``True`` when a follower rejected the state its creator
+            published, ``False`` when the creator rejected its profile file.
+    """
+
+    def __init__(self, reason: str, *, published: bool) -> None:
+        super().__init__(reason)
+        self.published = published
+
 
 _NAMESPACE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
 _MANAGER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
@@ -222,6 +242,7 @@ class SharedOffloadSession:
         follower_model_factory: Callable[[], nn.Module],
         materialize_device: torch.device | str | None = None,
         compile_fn: Callable[[nn.Module], nn.Module] | None = None,
+        profile_validator: Callable[[TensorManagerState], str | None] | None = None,
     ) -> nn.Module:
         """Elect a role and restore a model directly into its saved placement.
 
@@ -246,12 +267,19 @@ class SharedOffloadSession:
                 buffers.  Defaults to the CUDA device selected by *config*.
             compile_fn: Optional per-unit compiler applied during restored-state
                 initialization.
+            profile_validator: Optional check of the exact state each role will
+                restore. Runs after the creator reads the file or the follower
+                reads published state, before either model factory runs.
+                Returns why the state cannot serve this worker, or ``None`` to
+                accept it. A returned reason raises
+                :class:`ProfileMismatchError` after transactional cleanup.
 
         Returns:
             The normal FlexTensor model proxy in inference phase.
 
         Raises:
             ValueError: If *name* or *config* is invalid for shared offload.
+            ProfileMismatchError: If *profile_validator* rejects the state.
             RuntimeError: If the session or manager lifecycle is incompatible
                 with the requested load, or shared state is invalid.
             TimeoutError: If a follower exceeds the coordination timeout.
@@ -330,6 +358,7 @@ class SharedOffloadSession:
                     profile_directory=profile_directory,
                     model_factory=creator_model_factory,
                     compile_fn=compile_fn,
+                    profile_validator=profile_validator,
                 )
             else:
                 proxy = self._load_follower(
@@ -340,6 +369,7 @@ class SharedOffloadSession:
                     materialize_device=materialize_device,
                     config=manager_config,
                     compile_fn=compile_fn,
+                    profile_validator=profile_validator,
                 )
 
             if self._closed:
@@ -388,9 +418,27 @@ class SharedOffloadSession:
         profile_directory: str | os.PathLike[str],
         model_factory: Callable[[], nn.Module],
         compile_fn: Callable[[nn.Module], nn.Module] | None,
+        profile_validator: Callable[[TensorManagerState], str | None] | None,
     ) -> nn.Module:
         """Restore and publish creator data; the outer transaction publishes READY."""
-        disk_state = TensorManagerStateHandler.load_from_file(Path(profile_directory) / "profile.json")
+        profile_file = Path(profile_directory) / "profile.json"
+        try:
+            disk_state = TensorManagerStateHandler.load_from_file(profile_file)
+        except Exception as error:
+            error.add_note(
+                f"Shared-memory startup could not read the profile at {profile_file}. Check file access, "
+                f"or create the profile in a run with {_PROFILE_WRITE_SETTINGS}."
+            )
+            raise
+        reason = profile_validator(disk_state) if profile_validator is not None else None
+        if reason is not None:
+            mismatch = ProfileMismatchError(reason, published=False)
+            mismatch.add_note(
+                f"The profile at {profile_file} does not match this worker. "
+                f"Regenerate it in a run with {_PROFILE_WRITE_SETTINGS}."
+            )
+            raise mismatch
+        LOGGER.info("saved profile loaded path=%s", profile_file)
         model = model_factory()
 
         def publish() -> None:
@@ -428,10 +476,24 @@ class SharedOffloadSession:
         materialize_device: torch.device | str | None,
         config: OffloadConfig,
         compile_fn: Callable[[nn.Module], nn.Module] | None,
+        profile_validator: Callable[[TensorManagerState], str | None] | None,
     ) -> nn.Module:
         """Wait for READY and restore a follower, retaining its store for cleanup."""
-        coordinator.wait_for_ready(timeout=self.wait_timeout or None)
+        try:
+            coordinator.wait_for_ready(timeout=self.wait_timeout or None)
+        except ShmCreatorFailedError as error:
+            # Published failures are capped in size, so the creator's notes and remedy stay in its own log.
+            error.add_note("The creator worker's log names the cause and the fix.")
+            raise
         live_state = coordinator.read_profile()
+        reason = profile_validator(live_state) if profile_validator is not None else None
+        if reason is not None:
+            mismatch = ProfileMismatchError(reason, published=True)
+            mismatch.add_note(
+                f"The creator published this profile in namespace {coordinator.namespace!r}; it does not match "
+                "this worker. Give each launch its own `SharedOffloadSession` namespace."
+            )
+            raise mismatch
         model = model_factory()
         _resident_parameter_names(model, live_state.gpu_tensors_names)
         resources.store = SharedTensorStore.attach(coordinator.namespace, shm_owner=coordinator.memory_owner)

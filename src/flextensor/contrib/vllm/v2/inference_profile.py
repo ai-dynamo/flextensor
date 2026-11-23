@@ -144,7 +144,7 @@ def load_saved_profile(config: OffloadConfig, identity: VllmProfileIdentity) -> 
             identity.metadata(),
         )
         return None
-    reason = identity.mismatch_reason(state.profile_metadata.get("vllm_parallel"))
+    reason = identity.mismatch_reason(state)
     if reason is not None:
         LOGGER.warning(
             "saved profile at %s belongs to another vLLM identity; using conservative statistics: %s; "
@@ -182,10 +182,11 @@ def save_refreshed_profile(
                 f"missing={len(missing_labels)}/{len(offload_unit_labels)} "
                 f"sample={missing_labels[:_MISSING_LABEL_SAMPLE_LIMIT]}"
             )
-        refreshed = replace(
-            state,
-            stats=[layer.model_copy(update={"duration": durations[layer.label]}) for layer in state.stats],
-            profile_metadata={**state.profile_metadata, "vllm_parallel": identity.metadata()},
+        refreshed = identity.stamp(
+            replace(
+                state,
+                stats=[layer.model_copy(update={"duration": durations[layer.label]}) for layer in state.stats],
+            )
         )
         profile_file = identity.directory(config.profile_storage_dir) / PROFILE_FILENAME
         TensorManagerStateHandler.save_to_file(profile_file, refreshed)

@@ -580,8 +580,11 @@ def test_export_state_rebuilds_live_ids_names_views_and_block_names() -> None:
 
 def test_export_state_is_deeply_isolated_from_live_manager_and_restored_state() -> None:
     manager, controller, restored_state = _export_manager()
+    restored_state.profile_metadata = {"vllm_parallel": {"topology": {"tp_size": 2}}}
     exported = manager.export_state()
 
+    assert exported.profile_metadata == restored_state.profile_metadata
+    exported.profile_metadata["vllm_parallel"]["topology"]["tp_size"] = 4
     exported.allocation_ordered[0].append("mutated")
     exported.tensor_id_to_name_map[-1] = "mutated"
     assert exported.shm_block_name_map is not None
@@ -592,6 +595,7 @@ def test_export_state_is_deeply_isolated_from_live_manager_and_restored_state() 
     assert -1 not in manager.tensor_id_to_name_map
     assert controller.shm_block_name_map["left"] == "live_block_0"
     assert manager.load_strategy["left"][0].name == "stale.left"
+    assert restored_state.profile_metadata["vllm_parallel"]["topology"]["tp_size"] == 2
 
 
 def test_export_state_requires_a_live_state() -> None:

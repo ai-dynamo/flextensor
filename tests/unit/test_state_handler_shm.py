@@ -41,6 +41,48 @@ def _make_minimal_state() -> TensorManagerState:
     )
 
 
+@pytest.mark.parametrize("source", ["dict", "file", "bytes"])
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("list", "Saved state must be a JSON object"),
+        ("null", "Saved state must be a JSON object"),
+        ("nested", "Saved state contains malformed nested data"),
+        ("nested_entry", "Saved state contains malformed nested data"),
+        ("nested_list", "Saved state contains malformed nested data"),
+        ("schema", "schema version 2 is outdated"),
+        ("loader", "Unknown loader type"),
+    ],
+)
+def test_profile_decoders_reject_the_same_invalid_data(source, case, message, tmp_path):
+    data = _make_minimal_state().to_dict()
+    if case == "list":
+        data = []
+    elif case == "null":
+        data = None
+    elif case == "nested":
+        data["tensor_id_to_name_map"] = []
+    elif case == "nested_entry":
+        data["stats"][0] = 1
+    elif case == "nested_list":
+        data["load_strategy"]["trap_0"] = 5
+    elif case == "schema":
+        data["version"] = 2
+    else:
+        data["loader_type"] = "unknown"
+    payload = json.dumps(data).encode()
+    path = tmp_path / "profile.json"
+    path.write_bytes(payload)
+
+    with pytest.raises(ValueError, match=message):
+        if source == "dict":
+            TensorManagerState.from_dict(data)
+        elif source == "file":
+            TensorManagerStateHandler.load_from_file(path)
+        else:
+            TensorManagerStateHandler.load_state_from_bytes(struct.pack("!I", len(payload)) + payload)
+
+
 class TestStateHandlerShm:
     """Tests for SHM serialization of TensorManagerState."""
 

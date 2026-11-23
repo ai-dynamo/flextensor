@@ -668,6 +668,7 @@ def test_shm_load_uses_registered_loader_adopts_session_and_session_owned_shutdo
     def use_context(context):
         assert context.session is worker_module._test_session
         assert context.profile_directory == str(resolve_profile_identity(worker.vllm_config).directory(tmp_path))
+        assert context.profile_identity == resolve_profile_identity(worker.vllm_config)
         assert context.materialize_device == torch.device("cuda:0")
         assert context.underlying_load_format == "auto"
         events.append("enter-shm-loader-context")
@@ -705,7 +706,7 @@ def test_shm_load_uses_registered_loader_adopts_session_and_session_owned_shutdo
     monkeypatch.setattr(
         worker_module.inference_profile,
         "load_saved_profile",
-        lambda _config, _identity: object(),
+        lambda _config, _identity: pytest.fail("SHM must validate consumed state without a preflight disk read"),
     )
     monkeypatch.setattr(worker_module, "_publish_model_to_runner", publish)
     monkeypatch.setattr(
@@ -1336,26 +1337,3 @@ def test_shm_fork_fails_before_loading_shared_profile(worker_module, monkeypatch
 
     assert events == []
     assert worker.vllm_config.additional_config == {}
-
-
-def test_shm_missing_profile_fails_before_session_creation(worker_module, monkeypatch, tmp_path):
-    events = []
-    worker = _worker(worker_module, events)
-    _configure_local_dp_worker(worker)
-    _install_bootstrap_fakes(worker_module, monkeypatch, events)
-    monkeypatch.setattr(worker_module, "load_config", lambda **_kwargs: _shm_offload_config(tmp_path))
-    monkeypatch.setattr(worker_module.inference_profile, "load_saved_profile", lambda _config, _identity: None)
-    monkeypatch.setattr(
-        worker_module,
-        "SharedOffloadSession",
-        lambda *_args, **_kwargs: pytest.fail("Missing profile must fail before shared session creation"),
-    )
-
-    with pytest.raises(worker_module.VllmFlexTensorV2Error, match="requires a compatible saved profile") as exc_info:
-        worker.load_model()
-    message = str(exc_info.value)
-    assert str(resolve_profile_identity(worker.vllm_config).directory(tmp_path) / "profile.json") in message
-    assert (
-        "https://github.com/ai-dynamo/flextensor/blob/main/"
-        "examples/vllm/README.md#share-weights-across-local-data-parallel-workers"
-    ) in message

@@ -175,7 +175,7 @@ def test_v2_dp2_reuses_profile_through_shared_memory(test_output_dir: Path, tmp_
         match.group(1) for line in shared_init_lines if (match := re.search(r"\bnamespace=([^ ]+)", line)) is not None
     }
     assert shared_namespaces == {manager_namespace}
-    assert sum("saved profile loaded path=" in line for line in log_lines) == 2
+    assert sum("saved profile loaded path=" in line for line in log_lines) == 1
     assert sum("profile verdict=accepted" in line for line in log_lines) == 2
     assert sum("checkpoint_load=loaded" in line for line in log_lines) == 1
     assert sum("checkpoint_load=skipped" in line for line in log_lines) == 1

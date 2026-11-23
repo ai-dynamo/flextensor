@@ -21,13 +21,20 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from flextensor.config import OffloadConfig
 from flextensor.contrib.vllm._logging import safely_install_flextensor_logging_bridge
+from flextensor.contrib.vllm.v2.profile_identity import (
+    VllmProfileIdentity,
+)
 from flextensor.offload_manager import OffloadModelProxy
-from flextensor.shared_offload import SharedOffloadSession
+from flextensor.shared_offload import ProfileMismatchError, SharedOffloadSession
 
 safely_install_flextensor_logging_bridge()
 
 logger = logging.getLogger(__name__)
 _SHM_LOAD_FORMAT = "flextensor_shm"
+_SHM_PROFILE_GUIDE = (
+    "https://github.com/ai-dynamo/flextensor/blob/main/"
+    "examples/vllm/README.md#share-weights-across-local-data-parallel-workers"
+)
 
 
 @dataclass(slots=True)
@@ -37,6 +44,7 @@ class VllmShmLoadContext:
     session: SharedOffloadSession
     offload_config: OffloadConfig
     profile_directory: str
+    profile_identity: VllmProfileIdentity
     materialize_device: torch.device
     underlying_load_format: Any
     role: str | None = None
@@ -170,26 +178,35 @@ class FlexTensorShmModelLoader(DefaultModelLoader):
         if context.proxy is not None:
             raise RuntimeError("vLLM SHM loader context has already restored a model")
 
-        proxy = cast(
-            "OffloadModelProxy",
-            context.session.offload_from_profile(
-                context.profile_directory,
-                config=context.offload_config,
-                creator_model_factory=lambda: self._load_checkpoint_model(
-                    context,
-                    vllm_config,
-                    model_config,
-                    **kwargs,
+        try:
+            proxy = cast(
+                "OffloadModelProxy",
+                context.session.offload_from_profile(
+                    context.profile_directory,
+                    config=context.offload_config,
+                    creator_model_factory=lambda: self._load_checkpoint_model(
+                        context,
+                        vllm_config,
+                        model_config,
+                        **kwargs,
+                    ),
+                    follower_model_factory=lambda: self._build_meta_model(
+                        context,
+                        vllm_config,
+                        model_config,
+                        **kwargs,
+                    ),
+                    materialize_device=context.materialize_device,
+                    profile_validator=context.profile_identity.mismatch_reason,
                 ),
-                follower_model_factory=lambda: self._build_meta_model(
-                    context,
-                    vllm_config,
-                    model_config,
-                    **kwargs,
-                ),
-                materialize_device=context.materialize_device,
-            ),
-        )
+            )
+        except ProfileMismatchError as error:
+            if error.published:
+                error.add_note(
+                    "The vLLM worker takes its session namespace from `FT_SHM_NAMESPACE`. "
+                    f"See how vLLM workers share a profile: {_SHM_PROFILE_GUIDE}"
+                )
+            raise
         model = proxy._get_model()  # noqa: SLF001 - package-owned proxy handoff to vLLM.
         if context.role == "follower":
             storages = _snapshot_registered_tensor_storages(model)

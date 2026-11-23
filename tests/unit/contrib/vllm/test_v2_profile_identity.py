@@ -10,6 +10,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from ._v2_test_utils import _empty_state
+
 
 def _identity(monkeypatch, *, ranks=None, is_moe=True, speculative=None, **parallel):
     module = importlib.import_module("flextensor.contrib.vllm.v2.profile_identity")
@@ -238,24 +240,31 @@ def test_speculative_decoding_gets_its_own_profile_directory(monkeypatch, tmp_pa
 def test_profile_saved_by_the_dp_writer_serves_every_replica(monkeypatch):
     writer = _identity(monkeypatch, is_moe=False, data_parallel_size=2, data_parallel_rank=0)
     replica = _identity(monkeypatch, is_moe=False, data_parallel_size=2, data_parallel_rank=1)
+    saved = writer.stamp(_empty_state())
 
-    assert writer.mismatch_reason(writer.metadata()) is None
-    assert replica.mismatch_reason(writer.metadata()) is None
+    assert writer.mismatch_reason(saved) is None
+    assert replica.mismatch_reason(saved) is None
 
 
 @pytest.mark.parametrize(
     ("saved", "reason"),
     [
-        pytest.param(lambda _plain, _mtp: None, "has no parallel identity", id="missing"),
-        pytest.param(lambda plain, _mtp: plain, r"different --speculative-config; saved=None current=\{", id="spec"),
-        pytest.param(lambda _plain, mtp: mtp, "does not match this topology/shard", id="topology"),
+        pytest.param(lambda _plain, _mtp: _empty_state(), "has no parallel identity", id="missing"),
+        pytest.param(
+            lambda plain, _mtp: plain.stamp(_empty_state()),
+            r"different --speculative-config; saved=None current=\{",
+            id="spec",
+        ),
+        pytest.param(
+            lambda _plain, mtp: mtp.stamp(_empty_state()), "does not match this topology/shard", id="topology"
+        ),
     ],
 )
 def test_profile_from_another_identity_is_rejected_with_its_reason(monkeypatch, saved, reason):
-    plain = _identity(monkeypatch).metadata()
+    plain = _identity(monkeypatch)
     mtp_tp = _identity(
         monkeypatch, tensor_parallel_size=2, speculative=SimpleNamespace(method="mtp", num_speculative_tokens=3)
-    ).metadata()
+    )
     current = _identity(monkeypatch, speculative=SimpleNamespace(method="mtp", num_speculative_tokens=3))
 
     assert re.search(reason, current.mismatch_reason(saved(plain, mtp_tp)))

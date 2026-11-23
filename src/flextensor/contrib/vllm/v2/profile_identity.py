@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from flextensor.contrib.vllm.v2.speculative import speculative_identity
+from flextensor.state_handler import TensorManagerState  # noqa: TC001 - beartype needs the runtime symbol
+
+_PROFILE_METADATA_KEY = "vllm_parallel"
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,8 +68,13 @@ class VllmProfileIdentity:
             metadata["speculative"] = dict(self.speculative)
         return metadata
 
-    def mismatch_reason(self, saved: object) -> str | None:
-        """Return why a profile saved with ``saved`` identity metadata cannot serve this worker, or ``None``."""
+    def stamp(self, state: TensorManagerState) -> TensorManagerState:
+        """Return a copy of *state* that records this identity, for saving."""
+        return replace(state, profile_metadata={**state.profile_metadata, _PROFILE_METADATA_KEY: self.metadata()})
+
+    def mismatch_reason(self, state: TensorManagerState) -> str | None:
+        """Return why the saved *state* cannot serve this worker, or ``None`` if it can."""
+        saved = state.profile_metadata.get(_PROFILE_METADATA_KEY)
         if not isinstance(saved, dict):
             return "saved vLLM profile has no parallel identity; regenerate the profile"
         expected = self.metadata()

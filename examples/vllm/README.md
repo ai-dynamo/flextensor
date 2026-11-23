@@ -173,6 +173,11 @@ workers, use
 metadata and any remaining payloads, from the same IPC namespace and lock directory (`TMPDIR`).
 The tracker does not clean up ordinary lock files or suppress its cleanup warnings.
 
+After election, the creator reads the profile once and checks its parallel
+metadata before model construction. Followers check the metadata in the published
+state before they build their models. If the creator cannot read or accept the
+profile, it publishes the startup failure to followers.
+
 Create the profile with SHM disabled and writes enabled (`FT_SHM_ENABLED=0`,
 `FT_PROFILE_READ_ONLY=0`; both are defaults). Keep the model, execution mode,
 transfer mode, GPU budget, and block count the same; use a compatible parallel
