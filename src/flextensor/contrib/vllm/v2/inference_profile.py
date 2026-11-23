@@ -34,6 +34,7 @@ _register_env_var(TIMING_BATCH_ENV_VAR)
 
 @dataclass(frozen=True, slots=True)
 class ReplayPatch:
+    graph_type: Any
     original: Any
     installed: Any
 
@@ -48,17 +49,14 @@ def timing_batch_from_env() -> TimingBatch | None:
     return cast("TimingBatch", value)
 
 
-def current_cudagraph_replay_generation() -> int:
-    replay = getattr(getattr(torch.cuda, "CUDAGraph", None), "replay", None)
-    return int(getattr(replay, _REPLAY_GENERATION_ATTR, 0))
+def current_cudagraph_replay_generation(patches: tuple[ReplayPatch, ...]) -> int:
+    return sum(int(getattr(patch.installed, _REPLAY_GENERATION_ATTR)) for patch in patches)
 
 
-def patch_cudagraph_replay_counter() -> ReplayPatch | None:
-    replay = getattr(getattr(torch.cuda, "CUDAGraph", None), "replay", None)
-    if not callable(replay):
-        return None
+def _patch_replay_counter(graph_type: Any) -> ReplayPatch:
+    replay = graph_type.replay
     if hasattr(replay, _REPLAY_GENERATION_ATTR):
-        return ReplayPatch(original=replay, installed=replay)
+        return ReplayPatch(graph_type=graph_type, original=replay, installed=replay)
 
     def replay_with_generation(graph: Any, *args: Any, **kwargs: Any) -> Any:
         result = replay(graph, *args, **kwargs)
@@ -66,14 +64,33 @@ def patch_cudagraph_replay_counter() -> ReplayPatch | None:
         return result
 
     replay_with_generation.__dict__[_REPLAY_GENERATION_ATTR] = 0
-    torch.cuda.CUDAGraph.replay = replay_with_generation  # type: ignore[assignment]
-    return ReplayPatch(original=replay, installed=replay_with_generation)
+    graph_type.replay = replay_with_generation
+    return ReplayPatch(graph_type=graph_type, original=replay, installed=replay_with_generation)
 
 
-def restore_cudagraph_replay(patch: ReplayPatch) -> None:
-    cudagraph = getattr(torch.cuda, "CUDAGraph", None)
-    if cudagraph is not None and getattr(cudagraph, "replay", None) is patch.installed:
-        cudagraph.replay = patch.original
+def patch_cudagraph_replay_counter() -> tuple[ReplayPatch, ...]:
+    graph_types = [getattr(torch.cuda, "CUDAGraph", None)]
+    try:
+        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    except ImportError as exc:
+        LOGGER.debug(
+            "Skipping breakable graph replay counter because importing "
+            "vllm.compilation.breakable_cudagraph.BreakableCUDAGraphCapture failed: %s",
+            exc,
+        )
+    else:
+        # vLLM binds each segment's torch replay method during capture, before
+        # sampling starts. Its outer replay method is looked up at inference.
+        graph_types.append(BreakableCUDAGraphCapture)
+    return tuple(
+        _patch_replay_counter(graph_type) for graph_type in graph_types if callable(getattr(graph_type, "replay", None))
+    )
+
+
+def restore_cudagraph_replay(patches: tuple[ReplayPatch, ...]) -> None:
+    for patch in patches:
+        if getattr(patch.graph_type, "replay", None) is patch.installed:
+            patch.graph_type.replay = patch.original
 
 
 def classify_timing_batch(scheduler_output: Any) -> TimingBatch | None:

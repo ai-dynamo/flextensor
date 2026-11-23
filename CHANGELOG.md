@@ -91,7 +91,7 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 ### Fixed
 
 - Exclude previous CUDA-graph warmups from selected inference profiling windows, so vLLM prefill profiles use
-  the requested batches' timings while subsequent graph replays remain measurable.
+  the requested batches' timings and decode profiles include breakable CUDA graph replays.
 - Fix vLLM state planning to leave the same 1 GiB of GPU memory free as state takeover, which could reject a planned
   budget. Plans now keep up to 1 GiB fewer weights on the GPU.
 - Reclaim shared CPU weights when a local vLLM server exits after forcibly stopping its workers.

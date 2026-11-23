@@ -81,6 +81,7 @@ def worker_module(monkeypatch):  # noqa: C901
 
     logger = SimpleNamespace(
         name="vllm.flextensor.v2.worker",
+        debug=lambda message, *args: record_log("debug", message, *args),
         info=lambda message, *args: record_log("info", message, *args),
         warning=lambda message, *args: record_log("warning", message, *args),
         error=lambda message, *args: record_log("error", message, *args),

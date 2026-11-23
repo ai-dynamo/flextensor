@@ -382,7 +382,7 @@ class FlexTensorOffloadWorker(Worker):
             self._flextensor_profile_sample_count = 0
             self._flextensor_profile_sample_target = profile_sample_target
             self._flextensor_profile_refresh_enabled = profile_refresh_enabled
-            self._flextensor_replay_patch: inference_profile.ReplayPatch | None = None
+            self._flextensor_replay_patch: tuple[inference_profile.ReplayPatch, ...] = ()
             LOGGER.info("FlexTensor vLLM state takeover complete")
         except Exception:
             pending = bootstrap_offloader.ans_planning_cleanup if bootstrap_offloader is not None else None
@@ -477,7 +477,7 @@ class FlexTensorOffloadWorker(Worker):
             self._flextensor_shm_role = context.role
             self._flextensor_shm_execution_logged = False
             self._flextensor_profile_refresh_enabled = False
-            self._flextensor_replay_patch = None
+            self._flextensor_replay_patch = ()
             LOGGER.info(
                 "saved profile statistics accepted; profile verdict=accepted path=%s identity=%s shm_role=%s",
                 f"{profile_directory}/profile.json",
@@ -565,7 +565,8 @@ class FlexTensorOffloadWorker(Worker):
         if batch != self._flextensor_timing_batch:
             return super().execute_model(scheduler_output)
 
-        generation_before = inference_profile.current_cudagraph_replay_generation()
+        patches = self._flextensor_replay_patch
+        generation_before = inference_profile.current_cudagraph_replay_generation(patches)
         try:
             self._flextensor_bootstrap_offloader.begin_offload_timing_sample()
         except Exception as exc:
@@ -576,7 +577,7 @@ class FlexTensorOffloadWorker(Worker):
         except BaseException:
             self._flextensor_bootstrap_offloader.cancel_offload_timing_sample()
             raise
-        generation_after = inference_profile.current_cudagraph_replay_generation()
+        generation_after = inference_profile.current_cudagraph_replay_generation(patches)
         replay_generation = generation_after if generation_after > generation_before else None
         try:
             published = self._flextensor_bootstrap_offloader.finish_offload_timing_sample(
@@ -606,10 +607,8 @@ class FlexTensorOffloadWorker(Worker):
             cancel = getattr(bootstrap_offloader, "cancel_offload_timing_sample", None)
             if callable(cancel):
                 cancel()
-        replay_patch = getattr(self, "_flextensor_replay_patch", None)
-        if replay_patch is not None:
-            inference_profile.restore_cudagraph_replay(replay_patch)
-            self._flextensor_replay_patch = None
+        inference_profile.restore_cudagraph_replay(self._flextensor_replay_patch)
+        self._flextensor_replay_patch = ()
 
     def _save_refreshed_profile(self) -> None:
         self._stop_profile_refresh()
@@ -632,10 +631,8 @@ class FlexTensorOffloadWorker(Worker):
                 primary_error = _record_shutdown_error(primary_error, error, "closing CPU-ANS planning resources")
             else:
                 del self._flextensor_failed_ans_planning
-        replay_patch = getattr(self, "_flextensor_replay_patch", None)
-        if replay_patch is not None:
-            inference_profile.restore_cudagraph_replay(replay_patch)
-            self._flextensor_replay_patch = None
+        inference_profile.restore_cudagraph_replay(getattr(self, "_flextensor_replay_patch", ()))
+        self._flextensor_replay_patch = ()
         try:
             previous = self._flextensor_previous_offloader
         except AttributeError:

@@ -653,11 +653,10 @@ class OffloadTimingCollector:
         method syncs and reads them from host code after the forward
         returns.
 
-        ``replay_generation`` is bumped by the worker's
-        ``torch.cuda.CUDAGraph.replay`` hook once per actual graph replay.
-        vLLM may call ``_model_forward`` several times per replay (piece
-        dispatch, ubatch wrappers, etc.); passing the generation prevents
-        reading and logging the same replay multiple times.
+        The vLLM worker passes a monotonic ``replay_generation`` that advances
+        at least once per observed replay pass. A breakable graph and its
+        segments can each advance the generation during the same pass.
+        Repeated calls with the same generation publish the timing only once.
 
         Returns:
             ``True`` when a pass was published, or when this

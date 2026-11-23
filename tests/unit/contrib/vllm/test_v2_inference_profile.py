@@ -57,7 +57,7 @@ def _runtime_worker(worker_module):
     worker._flextensor_timing_batch = "decode"
     worker._flextensor_profile_sample_count = 0
     worker._flextensor_profile_sample_target = 2
-    worker._flextensor_replay_patch = None
+    worker._flextensor_replay_patch = ()
     worker._flextensor_profile_identity = _single_identity()
     return worker
 
@@ -105,43 +105,73 @@ def test_classify_timing_batch(profile_module, scheduler_output, expected) -> No
 
 def test_replay_counter_advances_only_after_success(profile_module, monkeypatch) -> None:
     graph = _install_fake_cudagraph(profile_module, monkeypatch)
-    assert profile_module.patch_cudagraph_replay_counter()
+    patches = profile_module.patch_cudagraph_replay_counter()
 
     graph.failure = RuntimeError("replay failed")
     with pytest.raises(RuntimeError, match="replay failed"):
         graph.replay()
-    assert profile_module.current_cudagraph_replay_generation() == 0
+    assert profile_module.current_cudagraph_replay_generation(patches) == 0
 
     graph.failure = None
     assert graph.replay() == "replayed"
-    assert profile_module.current_cudagraph_replay_generation() == 1
+    assert profile_module.current_cudagraph_replay_generation(patches) == 1
+
+
+def test_breakable_replay_counts_prebound_segments_as_one_pass(profile_module, monkeypatch) -> None:
+    graph = _install_fake_cudagraph(profile_module, monkeypatch)
+
+    class BreakableCapture:
+        segments = (graph.replay, graph.replay)
+
+        def replay(self) -> None:
+            for segment in self.segments:
+                segment()
+
+    monkeypatch.setitem(
+        sys.modules, "vllm.compilation.breakable_cudagraph", SimpleNamespace(BreakableCUDAGraphCapture=BreakableCapture)
+    )
+    capture = BreakableCapture()
+    original = BreakableCapture.replay
+    for _ in range(2):
+        patches = profile_module.patch_cudagraph_replay_counter()
+        graph.failure = RuntimeError("segment failed")
+        with pytest.raises(RuntimeError, match="segment failed"):
+            capture.replay()
+        assert profile_module.current_cudagraph_replay_generation(patches) == 0
+        graph.failure = None
+        capture.replay()
+        assert profile_module.current_cudagraph_replay_generation(patches) == 1
+        profile_module.restore_cudagraph_replay(patches)
+        assert BreakableCapture.replay is original
 
 
 def test_replay_counter_reuses_installed_wrapper_owned_generation(profile_module, monkeypatch) -> None:
     graph = _install_fake_cudagraph(profile_module, monkeypatch)
-    assert profile_module.patch_cudagraph_replay_counter()
+    patches = profile_module.patch_cudagraph_replay_counter()
     assert not hasattr(profile_module.torch.cuda.CUDAGraph.replay, "_ft_vllm_timing_wrapped")
     graph.replay()
 
     fresh_profile_module = _fresh_profile_module(profile_module)
-    assert fresh_profile_module.patch_cudagraph_replay_counter()
+    fresh_patches = fresh_profile_module.patch_cudagraph_replay_counter()
     graph.replay()
 
-    assert profile_module.current_cudagraph_replay_generation() == 2
-    assert fresh_profile_module.current_cudagraph_replay_generation() == 2
+    assert profile_module.current_cudagraph_replay_generation(patches) == 2
+    assert fresh_profile_module.current_cudagraph_replay_generation(fresh_patches) == 2
 
 
 def test_restore_replay_patch_does_not_overwrite_later_replacement(profile_module, monkeypatch) -> None:
     _install_fake_cudagraph(profile_module, monkeypatch)
     original = profile_module.torch.cuda.CUDAGraph.replay
     patch = profile_module.patch_cudagraph_replay_counter()
-    assert patch is not None
+    assert patch
+    assert profile_module.torch.cuda.CUDAGraph.replay is not original
 
     profile_module.restore_cudagraph_replay(patch)
     assert profile_module.torch.cuda.CUDAGraph.replay is original
 
     second_patch = profile_module.patch_cudagraph_replay_counter()
-    assert second_patch is not None
+    assert second_patch
+    assert profile_module.torch.cuda.CUDAGraph.replay is not original
 
     def replacement(_graph):
         return None
@@ -160,7 +190,7 @@ def test_execute_model_keeps_only_matching_real_graph_batches(worker_module, pro
     )
     base_worker = worker_module.FlexTensorOffloadWorker.__mro__[1]
     graph = _install_fake_cudagraph(profile_module, monkeypatch)
-    assert profile_module.patch_cudagraph_replay_counter()
+    worker._flextensor_replay_patch = profile_module.patch_cudagraph_replay_counter()
 
     def execute(_worker, scheduler_output):
         if scheduler_output.replay:
@@ -189,7 +219,7 @@ def test_execute_model_skips_replayed_empty_batch_without_disabling_refresh(
     worker = _runtime_worker(worker_module)
     base_worker = worker_module.FlexTensorOffloadWorker.__mro__[1]
     graph = _install_fake_cudagraph(profile_module, monkeypatch)
-    assert profile_module.patch_cudagraph_replay_counter()
+    worker._flextensor_replay_patch = profile_module.patch_cudagraph_replay_counter()
 
     def execute(_worker, scheduler_output):
         graph.replay()
@@ -213,21 +243,23 @@ def test_execute_model_skips_replayed_empty_batch_without_disabling_refresh(
     assert worker._flextensor_profile_refresh_enabled
 
 
-def test_compile_starts_fresh_production_sampling_after_vllm_capture(worker_module, monkeypatch) -> None:
+def test_compile_starts_fresh_production_sampling_after_vllm_capture(
+    worker_module, profile_module, monkeypatch
+) -> None:
     worker = _runtime_worker(worker_module)
     worker._flextensor_profile_sample_count = 1
     events = worker._events
     worker._flextensor_bootstrap_offloader = SimpleNamespace(
         reset_offload_timing_sampling=lambda: events.append("reset-offload-timing"),
     )
-    patch = object()
-    monkeypatch.setattr(worker_module.inference_profile, "patch_cudagraph_replay_counter", lambda: patch)
+    graph = _install_fake_cudagraph(profile_module, monkeypatch)
 
     result = worker.compile_or_warm_up_model()
 
     assert result == "compilation-times"
     assert events == ["vllm-compile-or-warm-up", "reset-offload-timing"]
-    assert worker._flextensor_replay_patch is patch
+    graph.replay()
+    assert profile_module.current_cudagraph_replay_generation(worker._flextensor_replay_patch) == 1
     assert worker._flextensor_profile_sample_count == 0
 
 
@@ -251,7 +283,7 @@ def test_compile_excludes_warmup_execute_from_production_sampling(worker_module,
 
     monkeypatch.setattr(base_worker, "compile_or_warm_up_model", compile_or_warm_up_model)
     monkeypatch.setattr(base_worker, "execute_model", lambda _worker, scheduler_output: scheduler_output.result)
-    monkeypatch.setattr(profile_module, "patch_cudagraph_replay_counter", lambda: None)
+    monkeypatch.setattr(profile_module, "patch_cudagraph_replay_counter", lambda: ())
     monkeypatch.setattr(profile_module, "save_refreshed_profile", lambda **_kwargs: None)
 
     assert worker.compile_or_warm_up_model() == "compilation-times"
@@ -263,10 +295,9 @@ def test_compile_excludes_warmup_execute_from_production_sampling(worker_module,
 def test_first_timing_failure_disables_refresh(worker_module, profile_module, monkeypatch) -> None:
     worker = _runtime_worker(worker_module)
     restores = []
-    worker._flextensor_replay_patch = object()
     base_worker = worker_module.FlexTensorOffloadWorker.__mro__[1]
     graph = _install_fake_cudagraph(profile_module, monkeypatch)
-    assert profile_module.patch_cudagraph_replay_counter()
+    worker._flextensor_replay_patch = profile_module.patch_cudagraph_replay_counter()
 
     def execute(_worker, scheduler_output):
         graph.replay()
@@ -296,7 +327,7 @@ def test_first_timing_failure_disables_refresh(worker_module, profile_module, mo
 def test_multiple_graph_replays_in_one_selected_call_publish_once(worker_module, profile_module, monkeypatch) -> None:
     worker = _runtime_worker(worker_module)
     graph = _install_fake_cudagraph(profile_module, monkeypatch)
-    assert profile_module.patch_cudagraph_replay_counter()
+    worker._flextensor_replay_patch = profile_module.patch_cudagraph_replay_counter()
     base_worker = worker_module.FlexTensorOffloadWorker.__mro__[1]
     monkeypatch.setattr(
         base_worker,
@@ -330,16 +361,17 @@ def test_mixed_batch_serves_without_consuming_sample(worker_module, monkeypatch)
     assert worker._flextensor_profile_refresh_enabled
 
 
-def test_shutdown_restores_replay_patch(worker_module, monkeypatch) -> None:
+def test_shutdown_restores_replay_patch(worker_module, profile_module, monkeypatch) -> None:
     worker = _runtime_worker(worker_module)
-    patch = object()
-    worker._flextensor_replay_patch = patch
-    restored = []
-    monkeypatch.setattr(worker_module.inference_profile, "restore_cudagraph_replay", restored.append)
+    _install_fake_cudagraph(profile_module, monkeypatch)
+    original = profile_module.torch.cuda.CUDAGraph.replay
+    worker._flextensor_replay_patch = profile_module.patch_cudagraph_replay_counter()
+    assert profile_module.torch.cuda.CUDAGraph.replay is not original
 
     worker.shutdown()
 
-    assert restored == [patch]
+    assert profile_module.torch.cuda.CUDAGraph.replay is original
+    assert worker._flextensor_replay_patch == ()
 
 
 def test_load_model_rejects_refresh_target_above_retention(worker_module, monkeypatch) -> None:
