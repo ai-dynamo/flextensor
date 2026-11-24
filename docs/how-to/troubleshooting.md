@@ -360,6 +360,63 @@ config = OffloadConfig(
     Unpinned memory can be swapped (preventing OOM) but disables asynchronous DMA, making CPU↔GPU transfers slower.
 ---
 
+## Resolve Host Blocks on Small Pages
+
+**Problem**: FlexTensor logs `Pinned host memory stays on small pages from here on because ...`, `Pinned host memory: only ... MiB advised for huge pages got them ...`, or `Pinned host memory stays on small pages because transparent huge pages are off`, and host-to-device copies run slower than on a freshly booted host.
+
+### Why this happens
+
+FlexTensor puts [host blocks](../glossary.md#host-block) of one huge page or more on transparent huge pages, which speeds up host-to-device copies on some hosts. When no free 2 MiB block is left, a huge-page fault makes the kernel compact memory synchronously under its default `defrag=madvise` setting. Compaction that succeeds is cheap, but on fragmented memory it fails on almost every page and can stall the allocation for minutes to hours. FlexTensor therefore faults each block in 64 MiB chunks and times them against one 64 MiB chunk faulted on small pages: once faulting onto huge pages has cost more than three times what small pages would, plus 32 small-page chunks' worth of slack, the rest of the block and every later block and pinned copy stay on 4 KiB pages, and a warning says so. The first host block is also checked for faults that fell back to small pages quickly; that only warns, since a fast fallback stalls nothing, and later blocks keep requesting huge pages. Memory fragments when long-running processes, the page cache, or pinned buffers hold scattered small pages.
+
+### Step 1: Check free huge pages
+
+```bash
+cat /sys/kernel/mm/transparent_hugepage/{enabled,defrag}
+cat /proc/buddyinfo   # per NUMA node and zone; last two columns: free 2 MiB and 4 MiB blocks (x86-64)
+```
+
+If the message says transparent huge pages are off, enable them for `madvise` regions, which is all FlexTensor needs:
+
+```bash
+echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+```
+
+### Step 2: Compact host memory before the run
+
+As root, ask the kernel to move pages until free 2 MiB blocks form again. Pages that running processes have pinned cannot move, so stop such processes first. The command affects the whole host and takes seconds:
+
+```bash
+echo 1 | sudo tee /proc/sys/vm/compact_memory
+```
+
+Compaction cannot move pinned memory either, and that includes buffers your application pins itself. `tensor.pin_memory()` places each buffer on pinned 4 KiB pages, rounded up to a power of two, and those pages split free 2 MiB blocks until the buffer is freed. FlexTensor pins its host blocks by the end of the first forward pass, so pin other host buffers only after that pass, or leave them pageable. To see what a buffer costs, compare the free 2 MiB blocks in `/proc/buddyinfo` before and after pinning it.
+
+### Step 3: See where each host block landed
+
+Set `FT_ENABLE_DIAGNOSTICS=1`, or `enable_diagnostics=True` in [`OffloadConfig`][flextensor.OffloadConfig]; the vLLM integration reads the same variable. FlexTensor then logs, on the `flextensor.diagnostics` logger:
+
+- One `Host block at <address>: <MiB> of <MiB> MiB on 2 MiB pages (<percent>)` line per host block when it is created: the MiB advised for huge pages, the `defrag` setting, the time to fault the block in, and why part of it stayed on small pages.
+- `Transfer benchmark times copies from the host block at <address>`, naming the block whose copy speed the strategy plans with.
+
+On some hosts, copies from 4 KiB pages ran up to a third slower than from 2 MiB pages; on others, page size made no difference. Step 4 measures your host. When the benchmark's block sits on huge pages and the inference blocks do not, or the reverse, the strategy plans prefetch with a speed inference does not get, and inference waits on transfers. With `offload_timing` set in [`OffloadConfig`][flextensor.OffloadConfig], the `wait_ms` column of the timing table shows that wait per layer.
+
+### Step 4: Compare with huge pages off
+
+To measure what huge pages buy on your host, run the same workload with transparent huge pages off for that process tree only. `prctl(PR_SET_THP_DISABLE)` needs no root and is inherited across `fork` and `exec`:
+
+```python
+# nothp.py: python nothp.py <command> [args...]
+import ctypes, os, sys
+
+PR_SET_THP_DISABLE = 41
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0:
+    raise OSError(ctypes.get_errno(), "prctl(PR_SET_THP_DISABLE) failed; huge pages are still on")
+os.execvp(sys.argv[1], sys.argv[1:])
+```
+
+---
+
 ## Raw-Loader Alignment Errors
 
 **Problem**: `raw_block_transfer` raises a `ValueError` naming a tensor's byte offset and required alignment.

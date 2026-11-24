@@ -31,7 +31,7 @@ FEEDBACK_ITERS = 2
 MODULE_PATTERNS = ["input_projection", "layers.*", "output_projection"]
 SEED = 42
 DIM = 1024
-HUGE_PAGE = _huge_pages.THP_HOST.huge_page_bytes()  # noqa: SLF001
+HUGE_PAGE = _huge_pages.THP_HOST.huge_page_bytes()
 # Medians of repeated copies; the margin absorbs runner noise, not a real slowdown.
 COPY_TIME_MARGIN = 1.1
 
@@ -117,11 +117,11 @@ def test_host_blocks_are_aligned_huge_pages_that_copy_at_least_as_fast(
             assert block.data_ptr() % HUGE_PAGE == 0
             assert pinner.is_pinned(block)
 
-        if _thp_enabled() and _thp_fault_fallbacks() == fallbacks:
+        if _thp_enabled() and _thp_fault_fallbacks() == fallbacks and pinner._request_huge_pages:  # noqa: SLF001
             for block in huge_blocks:
                 start, nbytes = block.data_ptr(), block.numel() * block.element_size()
                 expected = nbytes // HUGE_PAGE * HUGE_PAGE
-                assert _huge_pages.anon_huge_page_bytes(start, start + nbytes) >= expected // 2  # noqa: SLF001
+                assert _huge_pages.anon_huge_page_bytes(start, start + nbytes) >= expected // 2
 
         largest = max(huge_blocks, key=lambda b: b.numel() * b.element_size()).view(torch.uint8).view(-1)
         torch_pinned = torch.ones(largest.numel(), dtype=torch.uint8, pin_memory=True)

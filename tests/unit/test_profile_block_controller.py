@@ -739,14 +739,14 @@ class _FakeCudart:
         return 0
 
 
-@pytest.mark.skipif(_huge_pages.THP_HOST.huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001
+@pytest.mark.skipif(_huge_pages.THP_HOST.huge_page_bytes() == 0, reason="kernel has no transparent huge page support")
 @pytest.mark.parametrize("mode", ["torch", "host_register"])
 def test_staging_block_is_huge_page_aligned_and_released(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     """In both pinning modes the staging block is a huge-page aligned host block, registered until teardown."""
     fake = _FakeCudart()
     monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: fake)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    huge_page = _huge_pages.THP_HOST.huge_page_bytes()  # noqa: SLF001
+    huge_page = _huge_pages.THP_HOST.huge_page_bytes()
     numel = huge_page // 4
     torch.manual_seed(0)
     named = {name: torch.randn(numel, dtype=torch.float32) for name in ("shared", "priv1", "priv2")}

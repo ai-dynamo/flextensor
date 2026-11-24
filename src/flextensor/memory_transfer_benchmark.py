@@ -11,6 +11,7 @@ import statistics
 
 import torch
 
+from ._logging import diagnostics_enabled, get_diagnostics_logger
 from .collectors import LayerStatistics, extract_memory_transfers_from_layer_stats  # noqa: F401
 from .host_pinning import HostPinner, NoOpHostPinner
 
@@ -152,7 +153,12 @@ def benchmark_memory_transfers(
 def _source_buffer(nbytes: int, dtype: torch.dtype, pin_memory: bool, host_pinner: HostPinner | None) -> torch.Tensor:
     """Allocate the host source: an offload block from ``host_pinner`` when pinning, else a PyTorch tensor."""
     if pin_memory and host_pinner is not None and not isinstance(host_pinner, NoOpHostPinner):
-        return host_pinner.allocate(nbytes).view(dtype)
+        block = host_pinner.allocate(nbytes)
+        if diagnostics_enabled():
+            get_diagnostics_logger().info(
+                "Transfer benchmark times copies from the host block at %#x", block.data_ptr()
+            )
+        return block.view(dtype)
     element_size = torch.empty(0, dtype=dtype).element_size()
     return torch.rand(nbytes // element_size, dtype=dtype, device="cpu", pin_memory=pin_memory)
 

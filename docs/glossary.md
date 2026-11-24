@@ -348,9 +348,9 @@ controlled by `OffloadConfig.num_blocks` and `min_blocks`.
 A pinned CPU memory region that packs offloaded weights for block-based transfer
 modes, so they reach a [memory block](#memory-block) in large contiguous copies.
 In both pinning modes, a host block of one huge page or more starts on a
-huge-page boundary, uses transparent huge pages, and is registered in place with
-`cudaHostRegister`, which speeds up host-to-device copies on many hosts, most
-where the IOMMU translates DMA addresses. With SHM, host blocks live in the
+huge-page boundary, uses transparent huge pages until faulting them in costs over three times what
+small pages would, and is registered in place with `cudaHostRegister`, which speeds up host-to-device
+copies on some hosts. With SHM, host blocks live in the
 shared segment instead. Host blocks land on the
 [GPU-local NUMA node](#gpu-local-numa-node) of the GPU they are copied to,
 unless the process binds its memory or CPUs elsewhere; a shared SHM segment

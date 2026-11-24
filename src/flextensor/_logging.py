@@ -82,6 +82,10 @@ def get_diagnostics_logger() -> logging.Logger:
     return logging.getLogger(DIAGNOSTICS_LOGGER_NAME)
 
 
+def diagnostics_enabled() -> bool:
+    return bool(getattr(get_diagnostics_logger(), _DIAGNOSTICS_MARKER, False))
+
+
 def ensure_diagnostics_visible() -> None:
     """Configure ``flextensor.diagnostics`` so its INFO records are visible.
 
@@ -100,6 +104,7 @@ def ensure_diagnostics_visible() -> None:
 
 __all__ = [
     "DIAGNOSTICS_LOGGER_NAME",
+    "diagnostics_enabled",
     "ensure_diagnostics_visible",
     "get_diagnostics_logger",
 ]

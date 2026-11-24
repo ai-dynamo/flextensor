@@ -15,6 +15,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.offloader.base import BaseOffloader as _VllmBaseOffloader
 
 import flextensor
+from flextensor._logging import ensure_diagnostics_visible
 from flextensor.config import OffloadConfig
 from flextensor.contrib.vllm.v2 import model_scan, state_builder
 from flextensor.contrib.vllm.v2.errors import VllmFlexTensorV2Error
@@ -64,6 +65,36 @@ def _external_gpu_bytes(
     return sum(
         nbytes for key, nbytes in external_storages.items() if key.device == device and key not in model_storages
     )
+
+
+def _report_external_callers(
+    scan_result: model_scan.LoadedModelScan,
+    external_callers: dict[str, nn.Module],
+    external_storages: dict[LiveStorageKey, int],
+    device: torch.device,
+) -> int:
+    model_storages = {info.key for info in scan_result.storage_by_tensor_id.values()}
+    external_bytes = _external_gpu_bytes(external_storages, model_storages, device)
+    LOGGER.info(
+        "external callers stay on GPU outside FlexTensor: %s gpu_bytes=%d; "
+        "their bytes count against max_gpu_mem_fraction",
+        sorted(external_callers),
+        external_bytes,
+    )
+    resident_ids = scan_result.resident_candidate_ids
+    if resident_ids:
+        resident_storages = {
+            info.key: info.nbytes for info in (scan_result.storage_by_tensor_id[i] for i in resident_ids)
+        }
+        LOGGER.warning(
+            "FlexTensor keeps %d offload candidates on GPU because external callers %s share them: "
+            "gpu_bytes=%d tensors=%s; less GPU memory remains for offloaded weights",
+            len(resident_ids),
+            sorted(external_callers),
+            sum(resident_storages.values()),
+            sorted(scan_result.name_by_tensor_id[i] for i in resident_ids),
+        )
+    return external_bytes
 
 
 def _stage_storage_key(tensor: torch.Tensor) -> StageStorageKey:
@@ -327,33 +358,15 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         )
         external_bytes = 0
         if external_callers:
-            model_storages = {info.key for info in scan_result.storage_by_tensor_id.values()}
-            external_bytes = _external_gpu_bytes(external_storages, model_storages, resolved_device)
-            LOGGER.info(
-                "external callers stay on GPU outside FlexTensor: %s gpu_bytes=%d; "
-                "their bytes count against max_gpu_mem_fraction",
-                sorted(external_callers),
-                external_bytes,
-            )
-            resident_ids = scan_result.resident_candidate_ids
-            if resident_ids:
-                resident_storages = {
-                    info.key: info.nbytes for info in (scan_result.storage_by_tensor_id[i] for i in resident_ids)
-                }
-                LOGGER.warning(
-                    "FlexTensor keeps %d offload candidates on GPU because external callers %s share them: "
-                    "gpu_bytes=%d tensors=%s; less GPU memory remains for offloaded weights",
-                    len(resident_ids),
-                    sorted(external_callers),
-                    sum(resident_storages.values()),
-                    sorted(scan_result.name_by_tensor_id[i] for i in resident_ids),
-                )
+            external_bytes = _report_external_callers(scan_result, external_callers, external_storages, resolved_device)
         if profile is not None:
             try:
                 scan_result = state_builder.merge_profile_statistics(scan_result, profile)
             except (ValueError, VllmFlexTensorV2Error) as exc:
                 self.profile_rejection_reason = str(exc)
                 LOGGER.warning("saved profile is incompatible; using conservative statistics: %s", exc)
+        if config.enable_diagnostics:
+            ensure_diagnostics_visible()
         host_pinner = (
             make_host_pinner(True, config.pinned_memory_mode, device=resolved_device) if config.pinned_memory else None
         )

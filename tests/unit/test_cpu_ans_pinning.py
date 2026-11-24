@@ -120,7 +120,6 @@ def test_payload_uses_raw_allocator_threshold_without_ans_rounding(
     transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch, size: int, huge_pages: int
 ) -> None:
     monkeypatch.setattr(_huge_pages.THP_HOST, "huge_page_bytes", lambda: huge_pages)
-    monkeypatch.setattr(_huge_pages, "check_huge_page_backing", Mock())
     raw = transfer.controller.host_pinner.allocate(size)
     payload = _payload(transfer, "a", size)
     try:
@@ -179,9 +178,7 @@ def test_post_registration_failure_retains_the_unreturned_allocation(
     transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(_huge_pages.THP_HOST, "huge_page_bytes", lambda: 2 << 20)
-    monkeypatch.setattr(
-        _huge_pages, "check_huge_page_backing", Mock(side_effect=RuntimeError("injected backing check"))
-    )
+    monkeypatch.setattr(HostPinner, "_stop_huge_pages", Mock(side_effect=RuntimeError("injected backing check")))
     with pytest.raises(RuntimeError, match="injected backing check") as raised:
         _payload(transfer, "a", (2 << 20) + 17)
     assert transfer._private_payloads["a"] is raised.value._host_allocation_owner
@@ -198,7 +195,7 @@ def test_placed_payload_failure_restores_affinity_and_keeps_retryable_cleanup(
     transfer.controller.host_pinner = transfer._payload_pinner = pinner
     monkeypatch.setattr(_huge_pages.THP_HOST, "huge_page_bytes", lambda: 2 << 20)
     check = Mock()
-    monkeypatch.setattr(_huge_pages, "check_huge_page_backing", check)
+    monkeypatch.setattr(HostPinner, "_stop_huge_pages", check)
     original_mask = fake_numa.mask
     for _cycle in range(2):
         if failure == "register":

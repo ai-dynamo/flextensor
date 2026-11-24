@@ -246,11 +246,11 @@ def test_pool_stays_alive_until_failed_cleanup_is_retried(monkeypatch: pytest.Mo
         other.shutdown()
 
 
-@pytest.mark.skipif(_huge_pages.THP_HOST.huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001
+@pytest.mark.skipif(_huge_pages.THP_HOST.huge_page_bytes() == 0, reason="kernel has no transparent huge page support")
 @pytest.mark.parametrize("mode", ["torch", "host_register"])
 def test_shutdown_unregisters_cpu_blocks(registering_cudart, mode: str) -> None:
     """Re-plan and abort_construction() drop the controller through shutdown(); no CPU block may stay registered."""
-    nbytes = _huge_pages.THP_HOST.huge_page_bytes()  # noqa: SLF001
+    nbytes = _huge_pages.THP_HOST.huge_page_bytes()
     label = "model.layers.0"
     controller = AllocationBlockController(
         allocation_ordered={0: [label]},

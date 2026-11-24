@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import logging
 import mmap
 import re
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ import torch
 from torch.testing._internal.two_tensor import TwoTensor
 
 from flextensor import _huge_pages, _numa, host_pinning
+from flextensor._logging import ensure_diagnostics_visible, get_diagnostics_logger
 from flextensor.host_pinning import HostPinner, HostPinRegistry, NoOpHostPinner, make_host_pinner
 
 
@@ -949,7 +951,7 @@ def _thp_fault_fallbacks() -> int:
     return 0
 
 
-_HUGE_PAGE = _huge_pages.THP_HOST.huge_page_bytes()  # noqa: SLF001
+_HUGE_PAGE = _huge_pages.THP_HOST.huge_page_bytes()
 _needs_thp = pytest.mark.skipif(_HUGE_PAGE == 0, reason="kernel has no transparent huge page support")
 _needs_small_thp = pytest.mark.skipif(
     not 0 < _HUGE_PAGE <= 2 << 20 or not hasattr(mmap, "MADV_HUGEPAGE"),
@@ -982,12 +984,37 @@ def test_thp_host_reads_the_huge_page_size_once_and_zero_without_thp(tmp_path):
     assert _huge_pages.ThpHost(sys_root=tmp_path / "missing").huge_page_bytes() == 0
 
 
+def _advised_bytes(block: torch.Tensor, flag: str) -> int:
+    """Bytes of ``block`` whose mapping carries ``flag`` in smaps ``VmFlags`` (``hg``: MADV_HUGEPAGE, ``nh``: NO)."""
+    start, end = block.data_ptr(), block.data_ptr() + block.numel()
+    total, lo, hi = 0, 0, 0
+    with Path("/proc/self/smaps").open() as f:
+        for line in f:
+            field = line.split(maxsplit=1)[0]
+            if ":" not in field:
+                lo, hi = (int(x, 16) for x in field.split("-"))
+            elif field == "VmFlags:" and flag in line.split()[1:]:
+                total += max(0, min(hi, end) - max(lo, start))
+    return total
+
+
+_FAKE_HUGE_PAGE = 2 << 20
+# Elements below which PyTorch runs an elementwise op on the calling thread (at::internal::GRAIN_SIZE).
+_TORCH_PARALLEL_GRAIN = 32768
+
+
+def _free_huge_pages() -> int:
+    order = (_HUGE_PAGE // mmap.PAGESIZE).bit_length() - 1 if _HUGE_PAGE else 0
+    blocks = 0
+    for line in Path("/proc/buddyinfo").read_text().splitlines():
+        for block_order, count in enumerate(line.split()[4:]):
+            if block_order >= order:
+                blocks += int(count) << (block_order - order)
+    return blocks
+
+
 class TestHostPinnerAllocate:
     """Pinned block allocation through :meth:`HostPinner.allocate`."""
-
-    @pytest.fixture(autouse=True)
-    def _fresh_backing_check(self, monkeypatch):
-        monkeypatch.setattr(_huge_pages, "_huge_page_backing_checked", False)
 
     @_needs_thp
     def test_host_register_registers_huge_page_aligned_zeroed_block(self, fake_cudart):
@@ -1006,6 +1033,10 @@ class TestHostPinnerAllocate:
     @_needs_thp
     @pytest.mark.skipif(_thp_mode() == "never", reason="transparent huge pages disabled on this host")
     def test_host_register_block_lands_on_huge_pages(self, fake_cudart):
+        if _HUGE_PAGE > _FAKE_HUGE_PAGE:
+            pytest.skip("huge pages above 2 MiB are never advised")
+        if _free_huge_pages() < 4:
+            pytest.skip("too few free huge pages on this host")
         fallbacks = _thp_fault_fallbacks()
         block = HostPinner(HostPinRegistry()).allocate(4 * _HUGE_PAGE)
         block.fill_(1)  # the fake cudart does not fault pages in as cudaHostRegister does
@@ -1013,7 +1044,7 @@ class TestHostPinnerAllocate:
         start = block.data_ptr()
         if _thp_fault_fallbacks() > fallbacks:
             pytest.skip("kernel fell back to small pages, e.g. on fragmented memory")
-        assert _huge_pages.anon_huge_page_bytes(start, start + block.numel()) >= 2 * _HUGE_PAGE  # noqa: SLF001
+        assert _huge_pages.anon_huge_page_bytes(start, start + block.numel()) >= 2 * _HUGE_PAGE
 
     @_needs_thp
     def test_release_unmaps_huge_page_block(self, fake_cudart):
@@ -1025,18 +1056,6 @@ class TestHostPinnerAllocate:
         assert _is_mapped(start)  # the registry keeps the block alive until release
         pinner.release_all()
         assert not _is_mapped(start)
-
-    @_needs_thp
-    def test_warns_once_naming_thp_setting_when_block_is_on_small_pages(self, fake_cudart, monkeypatch, caplog):
-        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda _start, _end: 0)
-        pinner = HostPinner(HostPinRegistry())
-
-        with caplog.at_level("WARNING", logger=_huge_pages.__name__):
-            pinner.allocate(_HUGE_PAGE)
-            pinner.allocate(_HUGE_PAGE)
-
-        warnings = [r for r in caplog.records if "transparent_hugepage/enabled" in r.getMessage()]
-        assert len(warnings) == 1
 
     @pytest.mark.parametrize("zeroed", [True, False])
     def test_host_register_block_below_huge_page_is_pinned_in_place(self, fake_cudart, zeroed):
@@ -1171,9 +1190,9 @@ class TestTorchModeRegisteredCopies:
         assert torch.equal(pinned, weight)
 
     @_needs_small_thp
-    def test_neighbouring_copies_of_whole_huge_pages_share_kernel_mappings(self, fake_cudart):
+    def test_neighbouring_copies_of_whole_huge_pages_share_kernel_mappings(self, fake_cudart, thp_host):
         pinner = make_host_pinner(True, "torch")
-        weight = torch.ones(2 * _HUGE_PAGE, dtype=torch.uint8)
+        weight = torch.ones(2 * _FAKE_HUGE_PAGE, dtype=torch.uint8)
         maps = Path("/proc/self/maps")
         before = len(maps.read_text().splitlines())
 
@@ -1182,8 +1201,8 @@ class TestTorchModeRegisteredCopies:
         assert len(maps.read_text().splitlines()) - before < len(copies)
 
     @_needs_small_thp
-    def test_copy_ending_inside_a_huge_page_leaves_its_tail_to_base_pages(self, fake_cudart):
-        weight = torch.ones(_HUGE_PAGE + _HUGE_PAGE // 2, dtype=torch.uint8)
+    def test_copy_ending_inside_a_huge_page_leaves_its_tail_to_base_pages(self, fake_cudart, thp_host):
+        weight = torch.ones(_FAKE_HUGE_PAGE + _FAKE_HUGE_PAGE // 2, dtype=torch.uint8)
 
         pinned = make_host_pinner(True, "torch").pin(weight)
 
@@ -1423,6 +1442,362 @@ class TestHostPinnerPlacement:
         block.fill_(1)  # the fake cudart does not fault pages in as cudaHostRegister does
 
         assert sum(pinner.host_memory_by_node().values()) == nbytes
+
+
+_SMALL_CHUNK_SECONDS = 0.01
+
+
+class _FakeThpHost:
+    thp_sysfs = Path("/sys/kernel/mm/transparent_hugepage")
+
+    def __init__(self) -> None:
+        self.huge_page = _FAKE_HUGE_PAGE
+        self.enabled: str | None = "madvise"
+        self.defrag: str | None = "madvise"
+        self.disabled = False
+
+    def huge_page_bytes(self) -> int:
+        return self.huge_page
+
+    def setting(self, name: str) -> str | None:
+        return {"enabled": self.enabled, "defrag": self.defrag}[name]
+
+    def disabled_for_process(self) -> bool:
+        return self.disabled
+
+
+@pytest.fixture
+def thp_host(monkeypatch: pytest.MonkeyPatch) -> _FakeThpHost:
+    host = _FakeThpHost()
+    monkeypatch.setattr(_huge_pages, "THP_HOST", host)
+    monkeypatch.setattr(_huge_pages, "_HUGE_PAGE_CHUNK_BYTES", _FAKE_HUGE_PAGE)
+    monkeypatch.setattr(_huge_pages, "_small_page_chunk_seconds", lambda: _SMALL_CHUNK_SECONDS)
+    monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda start, end: end - start)
+    return host
+
+
+def _slow_after(monkeypatch: pytest.MonkeyPatch, fast_chunks: int) -> None:
+    fault_chunk, calls = _huge_pages._fault_chunk, [0]  # noqa: SLF001
+
+    def timed(block: torch.Tensor, start: int, end: int) -> float:
+        fault_chunk(block, start, end)
+        calls[0] += 1
+        return 1.0 if calls[0] > fast_chunks else 0.0
+
+    monkeypatch.setattr(_huge_pages, "_fault_chunk", timed)
+
+
+def _chunks_take(monkeypatch: pytest.MonkeyPatch, *seconds: float) -> None:
+    fault_chunk, calls = _huge_pages._fault_chunk, [0]  # noqa: SLF001
+
+    def timed(block: torch.Tensor, start: int, end: int) -> float:
+        fault_chunk(block, start, end)
+        calls[0] += 1
+        return seconds[(calls[0] - 1) % len(seconds)]
+
+    monkeypatch.setattr(_huge_pages, "_fault_chunk", timed)
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@_needs_thp
+class TestHugePageGuard:
+    def test_advises_whole_block_while_chunks_fault_fast(self, fake_cudart, thp_host, caplog):
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            block = HostPinner(HostPinRegistry()).allocate(4 * _FAKE_HUGE_PAGE)
+
+        assert _advised_bytes(block, "hg") == 4 * _FAKE_HUGE_PAGE
+        assert _advised_bytes(block, "nh") == 0
+        assert _warnings(caplog) == []
+
+    def test_slow_chunk_stops_huge_pages_for_the_rest_of_the_block_and_later_ones(
+        self, fake_cudart, thp_host, monkeypatch, caplog
+    ):
+        _slow_after(monkeypatch, 1)
+        pinner = HostPinner(HostPinRegistry())
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            block = pinner.allocate(6 * _FAKE_HUGE_PAGE)
+            later = pinner.allocate(2 * _FAKE_HUGE_PAGE)
+
+        assert _advised_bytes(block, "hg") == 2 * _FAKE_HUGE_PAGE
+        assert _advised_bytes(block, "nh") == 4 * _FAKE_HUGE_PAGE
+        assert int(block.count_nonzero()) == 0
+        assert _advised_bytes(later, "nh") == 2 * _FAKE_HUGE_PAGE
+        [warning] = _warnings(caplog)
+        assert "cost over 3 times" in warning
+        assert "compact_memory" in warning
+
+    def test_chunks_costing_more_than_three_times_small_pages_stop_once_the_slack_is_spent(
+        self, fake_cudart, thp_host, monkeypatch, caplog
+    ):
+        _chunks_take(monkeypatch, 6 * _SMALL_CHUNK_SECONDS)
+        pinner = HostPinner(HostPinRegistry())
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            first = pinner.allocate(8 * _FAKE_HUGE_PAGE)
+            second = pinner.allocate(8 * _FAKE_HUGE_PAGE)
+
+        assert _advised_bytes(first, "hg") == 8 * _FAKE_HUGE_PAGE
+        assert _advised_bytes(second, "hg") == 3 * _FAKE_HUGE_PAGE
+        assert _advised_bytes(second, "nh") == 5 * _FAKE_HUGE_PAGE
+        assert len(_warnings(caplog)) == 1
+
+    def test_bursts_within_three_times_small_pages_keep_huge_pages(self, fake_cudart, thp_host, monkeypatch, caplog):
+        _chunks_take(monkeypatch, 0.0, 3 * _SMALL_CHUNK_SECONDS, 0.0, 0.0)
+        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda start, end: end - start)
+        pinner = HostPinner(HostPinRegistry())
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            blocks = [pinner.allocate(8 * _FAKE_HUGE_PAGE) for _ in range(4)]
+
+        assert all(_advised_bytes(block, "hg") == 8 * _FAKE_HUGE_PAGE for block in blocks)
+        assert _warnings(caplog) == []
+
+    def test_measures_the_small_page_baseline_once_per_pinner(self, fake_cudart, thp_host, monkeypatch):
+        calls: list[None] = []
+        monkeypatch.setattr(
+            _huge_pages, "_small_page_chunk_seconds", lambda: calls.append(None) or _SMALL_CHUNK_SECONDS
+        )
+        pinner, other = HostPinner(HostPinRegistry()), make_host_pinner(True, "torch")
+
+        pinner.allocate(2 * _FAKE_HUGE_PAGE)
+        pinner.allocate(2 * _FAKE_HUGE_PAGE)
+        other.pin(torch.ones(2 * _FAKE_HUGE_PAGE, dtype=torch.uint8))
+
+        assert len(calls) == 2
+
+    def test_slow_one_chunk_copy_stops_later_copies(self, fake_cudart, thp_host, monkeypatch, caplog):
+        _slow_after(monkeypatch, 0)
+        pinner = make_host_pinner(True, "torch")
+        weight = torch.ones(_FAKE_HUGE_PAGE, dtype=torch.uint8)
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            first, second = pinner.pin(weight), pinner.pin(weight)
+
+        assert _advised_bytes(first, "hg") == _FAKE_HUGE_PAGE
+        assert _advised_bytes(second, "nh") == _FAKE_HUGE_PAGE
+        [warning] = _warnings(caplog)
+        assert "faulting 1.00 s onto huge pages cost over 3 times" in warning
+
+    def test_torch_mode_copy_stops_at_a_slow_chunk(self, fake_cudart, thp_host, monkeypatch, caplog):
+        _slow_after(monkeypatch, 1)
+        weight = torch.ones(6 * _FAKE_HUGE_PAGE, dtype=torch.uint8)
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            copy = make_host_pinner(True, "torch").pin(weight)
+
+        assert _advised_bytes(copy, "hg") == 2 * _FAKE_HUGE_PAGE
+        assert _advised_bytes(copy, "nh") == 4 * _FAKE_HUGE_PAGE
+        assert torch.equal(copy, weight)
+        [warning] = _warnings(caplog)
+        assert "compact_memory" in warning
+
+    def test_diagnostics_log_each_host_block_with_its_huge_page_share(self, fake_cudart, thp_host, monkeypatch, caplog):
+        ensure_diagnostics_visible()
+        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda start, end: (end - start) // 2)
+        _slow_after(monkeypatch, 5)
+        nbytes = 8 * _FAKE_HUGE_PAGE
+
+        with caplog.at_level(logging.INFO, logger=get_diagnostics_logger().name):
+            block = HostPinner(HostPinRegistry()).allocate(nbytes)
+
+        [line] = [message for message in caplog.messages if message.startswith("Host block")]
+        assert line.startswith(
+            f"Host block at {block.data_ptr():#x}: 8 of 16 MiB on 2 MiB pages (50%); 12 MiB advised, defrag=madvise"
+        )
+        assert line.endswith(
+            "cost over 3 times the 0.06 s small pages would, so the kernel was compacting fragmented host memory"
+        )
+
+    def test_diagnostics_off_log_nothing_at_info_and_read_smaps_for_the_first_block_only(
+        self, fake_cudart, thp_host, monkeypatch, caplog
+    ):
+        scans: list[int] = []
+        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda start, end: scans.append(start) or end - start)
+        pinner = HostPinner(HostPinRegistry())
+
+        with caplog.at_level(logging.INFO, logger="flextensor"):
+            make_host_pinner(True, "torch").pin(torch.ones(2 * _FAKE_HUGE_PAGE, dtype=torch.uint8))
+            first = pinner.allocate(2 * _FAKE_HUGE_PAGE)
+            pinner.allocate(2 * _FAKE_HUGE_PAGE)
+
+        assert [message for message in caplog.messages if message.startswith("Host block")] == []
+        assert scans == [first.data_ptr()]
+
+    @pytest.mark.parametrize("defrag", ["madvise", "defer"])
+    def test_huge_page_faults_run_on_gpu_local_cpus(self, fake_cudart, thp_host, fake_numa, monkeypatch, defrag):
+        thp_host.defrag = defrag
+        masks: list[frozenset[int]] = []
+        fault_chunk = _huge_pages._fault_chunk  # noqa: SLF001
+
+        def recording_fault(block, start, end):
+            masks.append(fake_numa.mask)
+            return fault_chunk(block, start, end)
+
+        monkeypatch.setattr(_huge_pages, "_fault_chunk", recording_fault)
+
+        block = HostPinner(HostPinRegistry(), device=_GPU).allocate(4 * _FAKE_HUGE_PAGE)
+
+        assert _advised_bytes(block, "hg") == 4 * _FAKE_HUGE_PAGE
+        assert masks and set(masks) == {_GPU_LOCAL_CPUS}
+        assert fake_numa.mask == _ALL_CPUS
+
+    def test_whole_block_faults_stay_below_the_parallel_grain(self, fake_cudart, thp_host, monkeypatch):
+        thp_host.defrag = "defer"
+        chunk = 64 << 20
+        monkeypatch.setattr(_huge_pages, "_HUGE_PAGE_CHUNK_BYTES", chunk)
+        nbytes = 2 * chunk + _FAKE_HUGE_PAGE
+        filled: list[int] = []
+        fill = torch.Tensor.fill_
+
+        def recording_fill(tensor, value):
+            filled.append(tensor.numel())
+            return fill(tensor, value)
+
+        monkeypatch.setattr(torch.Tensor, "fill_", recording_fill)
+
+        block = HostPinner(HostPinRegistry()).allocate(nbytes)
+
+        assert _advised_bytes(block, "hg") == nbytes
+        assert sum(filled) == nbytes // mmap.PAGESIZE
+        assert max(filled) <= chunk // mmap.PAGESIZE < _TORCH_PARALLEL_GRAIN
+
+    @pytest.mark.parametrize("defrag", ["defer", "never"])
+    def test_defrag_without_direct_compaction_advises_whole_block(self, fake_cudart, thp_host, caplog, defrag):
+        thp_host.defrag = defrag
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            block = HostPinner(HostPinRegistry()).allocate(4 * _FAKE_HUGE_PAGE)
+
+        assert _advised_bytes(block, "hg") == 4 * _FAKE_HUGE_PAGE
+        assert _warnings(caplog) == []
+
+    @pytest.mark.parametrize("defrag", ["defer", "never"])
+    def test_defrag_without_direct_compaction_warns_when_faults_fall_back(
+        self, fake_cudart, thp_host, monkeypatch, caplog, defrag
+    ):
+        thp_host.defrag = defrag
+        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda _start, _end: 0)
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            block = HostPinner(HostPinRegistry()).allocate(4 * _FAKE_HUGE_PAGE)
+
+        assert _advised_bytes(block, "hg") == 4 * _FAKE_HUGE_PAGE
+        [warning] = _warnings(caplog)
+        assert "fell back to small pages" in warning
+
+    @pytest.mark.parametrize("defrag", ["madvise", "defer"])
+    def test_first_block_found_on_huge_pages_does_not_warn(self, fake_cudart, thp_host, monkeypatch, caplog, defrag):
+        thp_host.defrag = defrag
+        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda start, end: end - start)
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            HostPinner(HostPinRegistry()).allocate(2 * _FAKE_HUGE_PAGE)
+
+        assert _warnings(caplog) == []
+
+    def test_fast_fallback_to_small_pages_warns_and_keeps_advising_later_blocks(
+        self, fake_cudart, thp_host, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda _start, _end: 0)
+        pinner = HostPinner(HostPinRegistry())
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            pinner.allocate(4 * _FAKE_HUGE_PAGE)
+            later = pinner.allocate(2 * _FAKE_HUGE_PAGE)
+
+        assert _advised_bytes(later, "hg") == 2 * _FAKE_HUGE_PAGE
+        [warning] = _warnings(caplog)
+        assert "only 0 of the 8 MiB advised for huge pages got them" in warning
+        assert "stays on small pages from here on" not in warning
+
+    def test_slow_chunk_after_a_fast_fallback_still_stops_huge_pages(self, fake_cudart, thp_host, monkeypatch, caplog):
+        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda _start, _end: 0)
+        _slow_after(monkeypatch, 2)
+        pinner = HostPinner(HostPinRegistry())
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            pinner.allocate(2 * _FAKE_HUGE_PAGE)
+            slow = pinner.allocate(2 * _FAKE_HUGE_PAGE)
+            later = pinner.allocate(2 * _FAKE_HUGE_PAGE)
+
+        assert _advised_bytes(slow, "hg") == _FAKE_HUGE_PAGE
+        assert _advised_bytes(later, "nh") == 2 * _FAKE_HUGE_PAGE
+        fallback, stop = _warnings(caplog)
+        assert "fell back to small pages" in fallback
+        assert "stays on small pages from here on" in stop
+
+    def test_checks_huge_page_backing_once_per_pinner(self, fake_cudart, thp_host, monkeypatch):
+        scans: list[int] = []
+        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda start, end: scans.append(start) or end - start)
+        pinner = HostPinner(HostPinRegistry())
+
+        for _ in range(5):
+            pinner.allocate(2 * _FAKE_HUGE_PAGE)
+        HostPinner(HostPinRegistry()).allocate(2 * _FAKE_HUGE_PAGE)
+
+        assert len(scans) == 2
+
+    @pytest.mark.parametrize(
+        ("off", "fix"),
+        [("enabled_never", "transparent_hugepage/enabled to 'madvise' or 'always'"), ("process", "PR_SET_THP_DISABLE")],
+    )
+    def test_thp_off_leaves_blocks_unadvised_and_names_the_setting_once(
+        self, fake_cudart, thp_host, monkeypatch, caplog, off, fix
+    ):
+        monkeypatch.setattr(_huge_pages, "_thp_off_warned", False)
+        thp_host.enabled = "never" if off == "enabled_never" else "madvise"
+        thp_host.disabled = off == "process"
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            first = HostPinner(HostPinRegistry()).allocate(4 * _FAKE_HUGE_PAGE)
+            second = make_host_pinner(True, "torch").pin(torch.ones(4 * _FAKE_HUGE_PAGE, dtype=torch.uint8))
+
+        assert _advised_bytes(first, "hg") == _advised_bytes(second, "hg") == 0
+        [warning] = _warnings(caplog)
+        assert fix in warning
+
+    def test_unreadable_defrag_setting_forbids_huge_pages_and_names_the_file(self, fake_cudart, thp_host, caplog):
+        thp_host.defrag = None
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            block = HostPinner(HostPinRegistry()).allocate(4 * _FAKE_HUGE_PAGE)
+
+        assert _advised_bytes(block, "hg") == 0
+        assert _advised_bytes(block, "nh") == 4 * _FAKE_HUGE_PAGE
+        [warning] = _warnings(caplog)
+        assert "transparent_hugepage/defrag" in warning
+
+    def test_warns_once_per_pinner(self, fake_cudart, thp_host, monkeypatch, caplog):
+        _slow_after(monkeypatch, 0)
+        first, second = HostPinner(HostPinRegistry()), HostPinner(HostPinRegistry())
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            first.allocate(2 * _FAKE_HUGE_PAGE)
+            first.allocate(2 * _FAKE_HUGE_PAGE)
+            second.allocate(2 * _FAKE_HUGE_PAGE)
+
+        assert len(_warnings(caplog)) == 2
+
+    @pytest.mark.parametrize("enabled", ["madvise", "never"])
+    def test_huge_pages_above_2_mib_keep_block_off_huge_pages_silently(
+        self, fake_cudart, thp_host, monkeypatch, caplog, enabled
+    ):
+        monkeypatch.setattr(_huge_pages, "_thp_off_warned", False)
+        pmd_with_64k_base_pages = 512 << 20
+        thp_host.huge_page, thp_host.enabled = pmd_with_64k_base_pages, enabled
+
+        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
+            block = HostPinner(HostPinRegistry()).allocate(pmd_with_64k_base_pages)
+
+        assert block.data_ptr() % pmd_with_64k_base_pages == 0
+        assert fake_cudart.register_calls == [(block.data_ptr(), pmd_with_64k_base_pages, 1)]
+        assert _advised_bytes(block, "hg") == 0
+        assert _advised_bytes(block, "nh") == pmd_with_64k_base_pages
+        assert _warnings(caplog) == []
 
 
 class TestMakeHostPinner:

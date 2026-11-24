@@ -68,10 +68,10 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - `save_profile` now raises if the profile directory, or the parent of a directory it creates, cannot be opened or
   synced, for example without read permission; filesystems without directory sync are skipped. If `profile.json` was
   already replaced, it raises `ProfileNotDurableError`, an `OSError`: the new profile may not survive a power loss.
-- Host blocks of one huge page or more now use transparent huge pages that start on a huge-page boundary, which
-  speeds up host-to-device copies on many hosts, most where the IOMMU translates DMA addresses. With
-  `pinned_memory_mode="torch"`, these blocks are also no longer rounded up to a power of two; smaller blocks are
-  pinned as before. A warning names `/sys/kernel/mm/transparent_hugepage/enabled` when blocks land on small pages.
+- Host blocks of one huge page or more now use transparent huge pages, which made host-to-device copies up to 1.5x
+  faster on some hosts and did not change them on others. On fragmented memory they fall back to small pages with a
+  warning instead of stalling, `pinned_memory_mode="torch"` no longer rounds them to a power of two, and
+  `enable_diagnostics` logs their share.
 - Reduce host time per block transfer when beartype is enabled (the default).
 
 ### Deprecated

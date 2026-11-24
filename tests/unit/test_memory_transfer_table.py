@@ -3,6 +3,7 @@
 """Unit tests for format_memory_transfer_table and the benchmarked sizes."""
 
 import itertools
+import logging
 import math
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import pytest
 import torch
 
 from flextensor import _huge_pages, host_pinning, memory_transfer_benchmark
+from flextensor._logging import ensure_diagnostics_visible, get_diagnostics_logger
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.host_pinning import HostPinner, HostPinRegistry
 from flextensor.memory_transfer_benchmark import benchmark_memory_transfers, format_memory_transfer_table
@@ -77,7 +79,7 @@ class TestBenchmarkedSizes:
     )
     @pytest.mark.parametrize("registry_kwarg", ["registry", "block_registry"])
     def test_pinned_source_is_an_offload_block_released_afterwards(
-        self, monkeypatch: pytest.MonkeyPatch, registry_kwarg: str
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, registry_kwarg: str
     ) -> None:
         registered: dict[int, int] = {}
         cudart = SimpleNamespace(
@@ -85,7 +87,6 @@ class TestBenchmarkedSizes:
             cudaHostUnregister=lambda ptr: registered.pop(ptr) and 0,
         )
         monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: cudart)
-        monkeypatch.setattr(_huge_pages, "_huge_page_backing_checked", True)
         registry = HostPinRegistry()
         pinner = HostPinner(**{registry_kwarg: registry})
         sources: list[int] = []
@@ -102,12 +103,16 @@ class TestBenchmarkedSizes:
             duration=1.0,
         )
 
-        benchmark_memory_transfers([layer], torch.device("cpu"), host_pinner=pinner)
+        ensure_diagnostics_visible()
+        with caplog.at_level(logging.INFO, logger=get_diagnostics_logger().name):
+            benchmark_memory_transfers([layer], torch.device("cpu"), host_pinner=pinner)
 
         assert sources
         assert sources[0] % _huge_pages.THP_HOST.huge_page_bytes() == 0
         assert registered == {}
         assert len(registry) == 0
+        named = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Transfer benchmark")]
+        assert named == [f"Transfer benchmark times copies from the host block at {sources[0]:#x}"]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA support")
