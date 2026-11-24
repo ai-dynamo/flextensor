@@ -91,6 +91,11 @@ def _force_winners(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runtime, "measure", lambda *_args, **_kwargs: next(times))
 
 
+def _free_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A noisy host can fail the real decode fit; planning then times every block and leaves the offload unplanned.
+    monkeypatch.setattr(planning, "calibrate_decode", lambda *_args, **_kwargs: DecodeModel(0.0, 0, 0.0, 0.0))
+
+
 def _plan_ans_and_raw(monkeypatch: pytest.MonkeyPatch) -> None:
     """Free decode and an incompressible last weight: the plan has ANS and raw blocks on any host."""
     measure_inputs = planning.measure_planning_inputs
@@ -337,6 +342,7 @@ def test_compiled_replan_uses_canonical_bytes_and_replays(
     kind: str, planned: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _force_winners(monkeypatch)
+    _free_decode(monkeypatch)
     measured = []
     measure_inputs = planning.measure_planning_inputs
 
@@ -452,6 +458,8 @@ def test_measured_raw_plan_parity() -> None:
 
 def test_planned_decisions_are_followed_without_timing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Calibration and sampling run on the GPU; the runtime takes ANS or raw from the plan, untimed."""
+    # The plan replaces the fitted decode model, so only the fit, which noisy timing can fail, is fixed.
+    monkeypatch.setattr(planning, "fit_decode_model", lambda *_args, **_kwargs: DecodeModel(0.0, 0, 0.0, 0.0))
     _plan_ans_and_raw(monkeypatch)
     model = Model()
     value = torch.ones(2, 1024, device="cuda")
@@ -482,6 +490,7 @@ def test_restored_profile_is_planned_from_its_packed_blocks(
 ) -> None:
     """A saved profile carries no plan; the restore plans its packed blocks instead of timing them."""
     caplog.set_level(logging.INFO, logger="flextensor")
+    _free_decode(monkeypatch)
     _plan_ans_and_raw(monkeypatch)
     value = torch.ones(2, 1024, device="cuda")
     config = _config("allocation_block_transfer", cpu_ans_planning=True, cpu_ans_verify_plan=verify)
@@ -516,6 +525,7 @@ def test_second_offload_without_release_plans_the_new_model(
 ) -> None:
     """Planning inputs are measured per model; a failed second measurement times blocks, never reuses the first."""
     _force_winners(monkeypatch)
+    _free_decode(monkeypatch)
     measured: list[set[int]] = []
     measure_inputs = planning.measure_planning_inputs
 
@@ -557,6 +567,7 @@ def test_profile_loaded_after_a_live_cycle_is_planned_from_its_packed_blocks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The live cycle's plan names its own blocks; a profile restored on the same manager is planned anew."""
+    _free_decode(monkeypatch)
     value = torch.ones(2, 1024, device="cuda")
     config = _config("allocation_block_transfer", cpu_ans_planning=True)
     name = f"ans_live_then_profile_{uuid.uuid4().hex}"

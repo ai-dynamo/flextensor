@@ -183,11 +183,14 @@ def test_failed_raw_retirement_keeps_compressed_weights_restorable(
             retired = recovery = selected
         assert set(rollback._replacement_sources) == {controller.block_map_cpu[label] for label in recovery}
         assert rollback._tensor_rollbacks
+        payload_ptrs = {encoded.payload.data_ptr() for encoded in transfer.blocks.values()}
         for label, block in controller.block_map_cpu.items():
             if label in retired:
                 assert block.block is None and not block.views
                 assert raw_storages[label].expired()
-                assert not controller.host_pinner.registry.is_registered(raw_ptrs[label])
+                # A later payload's mapping can reuse the freed raw address.
+                registered = controller.host_pinner.registry.is_registered(raw_ptrs[label])
+                assert not registered or raw_ptrs[label] in payload_ptrs
             else:
                 assert block.block is not None and block.views
                 assert not raw_storages[label].expired()

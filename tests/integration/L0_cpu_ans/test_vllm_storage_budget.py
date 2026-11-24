@@ -74,6 +74,8 @@ def test_cpu_ans_plan_is_built_into_state_and_followed_untimed(
     from flextensor.compression.cost_model import DecodeModel
     from flextensor.memory_transfer_benchmark import benchmark_memory_transfers
 
+    # A noisy host can fail the real decode fit; planning then times every block and leaves the state unplanned.
+    monkeypatch.setattr(planning, "calibrate_decode", lambda *_args, **_kwargs: DecodeModel(0.0, 0, 0.0, 0.0))
     measure_inputs = planning.measure_planning_inputs
 
     def measure(tensors: dict[Any, torch.Tensor], *args: Any, **kwargs: Any) -> planning.PlanningInputs:
