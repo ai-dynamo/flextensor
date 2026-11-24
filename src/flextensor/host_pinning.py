@@ -10,18 +10,16 @@ allocator and ``cudaHostRegister`` in-place registration. Construct via
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import functools
 import logging
 import mmap
 import threading
 import weakref
-from pathlib import Path
 from typing import Any, Final, Literal
 
 import torch
 
-from flextensor import _numa
+from flextensor import _huge_pages, _numa
 
 __all__ = [
     "HostPinRegistry",
@@ -176,89 +174,20 @@ def _warn_unregister_failed(ptr: int, detail: str, *, exc_info: bool = False) ->
     )
 
 
-_THP_SYSFS: Final[Path] = Path("/sys/kernel/mm/transparent_hugepage")
 # Windows' mmap has no anonymous mappings, so blocks there come from PyTorch's allocator.
 _ANONYMOUS_MAPPINGS: Final[bool] = hasattr(mmap, "MAP_ANONYMOUS")
-
-# Set once the first huge-page block has been checked, so the check (a /proc/self/smaps scan) runs once per process.
-_huge_page_backing_checked = False
 
 # Pinned copies whose cudaHostUnregister failed. Unmapping them would let a later mapping reuse a registered range.
 _unregister_failed_mappings: list[mmap.mmap] = []
 
 
-@functools.cache
-def _huge_page_bytes() -> int:
-    """Return the transparent huge page size, or 0 when the kernel has no THP support (e.g. non-Linux)."""
-    try:
-        return int((_THP_SYSFS / "hpage_pmd_size").read_text())
-    except (OSError, ValueError):
-        return 0
-
-
-def _block_buffer(nbytes: int, huge_page_bytes: int) -> torch.Tensor:
-    """Map ``nbytes`` of zeroed host memory for a host block, in a mapping of its own.
-
-    No page of a new mapping is resident yet, so ``cudaHostRegister`` on the calling thread touches every page first
-    and places it (see :meth:`flextensor._numa.HostPlacement.first_touch`); memory from PyTorch's allocator may
-    already be resident, or be zero-filled by its worker threads. A block of at least one huge page starts on a
-    huge-page boundary and is advised for transparent huge pages: DMA from 4 KiB-page host memory runs below PCIe line
-    rate on many hosts, most where the IOMMU translates DMA addresses, and huge pages fix it only when the registered
-    range also starts on a huge-page boundary. The returned tensor keeps the mapping alive; its storage starts at the
-    block's first byte, so pinning the storage registers exactly the block.
-    """
-    _mapping, view = _block_view(nbytes, huge_page_bytes)
-    return torch.frombuffer(view, dtype=torch.uint8)
-
-
-def _aligned_mapping(nbytes: int, huge_page_bytes: int) -> tuple[mmap.mmap, int, int]:
-    """Map room for ``nbytes``, huge-page aligned if they span a huge page; return it, the offset, the alignment."""
-    alignment = huge_page_bytes if 0 < huge_page_bytes <= nbytes else 0
-    mapping = mmap.mmap(-1, nbytes + alignment, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-    offset = -ctypes.addressof(ctypes.c_char.from_buffer(mapping)) % alignment if alignment else 0
-    return mapping, offset, alignment
-
-
-def _block_view(nbytes: int, huge_page_bytes: int) -> tuple[mmap.mmap, memoryview]:
-    """Return the mapping of a :func:`_block_buffer` block and the view of its ``nbytes`` bytes."""
-    mapping, offset, alignment = _aligned_mapping(nbytes, huge_page_bytes)
-    if hasattr(mmap, "MADV_DONTDUMP"):
-        # Keeps weights out of core dumps, and the block's pages in kernel mappings of their own, apart from the
-        # untouched alignment padding and neighbouring memory, so /proc/self/numa_maps counts exactly the block
-        # (see HostPinner.host_memory_by_node).
-        mapping.madvise(mmap.MADV_DONTDUMP, offset, nbytes)
-    if alignment:
-        mapping.madvise(mmap.MADV_HUGEPAGE, offset, nbytes // alignment * alignment)
-    return mapping, memoryview(mapping)[offset : offset + nbytes]
-
-
-def _copy_view(nbytes: int, huge_page_bytes: int) -> tuple[mmap.mmap, memoryview]:
-    """Return the mapping of a pinned copy and the view of its ``nbytes`` bytes, laid out as a block is.
-
-    Unlike a block, a copy that fills whole huge pages is advised as a whole mapping, alignment padding included, so
-    every such mapping has the same flags and the kernel merges neighbouring copies into shared kernel mappings rather
-    than splitting each into two, which ``vm.max_map_count`` caps. Any other copy keeps a block's layout: advised as a
-    whole, a copy ending inside a huge page would get that page backed in full, up to 512 MiB with 64 KiB base pages.
-    Copies smaller than a huge page have no padding, so they merge either way. The advice must precede
-    ``cudaHostRegister``, which faults in every page.
-    """
-    if huge_page_bytes and nbytes % huge_page_bytes:
-        return _block_view(nbytes, huge_page_bytes)
-    mapping, offset, alignment = _aligned_mapping(nbytes, huge_page_bytes)
-    if hasattr(mmap, "MADV_DONTDUMP"):
-        mapping.madvise(mmap.MADV_DONTDUMP)
-    if alignment:
-        mapping.madvise(mmap.MADV_HUGEPAGE)
-    return mapping, memoryview(mapping)[offset : offset + nbytes]
-
-
 def _pinned_copy(tensor: torch.Tensor, placement: _numa.HostPlacement, *, registered: bool) -> torch.Tensor:
     """Return a copy of ``tensor`` in new pinned memory, on the node ``placement`` chooses.
 
-    With ``registered``, the copy gets a mapping of its own (see :func:`_copy_view`), registered with
-    ``cudaHostRegister``: it holds the tensor's bytes rounded up to a page, not to a power of two, and its pages are
-    always new. Without it, the copy comes from PyTorch's pinned allocator, which rounds up
-    to a power of two, and a block that its cache reuses keeps the node it was first allocated on.
+    With ``registered``, the copy gets a mapping of its own (see :func:`flextensor._huge_pages.map_block`),
+    registered with ``cudaHostRegister``: it holds the tensor's bytes rounded up to a page, not to a power of two, and
+    its pages are always new. Without it, the copy comes from PyTorch's pinned allocator, which rounds up to a power of
+    two, and a block that its cache reuses keeps the node it was first allocated on.
 
     Only the allocation runs on the node's CPUs. The copy runs after it, so threads that the copy starts, such as
     PyTorch's intra-op pool, do not inherit the narrowed CPU mask. The copy has the type ``pin_memory()`` would return:
@@ -298,7 +227,7 @@ def _registered_buffer(tensor: torch.Tensor, placement: _numa.HostPlacement) -> 
     """
     layout = torch.empty_strided(tensor.size(), tensor.stride(), dtype=tensor.dtype, device="meta")
     nbytes = layout.untyped_storage().nbytes()
-    mapping, view = _copy_view(nbytes, _huge_page_bytes())
+    mapping, view = _huge_pages.map_block(nbytes, merge=True)
     block = torch.frombuffer(view, dtype=torch.uint8)
     with placement.first_touch():
         _host_register(block.data_ptr(), nbytes)
@@ -346,42 +275,6 @@ def _unregister_mapping(mapping: mmap.mmap, ptr: int) -> None:
     logger.warning(
         "cudaHostUnregister(%#x) did not succeed for a pinned host copy; its memory is held until process exit.", ptr
     )
-
-
-def _anon_huge_page_bytes(start: int, end: int) -> int:
-    """Return how many bytes of the mappings overlapping ``[start, end)`` sit on transparent huge pages."""
-    total, in_range = 0, False
-    with Path("/proc/self/smaps").open() as f:
-        for line in f:
-            field = line.split(maxsplit=2)
-            if ":" not in field[0]:
-                lo, hi = (int(x, 16) for x in field[0].split("-"))
-                in_range = lo < end and hi > start
-            elif in_range and field[0] == "AnonHugePages:":
-                total += int(field[1]) * 1024
-    return total
-
-
-def _check_huge_page_backing(tensor: torch.Tensor, huge_page_bytes: int) -> None:
-    """Warn once per process when a pinned huge-page block landed on small pages."""
-    global _huge_page_backing_checked
-    if _huge_page_backing_checked:
-        return
-    _huge_page_backing_checked = True
-    start = tensor.data_ptr()
-    expected = tensor.numel() // huge_page_bytes * huge_page_bytes
-    try:
-        actual = _anon_huge_page_bytes(start, start + tensor.numel())
-    except OSError:
-        return
-    if actual * 2 < expected:
-        logger.warning(
-            "Pinned host blocks are on small pages (%d of %d bytes on huge pages), so host-to-device copies may run "
-            "well below PCIe bandwidth. Set %s/enabled to 'madvise' or 'always' to use huge pages.",
-            actual,
-            expected,
-            _THP_SYSFS,
-        )
 
 
 class HostPinRegistry:
@@ -692,12 +585,12 @@ class HostPinner:
         block: torch.Tensor | None = None
         try:
             if self._block_registry is not None and nbytes > 0 and _ANONYMOUS_MAPPINGS:
-                huge_page_bytes = _huge_page_bytes()
                 with self._placement.first_touch():
-                    block = _block_buffer(nbytes, huge_page_bytes)
+                    _mapping, view = _huge_pages.map_block(nbytes)
+                    block = torch.frombuffer(view, dtype=torch.uint8)
                     self._block_registry.pin_in_place(block)
-                if 0 < huge_page_bytes <= nbytes:
-                    _check_huge_page_backing(block, huge_page_bytes)
+                if 0 < _huge_pages.THP_HOST.huge_page_bytes() <= nbytes:
+                    _huge_pages.check_huge_page_backing(block)
                 return block
             block = (
                 torch.zeros(nbytes, dtype=torch.uint8, device="cpu")

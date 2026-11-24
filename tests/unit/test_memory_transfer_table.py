@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from flextensor import host_pinning, memory_transfer_benchmark
+from flextensor import _huge_pages, host_pinning, memory_transfer_benchmark
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.host_pinning import HostPinner, HostPinRegistry
 from flextensor.memory_transfer_benchmark import benchmark_memory_transfers, format_memory_transfer_table
@@ -72,7 +72,9 @@ class TestBenchmarkedSizes:
         assert len({destination.untyped_storage().data_ptr() for destination, _ in copies}) == 1
         assert stats == {s * _MIB: float(s) for s in (8, 4, 2, 1)}
 
-    @pytest.mark.skipif(host_pinning._huge_page_bytes() == 0, reason="kernel has no transparent huge page support")
+    @pytest.mark.skipif(
+        _huge_pages.THP_HOST.huge_page_bytes() == 0, reason="kernel has no transparent huge page support"
+    )
     @pytest.mark.parametrize("registry_kwarg", ["registry", "block_registry"])
     def test_pinned_source_is_an_offload_block_released_afterwards(
         self, monkeypatch: pytest.MonkeyPatch, registry_kwarg: str
@@ -83,7 +85,7 @@ class TestBenchmarkedSizes:
             cudaHostUnregister=lambda ptr: registered.pop(ptr) and 0,
         )
         monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: cudart)
-        monkeypatch.setattr(host_pinning, "_huge_page_backing_checked", True)
+        monkeypatch.setattr(_huge_pages, "_huge_page_backing_checked", True)
         registry = HostPinRegistry()
         pinner = HostPinner(**{registry_kwarg: registry})
         sources: list[int] = []
@@ -103,7 +105,7 @@ class TestBenchmarkedSizes:
         benchmark_memory_transfers([layer], torch.device("cpu"), host_pinner=pinner)
 
         assert sources
-        assert sources[0] % host_pinning._huge_page_bytes() == 0
+        assert sources[0] % _huge_pages.THP_HOST.huge_page_bytes() == 0
         assert registered == {}
         assert len(registry) == 0
 

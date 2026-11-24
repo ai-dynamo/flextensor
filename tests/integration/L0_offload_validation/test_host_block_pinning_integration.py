@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from flextensor import get_offload_manager, host_pinning
+from flextensor import _huge_pages, get_offload_manager
 from flextensor.allocation_block import AllocationBlock
 from tests.integration._compile_helpers import (
     make_offload_config,
@@ -31,7 +31,7 @@ FEEDBACK_ITERS = 2
 MODULE_PATTERNS = ["input_projection", "layers.*", "output_projection"]
 SEED = 42
 DIM = 1024
-HUGE_PAGE = host_pinning._huge_page_bytes()  # noqa: SLF001
+HUGE_PAGE = _huge_pages.THP_HOST.huge_page_bytes()  # noqa: SLF001
 # Medians of repeated copies; the margin absorbs runner noise, not a real slowdown.
 COPY_TIME_MARGIN = 1.1
 
@@ -121,7 +121,7 @@ def test_host_blocks_are_aligned_huge_pages_that_copy_at_least_as_fast(
             for block in huge_blocks:
                 start, nbytes = block.data_ptr(), block.numel() * block.element_size()
                 expected = nbytes // HUGE_PAGE * HUGE_PAGE
-                assert host_pinning._anon_huge_page_bytes(start, start + nbytes) >= expected // 2  # noqa: SLF001
+                assert _huge_pages.anon_huge_page_bytes(start, start + nbytes) >= expected // 2  # noqa: SLF001
 
         largest = max(huge_blocks, key=lambda b: b.numel() * b.element_size()).view(torch.uint8).view(-1)
         torch_pinned = torch.ones(largest.numel(), dtype=torch.uint8, pin_memory=True)

@@ -6,7 +6,7 @@
 import pytest
 import torch
 
-from flextensor import host_pinning
+from flextensor import _huge_pages
 from flextensor.collectors import TensorStatistics
 from flextensor.host_pinning import make_host_pinner
 from flextensor.loaders import RawBlockController
@@ -76,11 +76,11 @@ def test_release_gpu_blocks_drops_all_gpu_references() -> None:
     assert controller.tensor_id_to_view_map == {}
 
 
-@pytest.mark.skipif(host_pinning._huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001
+@pytest.mark.skipif(_huge_pages.THP_HOST.huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001
 @pytest.mark.parametrize("mode", ["torch", "host_register"])
 def test_shutdown_unregisters_cpu_blocks(registering_cudart, mode: str) -> None:
     """Re-plan drops a loader through shutdown(); its pinned CPU blocks must not stay registered."""
-    nbytes = host_pinning._huge_page_bytes()  # noqa: SLF001
+    nbytes = _huge_pages.THP_HOST.huge_page_bytes()  # noqa: SLF001
     label = "model.layers.0"
     controller = RawBlockController(
         label_to_size_map={label: nbytes},

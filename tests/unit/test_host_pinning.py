@@ -15,7 +15,7 @@ import pytest
 import torch
 from torch.testing._internal.two_tensor import TwoTensor
 
-from flextensor import _numa, host_pinning
+from flextensor import _huge_pages, _numa, host_pinning
 from flextensor.host_pinning import HostPinner, HostPinRegistry, NoOpHostPinner, make_host_pinner
 
 
@@ -949,7 +949,7 @@ def _thp_fault_fallbacks() -> int:
     return 0
 
 
-_HUGE_PAGE = host_pinning._huge_page_bytes()  # noqa: SLF001
+_HUGE_PAGE = _huge_pages.THP_HOST.huge_page_bytes()  # noqa: SLF001
 _needs_thp = pytest.mark.skipif(_HUGE_PAGE == 0, reason="kernel has no transparent huge page support")
 _needs_small_thp = pytest.mark.skipif(
     not 0 < _HUGE_PAGE <= 2 << 20 or not hasattr(mmap, "MADV_HUGEPAGE"),
@@ -970,12 +970,24 @@ def _vm_flags(addr: int) -> list[str]:
     raise AssertionError(f"{addr:#x} is not mapped")
 
 
+def test_thp_host_reads_the_huge_page_size_once_and_zero_without_thp(tmp_path):
+    thp = tmp_path / "kernel/mm/transparent_hugepage"
+    thp.mkdir(parents=True)
+    (thp / "hpage_pmd_size").write_text("2097152\n")
+    host = _huge_pages.ThpHost(sys_root=tmp_path)
+
+    assert host.huge_page_bytes() == 2 << 20
+    (thp / "hpage_pmd_size").write_text("4096\n")
+    assert host.huge_page_bytes() == 2 << 20
+    assert _huge_pages.ThpHost(sys_root=tmp_path / "missing").huge_page_bytes() == 0
+
+
 class TestHostPinnerAllocate:
     """Pinned block allocation through :meth:`HostPinner.allocate`."""
 
     @pytest.fixture(autouse=True)
     def _fresh_backing_check(self, monkeypatch):
-        monkeypatch.setattr(host_pinning, "_huge_page_backing_checked", False)
+        monkeypatch.setattr(_huge_pages, "_huge_page_backing_checked", False)
 
     @_needs_thp
     def test_host_register_registers_huge_page_aligned_zeroed_block(self, fake_cudart):
@@ -1001,7 +1013,7 @@ class TestHostPinnerAllocate:
         start = block.data_ptr()
         if _thp_fault_fallbacks() > fallbacks:
             pytest.skip("kernel fell back to small pages, e.g. on fragmented memory")
-        assert host_pinning._anon_huge_page_bytes(start, start + block.numel()) >= 2 * _HUGE_PAGE  # noqa: SLF001
+        assert _huge_pages.anon_huge_page_bytes(start, start + block.numel()) >= 2 * _HUGE_PAGE  # noqa: SLF001
 
     @_needs_thp
     def test_release_unmaps_huge_page_block(self, fake_cudart):
@@ -1016,10 +1028,10 @@ class TestHostPinnerAllocate:
 
     @_needs_thp
     def test_warns_once_naming_thp_setting_when_block_is_on_small_pages(self, fake_cudart, monkeypatch, caplog):
-        monkeypatch.setattr(host_pinning, "_anon_huge_page_bytes", lambda _start, _end: 0)
+        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda _start, _end: 0)
         pinner = HostPinner(HostPinRegistry())
 
-        with caplog.at_level("WARNING", logger=host_pinning.__name__):
+        with caplog.at_level("WARNING", logger=_huge_pages.__name__):
             pinner.allocate(_HUGE_PAGE)
             pinner.allocate(_HUGE_PAGE)
 

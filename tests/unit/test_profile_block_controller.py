@@ -12,7 +12,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from flextensor import host_pinning
+from flextensor import _huge_pages, host_pinning
 from flextensor.collectors import IterativeLayerStatistics
 from flextensor.profile_block_controller import (
     _DEFAULT_SLOT_ALIGNMENT_BYTES,
@@ -739,14 +739,14 @@ class _FakeCudart:
         return 0
 
 
-@pytest.mark.skipif(host_pinning._huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001
+@pytest.mark.skipif(_huge_pages.THP_HOST.huge_page_bytes() == 0, reason="kernel has no transparent huge page support")  # noqa: SLF001
 @pytest.mark.parametrize("mode", ["torch", "host_register"])
 def test_staging_block_is_huge_page_aligned_and_released(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     """In both pinning modes the staging block is a huge-page aligned host block, registered until teardown."""
     fake = _FakeCudart()
     monkeypatch.setattr(host_pinning, "_probe_cudart", lambda: fake)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    huge_page = host_pinning._huge_page_bytes()  # noqa: SLF001
+    huge_page = _huge_pages.THP_HOST.huge_page_bytes()  # noqa: SLF001
     numel = huge_page // 4
     torch.manual_seed(0)
     named = {name: torch.randn(numel, dtype=torch.float32) for name in ("shared", "priv1", "priv2")}
