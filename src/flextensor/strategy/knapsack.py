@@ -6,6 +6,7 @@ This module provides knapsack-based optimization strategies for determining
 which tensors to offload to CPU memory during inference.
 """
 
+import logging
 import warnings
 from typing import Any, ClassVar, cast
 
@@ -16,6 +17,8 @@ from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator, 
 
 from .protocol import BlockStrategyData, StrategyComputeError, StrategyResult
 from .utils import EarlyStopCallback, _build_block_data, validate_memory_params
+
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # Duration and Scale Functions
@@ -820,11 +823,12 @@ class KnapsackStrategy:
                 initial_scale=self.scale,
             )
             if effective_scale > self.scale:
-                warnings.warn(
-                    f"Original scale ({self.scale}) is insufficient to meet GPU memory target "
-                    f"({max_gpu_mem_bytes / 1024**3:.2f} GB). "
-                    f"Adjusted scale to {effective_scale:.4f}.",
-                    stacklevel=2,
+                logger.debug(
+                    "%s: raised scale %.4g -> %.4g to fit the %.2f GiB budget",
+                    type(self).__name__,
+                    self.scale,
+                    effective_scale,
+                    max_gpu_mem_bytes / (1 << 30),
                 )
 
         strategy_map = _compute_offload_tensors(new_layer_stats, effective_scale, self.threshold_mb)
@@ -949,11 +953,12 @@ class KnapsackBlockStrategy:
                 initial_scale=self.scale,
             )
             if effective_scale > self.scale:
-                warnings.warn(
-                    f"Original scale ({self.scale}) is insufficient to meet GPU memory target "
-                    f"({max_gpu_mem_bytes / 1024**3:.2f} GB). "
-                    f"Adjusted scale to {effective_scale:.4f}.",
-                    stacklevel=2,
+                logger.debug(
+                    "%s: raised scale %.4g -> %.4g to fit the %.2f GiB budget",
+                    type(self).__name__,
+                    self.scale,
+                    effective_scale,
+                    max_gpu_mem_bytes / (1 << 30),
                 )
 
         strategy_map = _compute_offload_tensors_block(

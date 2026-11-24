@@ -24,9 +24,31 @@ from flextensor.memory_transfer_benchmark import benchmark_memory_transfers
 from flextensor.model_state_capture import LiveStorageKey, inspect_tensor_storage
 from flextensor.offload_manager import OffloadManager
 from flextensor.state_handler import TensorManagerState
+from flextensor.strategy.utils import BUDGET_SLOWDOWN_GUIDE, budget_remedy
 from flextensor.tensor_processors import compute_reachable_tensor_map
 
 LOGGER = init_logger("vllm.flextensor.v2.offloader")
+# A saved profile does not record which batch type it timed, so name the setting that chose it.
+_PROFILED_STEP = "profiled step (FT_VLLM_TIMING_BATCH, decode by default)"
+
+
+def _warn_unmeasured_compute_times(config: OffloadConfig, state: TensorManagerState, slowdown_unit: str | None) -> None:
+    """Without measured compute times the plan's slowdown is unknown, however small its estimate."""
+    if slowdown_unit is not None or not any(state.load_strategy.values()):
+        return
+    if config.profile_storage_dir is None:
+        next_step = "Set FT_PROFILE_STORAGE_DIR to record a decode profile; the next start"
+    else:
+        next_step = "Once a compatible profile is saved in FT_PROFILE_STORAGE_DIR, a restart"
+    LOGGER.warning(
+        "FlexTensor: planned weight offloading without measured compute times, so some weight transfers may not be "
+        "covered by compute and inference may run slower. %s plans with measured times and estimates the slowdown. "
+        "If the GPU memory budget limits the plan, %s. Guide: %s",
+        next_step,
+        budget_remedy(config.max_gpu_mem_fraction is not None),
+        BUDGET_SLOWDOWN_GUIDE,
+    )
+
 
 _STORAGE_ID = attrgetter("_cdata")
 
@@ -359,9 +381,11 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         external_bytes = 0
         if external_callers:
             external_bytes = _report_external_callers(scan_result, external_callers, external_storages, resolved_device)
+        slowdown_unit: str | None = None
         if profile is not None:
             try:
                 scan_result = state_builder.merge_profile_statistics(scan_result, profile)
+                slowdown_unit = _PROFILED_STEP
             except (ValueError, VllmFlexTensorV2Error) as exc:
                 self.profile_rejection_reason = str(exc)
                 LOGGER.warning("saved profile is incompatible; using conservative statistics: %s", exc)
@@ -392,11 +416,13 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
                 external_gpu_resident_bytes=external_bytes,
                 tensors=tensors,
                 host_pinner=host_pinner,
+                slowdown_unit=slowdown_unit,
             )
         except RuntimeError as error:
             if tensors is not None:
                 self._retain_ans_planning_cleanup(error)
             raise
+        _warn_unmeasured_compute_times(config, state, slowdown_unit)
         self._state_built = True
         self._live_units.clear()
         return state

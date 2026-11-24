@@ -99,6 +99,7 @@ def build_conservative_state(
     external_gpu_resident_bytes: int = 0,
     tensors: Mapping[int, torch.Tensor] | None = None,
     host_pinner: HostPinner | None = None,
+    slowdown_unit: str | None = None,
 ) -> TensorManagerState:
     try:
         return _shared_build_conservative_state(
@@ -110,6 +111,7 @@ def build_conservative_state(
             external_gpu_resident_bytes=external_gpu_resident_bytes,
             tensors=tensors,
             host_pinner=host_pinner,
+            slowdown_unit=slowdown_unit,
         )
     except OffloadStateBuildError as error:
         raise _translate_build_error(error) from error

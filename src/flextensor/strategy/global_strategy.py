@@ -6,6 +6,7 @@ This module provides global optimization strategies that use metaheuristic
 algorithms to find optimal offloading configurations.
 """
 
+import logging
 import math
 import warnings
 from typing import Any, cast
@@ -24,6 +25,8 @@ from .utils import (
     compute_label_to_size_map,
     validate_memory_params,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class GlobalOffloadStrategy:
@@ -510,11 +513,11 @@ class GlobalOffloadStrategy:
 
             self.scale = final_scale
             if final_scale > original_scale:
-                warnings.warn(
-                    f"Original scale ({original_scale}) is insufficient to meet GPU memory target "
-                    f"({memory_budget / 1024**3:.2f} GB). "
-                    f"Adjusted scale to {final_scale:.4f}.",
-                    stacklevel=3,
+                logger.debug(
+                    "GlobalOffloadStrategy: raised scale %.4g -> %.4g to fit the %.2f GiB budget",
+                    original_scale,
+                    final_scale,
+                    memory_budget / (1 << 30),
                 )
             return best_result
 

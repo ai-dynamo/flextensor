@@ -73,6 +73,8 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   warning instead of stalling, `pinned_memory_mode="torch"` no longer rounds them to a power of two, and
   `enable_diagnostics` logs their share.
 - Reduce host time per block transfer when beartype is enabled (the default).
+- Warn that inference runs slower when a GPU memory budget makes weight transfers outlast compute, and link a guide.
+  Replaces the `Original scale (...) is insufficient to meet GPU memory target` `UserWarning`.
 
 ### Deprecated
 

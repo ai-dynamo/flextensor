@@ -10,10 +10,15 @@ to rank candidates and select the best solution.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping  # noqa: TC003
 from dataclasses import dataclass
 
 from flextensor.collectors import LayerStatistics, TensorStatistics  # noqa: TC001
-from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator  # noqa: TC001
+from flextensor.memory_transfer_interpolator import (
+    MemoryTransferInterpolator,
+    TransferStats,
+    as_interpolator,
+)
 from flextensor.strategy.protocol import BlockStrategyData, StrategyResult  # noqa: TC001
 from flextensor.strategy.utils import calculate_transfer_to_compute_map, reverse_transfer_to_compute_map
 
@@ -122,12 +127,30 @@ def _compute_peak_memory(result: StrategyResult, layer_stats: list[LayerStatisti
     return peak
 
 
+def estimate_plan_overhead(
+    result: StrategyResult, layer_stats: list[LayerStatistics], memory_stats: TransferStats
+) -> float:
+    """Exposed transfer time of ``result`` as a fraction of compute time, priced as it was planned.
+
+    A CPU-ANS plan prices each offloaded label at its own ANS-or-raw duration, from that label's ratio.
+    """
+    from flextensor.strategy.cpu_ans import AnsStrategyResult
+
+    label_ms = None
+    if isinstance(result, AnsStrategyResult):
+        label_ms = {label: plan.duration_ms for label, plan in result.ans_plan.items()}
+    return _compute_overhead(result.strategy_map, layer_stats, as_interpolator(memory_stats), label_ms)
+
+
 def _compute_overhead(
     strategy_map: dict[str, list[TensorStatistics]],
     layer_stats: list[LayerStatistics],
     interpolator: MemoryTransferInterpolator,
+    label_ms: Mapping[str, float] | None = None,
 ) -> float:
     """Estimate fractional overhead from synchronous (non-pipelined) transfers.
+
+    ``label_ms`` overrides the interpolated transfer time of the offload labels it contains.
 
     Uses ``transfer_to_compute_map`` to correctly attribute transfers when
     strategies skip gap layers, and computes gap-aware transfer windows
@@ -150,7 +173,10 @@ def _compute_overhead(
         if transfer_bytes <= 0:
             continue
 
-        transfer_time = interpolator.bytes_to_duration(transfer_bytes, label=layer.label)
+        if label_ms is not None and transfer_label in label_ms:
+            transfer_time = label_ms[transfer_label]
+        else:
+            transfer_time = interpolator.bytes_to_duration(transfer_bytes, label=layer.label)
         transfer_idx = label_to_idx.get(transfer_label)
         if transfer_idx is None:
             raise ValueError(f"Transfer label '{transfer_label}' not found in layer statistics")

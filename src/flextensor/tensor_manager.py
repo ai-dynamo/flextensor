@@ -96,8 +96,14 @@ from flextensor.strategy import (
     UniqueBlockResidentStrategy,
 )
 from flextensor.strategy.all_layers import AllLayersStrategy
+from flextensor.strategy.evaluation import estimate_plan_overhead
 from flextensor.strategy.protocol import StrategyComputeError
-from flextensor.strategy.utils import compute_label_to_size_map, log_block_table, strategy_has_transfer_gaps
+from flextensor.strategy.utils import (
+    compute_label_to_size_map,
+    log_block_table,
+    strategy_has_transfer_gaps,
+    warn_budget_slowdown,
+)
 from flextensor.strategy_operations import (
     create_allocation_ordered,
     rearrange_transfers,
@@ -1951,6 +1957,14 @@ class TensorManager:
         if shared_bytes and self._max_gpu_mem_fraction is not None and result.block_data is not None:
             self._validate_shared_plan_budget(
                 load_strategy, result.block_data, shared_bytes, budget_reservation.reserved_bytes
+            )
+        if max_gpu_mem_bytes is not None and memory_stats:
+            warn_budget_slowdown(
+                max_gpu_mem_bytes,
+                estimate_plan_overhead(result, self.stats, memory_stats),
+                "forward pass with the profiled inputs",
+                fraction_set=self._max_gpu_mem_fraction is not None,
+                replan_pending=self._first_loader_non_destructive,
             )
         self.traps_duration_ms = _compute_duration(self.stats)
         self.load_strategy = load_strategy

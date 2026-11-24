@@ -6,12 +6,14 @@ This module provides shared utility functions used by multiple strategy implemen
 """
 
 import logging
+import re
 from collections import OrderedDict
 from collections.abc import Callable
 
 import numpy as np
 
 from flextensor._logging import get_diagnostics_logger
+from flextensor._version import __version__
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.memory_block_planner import MemoryBlockPlanner
 
@@ -36,6 +38,55 @@ def validate_memory_params(scale: float) -> None:
     """
     if scale <= 0:
         raise ValueError(f"scale must be positive, got {scale}")
+
+
+_DOCS_REF = f"v{__version__}" if re.fullmatch(r"\d+\.\d+\.\d+", __version__) else "main"
+BUDGET_SLOWDOWN_GUIDE = (
+    f"https://github.com/ai-dynamo/flextensor/blob/{_DOCS_REF}/"
+    "docs/how-to/troubleshooting.md#speed-up-inference-under-a-gpu-memory-budget"
+)
+
+
+def budget_remedy(fraction_set: bool) -> str:
+    """How to give offloaded weights more GPU memory; ``max_gpu_mem_fraction`` helps only once it is set."""
+    if fraction_set:
+        return (
+            "give FlexTensor more GPU memory: raise max_gpu_mem_fraction (FT_MAX_GPU_MEM_FRACTION), or free GPU "
+            "memory held by other processes"
+        )
+    return "free GPU memory held by other processes"
+
+
+def warn_budget_slowdown(
+    budget_bytes: int,
+    estimated_overhead: float,
+    unit: str,
+    *,
+    fraction_set: bool,
+    replan_pending: bool = False,
+) -> None:
+    """Warn when the chosen plan's measured compute leaves weight transfers exposed under a GPU memory budget.
+
+    Args:
+        budget_bytes: GPU memory budget for model weights the plan was computed for.
+        estimated_overhead: Transfer time not covered by measured compute, as a fraction of compute time.
+        unit: What the compute times were measured on, a noun phrase such as ``"forward pass with the profiled
+            inputs"``.
+        fraction_set: Whether ``max_gpu_mem_fraction`` limits the budget, so raising it can help.
+        replan_pending: A compiled re-plan may still replace this plan.
+    """
+    if estimated_overhead < 0.01:
+        return
+    logger.warning(
+        "FlexTensor: planned for a GPU memory budget of %.2f GiB. Weight transfers that compute cannot cover make "
+        "each %s about %.0f%% slower.%s If the GPU memory budget limits the plan, %s. Guide: %s",
+        budget_bytes / (1 << 30),
+        unit,
+        estimated_overhead * 100,
+        " A compiled re-plan may replace this plan." if replan_pending else "",
+        budget_remedy(fraction_set),
+        BUDGET_SLOWDOWN_GUIDE,
+    )
 
 
 class EarlyStopCallback:

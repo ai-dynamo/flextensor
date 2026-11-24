@@ -254,3 +254,35 @@ def test_subclass_overriding_compute_receives_the_dict() -> None:
         )
 
     assert type(_OverridingNthLayer.received) is dict
+
+
+def test_plan_overhead_prices_each_cpu_ans_label_at_its_own_ratio() -> None:
+    """Mixed ratios: only the well-compressing layers are offloaded, through ANS, and fit their windows."""
+    from flextensor.strategy.evaluation import estimate_plan_overhead
+
+    size = 256 * _MIB
+    layers = [
+        LayerStatistics(
+            label=f"L{i}",
+            tensors=[
+                TensorStatistics(tensor_id=i, name=f"t{i}", size_bytes=size, load_time_ms=size / (25 << 30) * 1000)
+            ],
+            duration=4.0,
+        )
+        for i in range(8)
+    ]
+    ratios = {i: 0.2 if i % 2 == 0 else 0.99 for i in range(8)}
+    estimate = RatioEstimate(ratios, dict.fromkeys(ratios, size), {})
+
+    result = AnsPlannedStrategy(BudgetFillStrategy(), decode=_DECODE, ratios=estimate).compute(
+        layers, _MEMORY_STATS, int(1.5 * (1 << 30))
+    )
+
+    offloaded = {label for label, tensors in result.strategy_map.items() if tensors}
+    assert offloaded and all(result.ans_plan[label].use_ans for label in offloaded)
+    assert all(result.ans_plan[label].duration_ms < 4.0 for label in offloaded)
+    assert estimate_plan_overhead(result, layers, _MEMORY_STATS) == 0.0
+    raw_priced_overhead = estimate_plan_overhead(
+        StrategyResult(strategy_map=result.strategy_map), layers, _MEMORY_STATS
+    )
+    assert raw_priced_overhead > 0.1

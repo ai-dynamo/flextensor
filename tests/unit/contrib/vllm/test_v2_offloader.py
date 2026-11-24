@@ -526,6 +526,7 @@ def test_build_state_benchmarks_transfers_for_every_profile_mode(
     benchmark_result = {4096: 0.25}
     build_calls = []
     expected_state = object.__new__(TensorManagerState)
+    expected_state.load_strategy = {}
 
     monkeypatch.setattr(bootstrap_module.state_builder, "resolve_cuda_device", lambda _device: device)
     monkeypatch.setattr(bootstrap_module.model_scan, "scan_loaded_model", lambda *_args, **_kwargs: scan)
@@ -581,6 +582,7 @@ def test_planning_borrows_the_raw_benchmark_pinner_and_retains_failed_cleanup(
     benchmark = Mock(return_value={64: 0.1})
     monkeypatch.setattr(bootstrap_module, "benchmark_memory_transfers", benchmark)
     expected = object.__new__(TensorManagerState)
+    expected.load_strategy = {}
     build = Mock(return_value=expected)
     monkeypatch.setattr(bootstrap_module.state_builder, "build_conservative_state", build)
     stream = Mock(spec=torch.cuda.Stream)

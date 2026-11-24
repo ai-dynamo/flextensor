@@ -288,6 +288,59 @@ instead of left as permanent GPU tensors.
 
 ---
 
+## Speed Up Inference Under a GPU Memory Budget
+
+**Problem**: Inference is slower than expected, and the log shows one of:
+
+```text
+FlexTensor: planned for a GPU memory budget of <budget> GiB. Weight transfers that compute cannot cover make each
+<profiled step> about <N>% slower. If the GPU memory budget limits the plan, give FlexTensor more GPU memory: raise
+max_gpu_mem_fraction (FT_MAX_GPU_MEM_FRACTION), or free GPU memory held by other processes. Guide: <link>
+```
+
+```text
+FlexTensor: planned weight offloading without measured compute times, so some weight transfers may not be covered
+by compute and inference may run slower. Set FT_PROFILE_STORAGE_DIR to record a decode profile; the next start plans
+with measured times and estimates the slowdown. If the GPU memory budget limits the plan, free GPU memory held by
+other processes. Guide: <link>
+```
+
+### Why this happens
+
+FlexTensor hides each weight transfer behind the compute of earlier layers. With a GPU memory budget, FlexTensor
+keeps fewer weights on the GPU and offloads more. When the budget is small, some transfers take longer than the
+compute they overlap with, and each forward pass waits for them.
+
+The percentage in the first message is that waiting time as an estimated share of the measured compute time, for the
+plan FlexTensor chose. With CPU-ANS planning (`cpu_ans_planning`), it counts compressed transfers where they are faster.
+It applies to the batches the compute times were measured on: the profiling inputs for `offload()`, or for the vLLM
+worker the batch type in `FT_VLLM_TIMING_BATCH` (`decode` by default). Decode steps compute little per layer, so they
+show the most slowdown; prefill steps usually hide most transfers.
+
+The second message appears whenever the vLLM worker offloads weights without a compatible saved profile. It then
+plans with placeholder compute times, so it cannot estimate the slowdown.
+
+The budget comes from `max_gpu_mem_fraction` (`FT_MAX_GPU_MEM_FRACTION`). The vLLM worker also limits it to the GPU
+memory that is free when the model loads; without a fraction, that free memory is the whole budget, so the messages
+advise raising the fraction only when one is set. The slowdown can also come from the strategy rather than the
+budget: `NthLayerStrategy` and `GreedyStrategy` ignore the budget, and a `scale` you set can leave transfers exposed.
+A compiled re-plan may replace the first plan, so its message says so.
+
+### Steps
+
+1. If the log says compute times are not measured, record a profile with `FT_PROFILE_STORAGE_DIR`, as in
+   [Build and reuse a decode profile](https://github.com/ai-dynamo/flextensor/blob/main/examples/vllm/README.md#tutorial-build-and-reuse-a-decode-profile).
+   The next start plans with measured times and reports the estimated slowdown.
+2. Free GPU memory held by other processes on the same GPU. Check with `nvidia-smi`.
+3. If you set `max_gpu_mem_fraction`, or `FT_MAX_GPU_MEM_FRACTION` for the vLLM worker, raise it. A larger budget
+   lowers the percentage in the message; once the message no longer appears, inference does not wait for transfers.
+4. Outside vLLM, set `max_gpu_mem_fraction=None` to use latency mode: FlexTensor offloads only what fits behind
+   compute, so it adds no wait but may use more GPU memory.
+5. To see which traps wait and for how long, follow
+   [Measure transfer overlap during inference](configure-for-common-scenarios.md#measure-transfer-overlap-during-inference).
+
+---
+
 ## Resolve Host Out-of-Memory Errors
 
 **Problem**: Python `MemoryError`, the Linux OOM killer terminating the process (`Killed`), or severe swap thrashing during discovery or profiling.

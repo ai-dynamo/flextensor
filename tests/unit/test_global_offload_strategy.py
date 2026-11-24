@@ -814,24 +814,6 @@ class TestAdjustScaleForMemory:
 
         assert strategy.scale == pytest.approx(1.0), "Scale should remain 1.0 when target is already met"
 
-    def test_warns_when_scale_adjusted(self):
-        """A UserWarning should be emitted when scale is increased."""
-        layers = self._make_constrained_layers()
-        target = 100 * 1024 * 1024
-
-        strategy = GlobalOffloadStrategy(
-            n_blocks=2,
-            scale=1.0,
-            threshold_mb=0.1,
-        )
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            strategy.compute(layers, max_gpu_mem_bytes=target)
-            scale_warnings = [x for x in w if "insufficient to meet GPU memory target" in str(x.message)]
-
-        assert len(scale_warnings) >= 1
-
     def test_warns_when_constraint_unsatisfiable(self):
         """When target is impossibly small, a 'Cannot satisfy' warning should be emitted."""
         layers = self._make_constrained_layers()

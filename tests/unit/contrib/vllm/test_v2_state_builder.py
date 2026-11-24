@@ -64,6 +64,7 @@ def _profile_with_timings(state):
 def test_build_state_merges_only_profile_compute_durations_onto_fresh_tensor_ids(
     bootstrap_module,
     monkeypatch,
+    caplog,
 ) -> None:
     current_memory_stats = {4: 0.1, 16: 0.4}
     monkeypatch.setattr(
@@ -71,6 +72,7 @@ def test_build_state_merges_only_profile_compute_durations_onto_fresh_tensor_ids
         "benchmark_memory_transfers",
         lambda _stats, _device, **_kwargs: current_memory_stats,
     )
+    caplog.set_level(logging.WARNING, logger=bootstrap_module.LOGGER.name)
     old_offloader, old_model = _state_offloader(bootstrap_module, monkeypatch)
     _set_cuda_snapshot(monkeypatch, bootstrap_module, available=100, total=200)
     old_state = old_offloader.build_state(
@@ -106,6 +108,10 @@ def test_build_state_merges_only_profile_compute_durations_onto_fresh_tensor_ids
 
     planned_stats = strategy.calls[0][0]
     assert [layer.duration for layer in planned_stats] == [4.0, 5.0]
+    # The start without a profile says its compute times are placeholders; the profiled start reports a slowdown.
+    unmeasured = [message for message in caplog.messages if "without measured compute times" in message]
+    assert len(unmeasured) == 1
+    assert "Set FT_PROFILE_STORAGE_DIR" in unmeasured[0]
     assert [tensor.load_time_ms for layer in planned_stats for tensor in layer.tensors] == pytest.approx([0.2, 0.3])
     assert [tensor.load_time_ms for layer in new_state.stats for tensor in layer.tensors] == pytest.approx([0.2, 0.3])
     old_ids = set(profile.tensor_id_to_name_map)
@@ -116,6 +122,39 @@ def test_build_state_merges_only_profile_compute_durations_onto_fresh_tensor_ids
         for tensor in tensors
     )
     new_state.validate_internal()
+
+
+def test_build_state_with_a_profile_reports_the_slowdown_of_slow_transfers(
+    bootstrap_module, monkeypatch, caplog
+) -> None:
+    # Transfers far slower than the profiled 4-5 ms layers.
+    monkeypatch.setattr(
+        bootstrap_module, "benchmark_memory_transfers", lambda _stats, _device, **_kwargs: {4: 50.0, 16: 200.0}
+    )
+    old_offloader, old_model = _state_offloader(bootstrap_module, monkeypatch)
+    _set_cuda_snapshot(monkeypatch, bootstrap_module, available=100, total=200)
+    config = OffloadConfig(
+        load_strategy=RecordingStateStrategy("strategy"), transfer_mode="strategy", pinned_memory=False
+    )
+    profile = _profile_with_timings(old_offloader.build_state(old_model, config, "cuda:0"))
+
+    new_offloader, new_model = _state_offloader(bootstrap_module, monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="flextensor.strategy.utils"):
+        new_offloader.build_state(
+            new_model,
+            OffloadConfig(
+                load_strategy=RecordingStateStrategy("strategy"), transfer_mode="strategy", pinned_memory=False
+            ),
+            "cuda:0",
+            profile=profile,
+        )
+
+    measured = [r.getMessage() for r in caplog.records if r.name == "flextensor.strategy.utils"]
+    assert len(measured) == 1
+    assert "make each profiled step (FT_VLLM_TIMING_BATCH, decode by default) about" in measured[0]
+    # No fraction is set, so the budget is free GPU memory and only freeing memory helps.
+    assert "raise max_gpu_mem_fraction" not in measured[0]
+    assert "free GPU memory held by other processes" in measured[0]
 
 
 def test_build_state_rejects_incompatible_profile_and_uses_conservative_stats(

@@ -3,7 +3,7 @@
 
 """Unit tests for strategy module functions."""
 
-import warnings
+import logging
 
 import pytest
 
@@ -33,6 +33,7 @@ from flextensor.strategy.knapsack import (
 from flextensor.strategy.knapsack import (
     _prepare_merged_layers as prepare_merged_layers,
 )
+from flextensor.strategy.utils import warn_budget_slowdown
 
 
 def create_tensor_stats(tensor_id: int, size_bytes: int, load_time_ms: float) -> TensorStatistics:
@@ -485,26 +486,33 @@ class TestKnapsackStrategy:
 
         assert result.strategy_map == {}
 
-    def test_compute_warns_when_scale_adjusted(self):
-        """Test that warning is issued when scale is adjusted."""
-        # Create tensors with valid load times for interpolation
-        tensor1 = create_tensor_stats(1, 100 * 1024 * 1024, 10.0)  # 100MB
-        tensor2 = create_tensor_stats(2, 100 * 1024 * 1024, 10.0)
-        layer1 = create_layer_stats("layer_0", [tensor1], 1.0)  # Very short duration
-        layer2 = create_layer_stats("layer_1", [tensor2], 1.0)
 
-        strategy = KnapsackStrategy(
-            scale=0.001,  # Very low scale that will need adjustment
+@pytest.mark.parametrize(("estimated_overhead", "warns"), [(0.0, False), (0.0099, False), (0.135, True)])
+@pytest.mark.parametrize("fraction_set", [True, False])
+@pytest.mark.parametrize("replan_pending", [False, True])
+def test_warn_budget_slowdown_reports_the_slowdown_percent(
+    caplog, estimated_overhead, warns, fraction_set, replan_pending
+):
+    """From 1% exposed transfer time it warns; raising the fraction is advised only when one is set."""
+    with caplog.at_level(logging.WARNING, logger="flextensor.strategy.utils"):
+        warn_budget_slowdown(
+            1 << 30,
+            estimated_overhead,
+            "forward pass with the profiled inputs",
+            fraction_set=fraction_set,
+            replan_pending=replan_pending,
         )
 
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            strategy.compute([layer1, layer2], max_gpu_mem_bytes=50 * 1024 * 1024)  # 50MB limit
-
-        scale_warnings = [x for x in w if "insufficient" in str(x.message)]
-        assert scale_warnings, (
-            "Expected an 'insufficient' scale warning when scale is auto-adjusted for max_gpu_mem_bytes"
-        )
+    messages = [r.getMessage() for r in caplog.records]
+    assert bool(messages) is warns
+    if warns:
+        assert "budget of 1.00 GiB" in messages[0]
+        assert "make each forward pass with the profiled inputs about 14% slower." in messages[0]
+        assert "If the GPU memory budget limits the plan," in messages[0]
+        assert ("raise max_gpu_mem_fraction (FT_MAX_GPU_MEM_FRACTION)" in messages[0]) is fraction_set
+        assert "free GPU memory held by other processes" in messages[0]
+        assert ("A compiled re-plan may replace this plan." in messages[0]) is replan_pending
+        assert "troubleshooting.md#speed-up-inference-under-a-gpu-memory-budget" in messages[0]
 
 
 class TestKnapsackBlockStrategy:

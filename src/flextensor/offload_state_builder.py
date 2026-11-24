@@ -24,6 +24,8 @@ from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
 from flextensor.model_offload_scan import LoadedModelScan  # noqa: TC001 - beartype resolves annotations at runtime.
 from flextensor.state_handler import TensorManagerState
 from flextensor.strategy import BlockStrategyData, Strategy, StrategyResult, evaluate_strategy_result
+from flextensor.strategy.evaluation import estimate_plan_overhead
+from flextensor.strategy.utils import warn_budget_slowdown
 
 LOGGER = logging.getLogger(__name__)
 
@@ -395,6 +397,7 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
     external_gpu_resident_bytes: int = 0,
     tensors: Mapping[int, torch.Tensor] | None = None,
     host_pinner: HostPinner | None = None,
+    slowdown_unit: str | None = None,
 ) -> TensorManagerState:
     """``tensors`` enable ``config.cpu_ans_planning`` with the raw benchmark's ``host_pinner``.
 
@@ -586,6 +589,14 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
 
     view_tensors_names = [name_by_tensor_id[tensor_id] for tensor_id in view_tensors_ids]
     gpu_tensors_names = [name for tensor_id, name in name_by_tensor_id.items() if tensor_id not in selected_ids]
+    # Only measured compute times estimate a slowdown; the caller says what they were measured on.
+    if slowdown_unit is not None:
+        warn_budget_slowdown(
+            whole_model_budget,
+            estimate_plan_overhead(normalized_result, layer_stats, memory_stats),
+            slowdown_unit,
+            fraction_set=config.max_gpu_mem_fraction is not None,
+        )
     return TensorManagerState(
         loader_type=loader_type,
         tensor_id_to_name_map=dict(name_by_tensor_id),
