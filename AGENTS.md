@@ -76,6 +76,8 @@ make mypy
 - In a worktree inside another checkout, some agents also load that checkout's `AGENTS.md` or `CLAUDE.md`; if they
   disagree, this worktree's files win.
 - User-visible changes need a `CHANGELOG.md` entry (see `docs/agents/changelog.md`) and matching docs and examples.
+- Update the relevant table in `EXTERNAL_MATERIALS.md` when a change adds, replaces, or removes an external material
+  that the project downloads. For models and datasets, record the exact ID, the publisher's license, and where it is used.
 - Public API is any name in a package or subpackage `__all__` or documented under `docs/api/`, any `OffloadConfig`
   field, and any `FT_*` variable. Changing or removing it follows `docs/agents/deprecation.md`.
 - Add an `OffloadConfig` field or `FT_*` variable only for a stated user need; prefer a correct default.

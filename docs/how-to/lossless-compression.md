@@ -22,6 +22,8 @@ hardware and software configurations; multi-GPU and full vLLM serving are not fu
 qualified. Validate correctness, memory usage, and end-to-end performance for your
 workload before production use. See [Validation limits](#validation-limits).
 
+Runnable example: [Score inputs with a BF16 70B reward model on one A100 80GB using vLLM and CPU-ANS](https://github.com/ai-dynamo/flextensor/blob/main/examples/ans-reward/README.md).
+
 ## Requirements
 
 - A compatible Linux CUDA 12 or CUDA 13 environment, and an immutable inference model.
