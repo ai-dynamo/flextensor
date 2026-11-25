@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from flextensor import _numa, host_pinning
+from flextensor import _huge_pages, _numa, host_pinning
 from flextensor._logging import (
     _BRIDGE_MARKER,
     _DEGRADED_NOTIFIED_MARKER,
@@ -94,6 +94,16 @@ def mock_cuda_device_properties():
     fake_props.name = "Mock GPU"
     with patch("flextensor.utils.torch.cuda.get_device_properties", return_value=fake_props):
         yield
+
+
+@pytest.fixture(autouse=True)
+def huge_page_probe_found_no_gain():
+    """Unit tests never time real copies. Not through monkeypatch: autouse fixtures set up in name order, and a
+    monkeypatch made before mock_cuda_device_properties would restore that mock for the rest of the session once a
+    test monkeypatches the same attribute."""
+    decision, _huge_pages._use_huge_pages = _huge_pages._use_huge_pages, False  # noqa: SLF001
+    yield
+    _huge_pages._use_huge_pages = decision  # noqa: SLF001
 
 
 @pytest.fixture(autouse=True)

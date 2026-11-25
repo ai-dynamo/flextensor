@@ -68,10 +68,10 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - `save_profile` now raises if the profile directory, or the parent of a directory it creates, cannot be opened or
   synced, for example without read permission; filesystems without directory sync are skipped. If `profile.json` was
   already replaced, it raises `ProfileNotDurableError`, an `OSError`: the new profile may not survive a power loss.
-- Host blocks of one huge page or more now use transparent huge pages, which made host-to-device copies up to 1.5x
-  faster on some hosts and did not change them on others. On fragmented memory they fall back to small pages with a
-  warning instead of stalling, `pinned_memory_mode="torch"` no longer rounds them to a power of two, and
-  `enable_diagnostics` logs their share.
+- Host blocks of one huge page or more now use transparent huge pages on hosts where a check of 1 GiB copies, once
+  per process and up to a few seconds, finds them faster; there, host-to-device copies ran up to 1.5x faster. On
+  fragmented memory they fall back to small pages with a warning instead of stalling. With a usable CUDA runtime,
+  `pinned_memory_mode="torch"` no longer rounds these blocks to a power of two.
 - Reduce host time per block transfer when beartype is enabled (the default).
 - Warn that inference runs slower when a GPU memory budget makes weight transfers outlast compute, and link a guide.
   Replaces the `Original scale (...) is insufficient to meet GPU memory target` `UserWarning`.

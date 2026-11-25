@@ -20,6 +20,7 @@ from typing import Any, Final, Literal
 import torch
 
 from flextensor import _huge_pages, _numa
+from flextensor._host_mappings import HostMappings, SmallPageMappings
 
 __all__ = [
     "HostPinRegistry",
@@ -186,15 +187,14 @@ def _pinned_copy(
     placement: _numa.HostPlacement,
     *,
     registered: bool,
-    huge_pages: bool,
-    budget: _huge_pages.FaultBudget,
-) -> tuple[torch.Tensor, str | None]:
+    mappings: HostMappings,
+) -> torch.Tensor:
     """Return a copy of ``tensor`` in new pinned memory, on the node ``placement`` chooses.
 
-    With ``registered``, the copy gets a mapping of its own (see :func:`flextensor._huge_pages.map_block`),
-    registered with ``cudaHostRegister``: it holds the tensor's bytes rounded up to a page, not to a power of two, and
-    its pages are always new. Without it, the copy comes from PyTorch's pinned allocator, which rounds up to a power of
-    two, and a block that its cache reuses keeps the node it was first allocated on.
+    With ``registered``, the copy gets a mapping of its own from ``mappings``, registered with ``cudaHostRegister``: it
+    holds the tensor's bytes rounded up to a page, not to a power of two, and its pages are always new. Without it, the
+    copy comes from PyTorch's pinned allocator, which rounds up to a power of two, and a block that its cache reuses
+    keeps the node it was first allocated on.
 
     Only the allocation runs on the node's CPUs. The copy runs after it, so threads that the copy starts, such as
     PyTorch's intra-op pool, do not inherit the narrowed CPU mask. The copy has the type ``pin_memory()`` would return:
@@ -215,10 +215,9 @@ def _pinned_copy(
         kind = None
     if kind is not None:
         raise TypeError(f"pinned_memory_mode='torch' pins strided tensors only, not {kind}")
-    if not registered:
-        return _pytorch_pinned_buffer(tensor, placement).copy_(tensor), None
-    buffer, small_pages = _registered_buffer(tensor, placement, huge_pages=huge_pages, budget=budget)
-    return buffer.copy_(tensor), small_pages
+    if registered:
+        return _registered_buffer(tensor, placement, mappings=mappings).copy_(tensor)
+    return _pytorch_pinned_buffer(tensor, placement).copy_(tensor)
 
 
 def _pytorch_pinned_buffer(tensor: torch.Tensor, placement: _numa.HostPlacement) -> torch.Tensor:
@@ -227,9 +226,7 @@ def _pytorch_pinned_buffer(tensor: torch.Tensor, placement: _numa.HostPlacement)
         return torch.empty_strided(tensor.size(), tensor.stride(), dtype=tensor.dtype, device="cpu", pin_memory=True)
 
 
-def _registered_buffer(
-    tensor: torch.Tensor, placement: _numa.HostPlacement, *, huge_pages: bool, budget: _huge_pages.FaultBudget
-) -> tuple[torch.Tensor, str | None]:
+def _registered_buffer(tensor: torch.Tensor, placement: _numa.HostPlacement, *, mappings: HostMappings) -> torch.Tensor:
     """Faulting in its pages and ``cudaHostRegister`` touch every page first, so both run on the node's CPUs.
 
     The mapping is unregistered and unmapped once its last tensor dies, not by :meth:`HostPinRegistry.release_all`,
@@ -238,13 +235,13 @@ def _registered_buffer(
     layout = torch.empty_strided(tensor.size(), tensor.stride(), dtype=tensor.dtype, device="meta")
     nbytes = layout.untyped_storage().nbytes()
     with placement.first_touch():
-        mapping, view, small_pages = _huge_pages.map_block(nbytes, merge=True, advise=huge_pages, budget=budget)
+        mapping, view = mappings.map(nbytes, merge=True)
         block = torch.frombuffer(view, dtype=torch.uint8)
         _host_register(block.data_ptr(), nbytes)
     # The finalizer holds the mapping, so it unregisters before the mapping is unmapped.
     finalizer = weakref.finalize(view, _unregister_mapping, mapping, block.data_ptr())
     finalizer.atexit = False  # type: ignore[misc]  # typeshed lists atexit outside finalize's empty __slots__
-    return block.view(tensor.dtype).as_strided(tensor.size(), tensor.stride()), small_pages
+    return block.view(tensor.dtype).as_strided(tensor.size(), tensor.stride())
 
 
 def _host_register(ptr: int, nbytes: int) -> None:
@@ -510,9 +507,7 @@ class HostPinner:
         self._registry = registry
         self._block_registry = registry if registry is not None else block_registry
         self._device = device
-        self._request_huge_pages = True
-        self._fault_budget = _huge_pages.FaultBudget()
-        self._checked_huge_pages = False
+        self._mappings: HostMappings = _huge_pages.HugePageMappings(SmallPageMappings(), device)
 
     @property
     def registry(self) -> HostPinRegistry | None:
@@ -579,26 +574,17 @@ class HostPinner:
         if registered and not is_available():
             _warn_copies_use_pytorch_pinned_memory()
             registered = False
-        copy, small_pages = _pinned_copy(
-            tensor,
-            self._placement,
-            registered=registered,
-            huge_pages=self._request_huge_pages,
-            budget=self._fault_budget,
-        )
-        self._stop_huge_pages(small_pages)
-        return copy
+        return _pinned_copy(tensor, self._placement, registered=registered, mappings=self._mappings)
 
     def allocate(self, nbytes: int, *, zeroed: bool = False) -> torch.Tensor:
         """Return a new pinned ``uint8`` CPU tensor of ``nbytes`` bytes.
 
         With a block registry (host_register mode, or torch mode on a host with a usable CUDA runtime), each block
         gets an anonymous mapping of its own (not on Windows, which has none), always zeroed, which
-        ``cudaHostRegister`` registers in place. A block of at least one huge page starts on a huge-page boundary and
-        is put on transparent huge pages, which lifts host-to-device bandwidth on some hosts. Once faulting huge pages
-        in has cost over three times what small pages would, a warning logs and later blocks and pinned copies stay on
-        small pages. Pinners without a block registry allocate with PyTorch and pin via :meth:`pin`. Either way, pages
-        first touched here land on the GPU-local NUMA node of :attr:`device`.
+        ``cudaHostRegister`` registers in place. A block of at least one huge page goes on transparent huge pages if
+        the huge-page probe found that they speed up host-to-device copies. Pinners without a block registry allocate
+        with PyTorch and pin via :meth:`pin`. Either way, pages first touched here land on the GPU-local NUMA node of
+        :attr:`device`.
 
         Args:
             nbytes: Size of the block in bytes.
@@ -607,15 +593,10 @@ class HostPinner:
         block: torch.Tensor | None = None
         try:
             if self._block_registry is not None and nbytes > 0 and _ANONYMOUS_MAPPINGS:
-                check = not self._checked_huge_pages and nbytes >= _huge_pages.THP_HOST.huge_page_bytes() > 0
-                self._checked_huge_pages |= check
                 with self._placement.first_touch():
-                    _mapping, view, small_pages = _huge_pages.map_block(
-                        nbytes, advise=self._request_huge_pages, verify=check, budget=self._fault_budget
-                    )
+                    _mapping, view = self._mappings.map(nbytes)
                     block = torch.frombuffer(view, dtype=torch.uint8)
                     self._block_registry.pin_in_place(block)
-                self._stop_huge_pages(small_pages)
                 return block
             block = (
                 torch.zeros(nbytes, dtype=torch.uint8, device="cpu")
@@ -629,11 +610,6 @@ class HostPinner:
             if block is not None:
                 error.__dict__["_host_allocation_owner"] = block
             raise
-
-    def _stop_huge_pages(self, small_pages: str | None) -> None:
-        if small_pages is not None and self._request_huge_pages:
-            self._request_huge_pages = False
-            _huge_pages.warn_small_pages(small_pages)
 
     def release(self, block: torch.Tensor) -> None:
         """Unregister a block returned by :meth:`allocate` before dropping it early.

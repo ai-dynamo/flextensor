@@ -342,11 +342,9 @@ touches the pages with best-effort placement on the
 [GPU-local NUMA node](../glossary.md#gpu-local-numa-node), the host NUMA node nearest
 the GPU.
 
-With kernel support, allocations of at least one transparent huge page (typically
-2 MiB) additionally start on a huge-page boundary and receive `MADV_HUGEPAGE`
-advice before `cudaHostRegisterPortable`. Actual physical backing depends on the
-kernel; huge pages are not guaranteed. Smaller allocations and Linux hosts without
-huge-page support still use the same page-aligned mapping path.
+On hosts where copies from them run faster, allocations of at least one huge page
+also use [huge pages](../glossary.md#huge-pages); other allocations use the same
+page-aligned mapping on small pages.
 
 CPU-ANS requires `"host_register"` for both retained raw blocks and compressed payloads.
 Payloads are not rounded to a PyTorch pinned-allocation bucket or to the raw block's

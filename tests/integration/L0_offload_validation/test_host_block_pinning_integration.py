@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Host blocks in both pinning modes: aligned huge-page backing, correct outputs, and copy speed.
+"""Host blocks in both pinning modes: page backing as the huge-page probe decided, correct outputs, and copy speed.
 
-DMA from small-page host memory runs below PCIe line rate on IOMMU hosts. Host blocks of one huge page or more start
-on a huge-page boundary and use transparent huge pages. Bandwidth depends on the bus, so the speed check is relative:
-a host block must copy at least as fast as PyTorch's pinned memory, which is what blocks used before.
+Bandwidth depends on the bus, so the speed check is relative: a host block must copy at least as fast as PyTorch's
+pinned memory.
 """
 
 import statistics
@@ -75,9 +74,7 @@ def _median_copy_ms(source: torch.Tensor, destination: torch.Tensor) -> float:
 @pytest.mark.skipif(HUGE_PAGE == 0, reason="kernel has no transparent huge page support")
 @pytest.mark.parametrize("transfer_mode", ["allocation_block_transfer", "raw_block_transfer"])
 @pytest.mark.parametrize("pinned_memory_mode", ["torch", "host_register"])
-def test_host_blocks_are_aligned_huge_pages_that_copy_at_least_as_fast(
-    transfer_mode: str, pinned_memory_mode: str
-) -> None:
+def test_host_blocks_follow_the_probe_and_copy_at_least_as_fast(transfer_mode: str, pinned_memory_mode: str) -> None:
     x = torch.randn(1, 128, DIM, device="cuda", dtype=torch.bfloat16)
     model_gpu = _model(torch.device("cuda"))
     with torch.no_grad():
@@ -113,15 +110,20 @@ def test_host_blocks_are_aligned_huge_pages_that_copy_at_least_as_fast(
         blocks = [b.block if isinstance(b, AllocationBlock) else b for b in cpu_blocks]
         huge_blocks = [b for b in blocks if b is not None and b.numel() * b.element_size() >= HUGE_PAGE]
         assert huge_blocks, "the model must produce host blocks of at least one huge page"
+        use_huge_pages = _huge_pages._use_huge_pages  # noqa: SLF001
+        assert use_huge_pages is not None, "the first host block of a huge page must run the probe"
         for block in huge_blocks:
-            assert block.data_ptr() % HUGE_PAGE == 0
             assert pinner.is_pinned(block)
-
-        if _thp_enabled() and _thp_fault_fallbacks() == fallbacks and pinner._request_huge_pages:  # noqa: SLF001
-            for block in huge_blocks:
-                start, nbytes = block.data_ptr(), block.numel() * block.element_size()
-                expected = nbytes // HUGE_PAGE * HUGE_PAGE
-                assert _huge_pages.anon_huge_page_bytes(start, start + nbytes) >= expected // 2
+            start, nbytes = block.data_ptr(), block.numel() * block.element_size()
+            on_huge_pages = _huge_pages.anon_huge_page_bytes(start, start + nbytes)
+            if not use_huge_pages:
+                assert on_huge_pages == 0
+                continue
+            if pinner._mappings._stopped:  # noqa: SLF001
+                continue
+            assert start % HUGE_PAGE == 0
+            if _thp_enabled() and _thp_fault_fallbacks() == fallbacks:
+                assert on_huge_pages >= nbytes // HUGE_PAGE * HUGE_PAGE // 2
 
         largest = max(huge_blocks, key=lambda b: b.numel() * b.element_size()).view(torch.uint8).view(-1)
         torch_pinned = torch.ones(largest.numel(), dtype=torch.uint8, pin_memory=True)
@@ -138,3 +140,14 @@ def test_host_blocks_are_aligned_huge_pages_that_copy_at_least_as_fast(
     finally:
         if not released:
             om.release()
+
+
+@pytest.mark.skipif(not 0 < HUGE_PAGE <= 2 << 20, reason="needs transparent huge pages of at most 2 MiB")
+def test_probe_times_copies_from_pinned_small_pages_as_fast_as_pytorchs_pinned_memory() -> None:
+    """Pageable memory copies slower than pinned memory, so the probe's small-page buffer must be registered."""
+    small_ms, huge_ms, _huge_share = _huge_pages._measure(torch.device("cuda"))  # noqa: SLF001
+
+    assert len(small_ms) == len(huge_ms) == _huge_pages._PROBE_ROUNDS  # noqa: SLF001
+    torch_pinned = torch.ones(_huge_pages._PROBE_BYTES, dtype=torch.uint8, pin_memory=True)  # noqa: SLF001
+    destination = torch.empty_like(torch_pinned, device="cuda")
+    assert statistics.median(small_ms) <= _median_copy_ms(torch_pinned, destination) * COPY_TIME_MARGIN

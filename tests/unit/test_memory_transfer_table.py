@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from flextensor import _huge_pages, host_pinning, memory_transfer_benchmark
+from flextensor import host_pinning, memory_transfer_benchmark
 from flextensor._logging import ensure_diagnostics_visible, get_diagnostics_logger
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.host_pinning import HostPinner, HostPinRegistry
@@ -74,9 +74,6 @@ class TestBenchmarkedSizes:
         assert len({destination.untyped_storage().data_ptr() for destination, _ in copies}) == 1
         assert stats == {s * _MIB: float(s) for s in (8, 4, 2, 1)}
 
-    @pytest.mark.skipif(
-        _huge_pages.THP_HOST.huge_page_bytes() == 0, reason="kernel has no transparent huge page support"
-    )
     @pytest.mark.parametrize("registry_kwarg", ["registry", "block_registry"])
     def test_pinned_source_is_an_offload_block_released_afterwards(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, registry_kwarg: str
@@ -108,7 +105,6 @@ class TestBenchmarkedSizes:
             benchmark_memory_transfers([layer], torch.device("cpu"), host_pinner=pinner)
 
         assert sources
-        assert sources[0] % _huge_pages.THP_HOST.huge_page_bytes() == 0
         assert registered == {}
         assert len(registry) == 0
         named = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Transfer benchmark")]

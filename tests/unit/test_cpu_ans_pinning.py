@@ -18,7 +18,7 @@ import pytest
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from flextensor import _huge_pages, _numa
+from flextensor import _numa
 from flextensor.compression import binding, codec, runtime
 from flextensor.compression.binding import ByteRange
 from flextensor.compression.codec import AnsMetadata, Decoder, EncodedBlock, pinned_allocation_bytes
@@ -115,19 +115,13 @@ def test_raw_policy_admission_charges_page_rounding_and_boundary(size: int) -> N
 
 
 @pytest.mark.parametrize("size", [(2 << 20) - 1, 2 << 20, (2 << 20) + 17])
-@pytest.mark.parametrize("huge_pages", [0, 2 << 20], ids=["no-thp", "thp"])
-def test_payload_uses_raw_allocator_threshold_without_ans_rounding(
-    transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch, size: int, huge_pages: int
-) -> None:
-    monkeypatch.setattr(_huge_pages.THP_HOST, "huge_page_bytes", lambda: huge_pages)
+def test_payload_uses_raw_allocator_threshold_without_ans_rounding(transfer: CpuAnsTransfer, size: int) -> None:
     raw = transfer.controller.host_pinner.allocate(size)
     payload = _payload(transfer, "a", size)
     try:
         for block in (raw, payload):
             assert block.numel() == block.untyped_storage().nbytes() == size
             assert block.data_ptr() % mmap.PAGESIZE == 0
-            if huge_pages and size >= huge_pages:
-                assert block.data_ptr() % huge_pages == 0
             assert transfer._payload_pinner.registry.is_registered(block.data_ptr())
     finally:
         transfer.controller.host_pinner.release_registered(raw)
@@ -174,11 +168,22 @@ def test_copy_failure_owns_final_backing_before_copy(transfer: CpuAnsTransfer, m
     assert not transfer._private_payloads and not transfer._payload_pinner.registry
 
 
+def _hook_after_registration(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    pin_in_place, after = HostPinRegistry.pin_in_place, Mock()
+
+    def pin_then_call(self: HostPinRegistry, tensor: torch.Tensor) -> torch.Tensor:
+        pin_in_place(self, tensor)
+        after()
+        return tensor
+
+    monkeypatch.setattr(HostPinRegistry, "pin_in_place", pin_then_call)
+    return after
+
+
 def test_post_registration_failure_retains_the_unreturned_allocation(
     transfer: CpuAnsTransfer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(_huge_pages.THP_HOST, "huge_page_bytes", lambda: 2 << 20)
-    monkeypatch.setattr(HostPinner, "_stop_huge_pages", Mock(side_effect=RuntimeError("injected backing check")))
+    _hook_after_registration(monkeypatch).side_effect = RuntimeError("injected backing check")
     with pytest.raises(RuntimeError, match="injected backing check") as raised:
         _payload(transfer, "a", (2 << 20) + 17)
     assert transfer._private_payloads["a"] is raised.value._host_allocation_owner
@@ -193,9 +198,7 @@ def test_placed_payload_failure_restores_affinity_and_keeps_retryable_cleanup(
 ) -> None:
     pinner = HostPinner(HostPinRegistry(), device=torch.device("cuda:0"))
     transfer.controller.host_pinner = transfer._payload_pinner = pinner
-    monkeypatch.setattr(_huge_pages.THP_HOST, "huge_page_bytes", lambda: 2 << 20)
-    check = Mock()
-    monkeypatch.setattr(HostPinner, "_stop_huge_pages", check)
+    check = _hook_after_registration(monkeypatch)
     original_mask = fake_numa.mask
     for _cycle in range(2):
         if failure == "register":

@@ -78,12 +78,12 @@ class OffloadConfig(BaseModel):
     - ``"torch"`` — :meth:`torch.Tensor.pin_memory`: copies the tensor into a
       fresh pinned allocation.
 
-    In both modes, host blocks of at least one huge page start on a
-    huge-page boundary, use transparent huge pages and are registered in
-    place, which speeds up host-to-device copies on many hosts, most where
-    the IOMMU translates DMA addresses.
-    Smaller blocks are pinned as described above, and so are all blocks in
-    ``"torch"`` mode on a host without a usable CUDA runtime.
+    In both modes, host blocks are allocated by FlexTensor and registered in
+    place, so they are not rounded up to a power of two. Host blocks of at
+    least one huge page use transparent huge pages where a once-per-process
+    probe finds that host-to-device copies from them run faster. In
+    ``"torch"`` mode on a host without a usable CUDA runtime, blocks are
+    pinned as described above.
 
     Has no effect when ``pinned_memory=False``.
     Can also be set via the ``FT_PINNED_MEMORY_MODE`` env var.

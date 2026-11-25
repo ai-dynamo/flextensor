@@ -347,10 +347,8 @@ controlled by `OffloadConfig.num_blocks` and `min_blocks`.
 
 A pinned CPU memory region that packs offloaded weights for block-based transfer
 modes, so they reach a [memory block](#memory-block) in large contiguous copies.
-In both pinning modes, a host block of one huge page or more starts on a
-huge-page boundary, uses transparent huge pages until faulting them in costs over three times what
-small pages would, and is registered in place with `cudaHostRegister`, which speeds up host-to-device
-copies on some hosts. With SHM, host blocks live in the
+In both pinning modes, a host block is registered in place with `cudaHostRegister`,
+on [huge pages](#huge-pages) where they copy faster. With SHM, host blocks live in the
 shared segment instead. Host blocks land on the
 [GPU-local NUMA node](#gpu-local-numa-node) of the GPU they are copied to,
 unless the process binds its memory or CPUs elsewhere; a shared SHM segment
@@ -379,6 +377,14 @@ Page-locked CPU memory that enables asynchronous, non-blocking CPU-to-GPU
 transfers via DMA (Direct Memory Access). Controlled by
 `OffloadConfig.pinned_memory`; `OffloadConfig.pinned_memory_mode` chooses how
 the memory is pinned.
+
+### Huge Pages
+
+Transparent huge pages of 2 MiB, which [host blocks](#host-block) use instead of
+small pages only where copies from them run faster. The **huge-page probe**
+measures this once per process, for all GPUs: huge pages must copy at least 10%
+faster in the median round and faster in every round. Huge pages also stop once
+getting them costs over three times what small pages would.
 
 ### GPU-Local NUMA Node
 

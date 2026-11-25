@@ -14,6 +14,7 @@
 *[gap trap]: A trap whose module contains no offloadable weights. Gap traps extend the transfer window for neighboring traps.
 *[GPU-local NUMA node]: The host NUMA node nearest a GPU, as its PCI device reports it; never a NUMA node backed by GPU memory.
 *[host block]: A pinned CPU memory region that packs offloaded weights for copying to a memory block.
+*[huge-page probe]: A once-per-process check that uses huge pages only where host-to-device copies from them run faster.
 *[in-place module extension]: Preparing caller modules without copying their structure; getter paths temporarily change their classes while preserving module identity.
 *[include pattern]: A glob-style string in OffloadConfig.include_patterns that selects which modules or parameters to include for offloading.
 *[indirect mode]: Trap implementation that intercepts PyTorch operations via __torch_function__ to replace CPU tensors with GPU copies on the fly. More flexible than direct mode but higher overhead.

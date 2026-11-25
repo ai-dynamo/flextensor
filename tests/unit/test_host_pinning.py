@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import mmap
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -954,8 +954,7 @@ def _thp_fault_fallbacks() -> int:
 _HUGE_PAGE = _huge_pages.THP_HOST.huge_page_bytes()
 _needs_thp = pytest.mark.skipif(_HUGE_PAGE == 0, reason="kernel has no transparent huge page support")
 _needs_small_thp = pytest.mark.skipif(
-    not 0 < _HUGE_PAGE <= 2 << 20 or not hasattr(mmap, "MADV_HUGEPAGE"),
-    reason="needs madvise and transparent huge pages of at most 2 MiB, so copies of a few huge pages stay small",
+    _HUGE_PAGE == 0 or not hasattr(mmap, "MADV_HUGEPAGE"), reason="needs madvise and transparent huge pages"
 )
 
 
@@ -1013,10 +1012,16 @@ def _free_huge_pages() -> int:
     return blocks
 
 
+@pytest.fixture
+def huge_page_probe_found_gain(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_huge_pages, "_use_huge_pages", True)
+
+
 class TestHostPinnerAllocate:
     """Pinned block allocation through :meth:`HostPinner.allocate`."""
 
     @_needs_thp
+    @pytest.mark.usefixtures("huge_page_probe_found_gain")
     def test_host_register_registers_huge_page_aligned_zeroed_block(self, fake_cudart):
         nbytes = 3 * _HUGE_PAGE + 4096 + 7
         pinner = HostPinner(HostPinRegistry())
@@ -1032,9 +1037,8 @@ class TestHostPinnerAllocate:
 
     @_needs_thp
     @pytest.mark.skipif(_thp_mode() == "never", reason="transparent huge pages disabled on this host")
+    @pytest.mark.usefixtures("huge_page_probe_found_gain")
     def test_host_register_block_lands_on_huge_pages(self, fake_cudart):
-        if _HUGE_PAGE > _FAKE_HUGE_PAGE:
-            pytest.skip("huge pages above 2 MiB are never advised")
         if _free_huge_pages() < 4:
             pytest.skip("too few free huge pages on this host")
         fallbacks = _thp_fault_fallbacks()
@@ -1104,7 +1108,7 @@ class TestHostPinnerAllocate:
         assert block.numel() == nbytes and int(block.count_nonzero()) == 0
 
     @_needs_thp
-    def test_torch_mode_registers_huge_page_blocks_and_copies_weights(self, fake_cudart, fake_pinned_allocations):
+    def test_torch_mode_registers_blocks_and_copies_weights(self, fake_cudart, fake_pinned_allocations):
         pinner = make_host_pinner(True, "torch")
 
         block = pinner.allocate(2 * _HUGE_PAGE)
@@ -1112,7 +1116,6 @@ class TestHostPinnerAllocate:
         pinned_weight = pinner.pin(weight)
 
         assert pinner.registry is None  # weights are still pinned by copy, not in place
-        assert block.data_ptr() % _HUGE_PAGE == 0
         assert fake_cudart.register_calls == [(block.data_ptr(), 2 * _HUGE_PAGE, 1), (pinned_weight.data_ptr(), 64, 1)]
         assert pinner.is_pinned(block)
         assert fake_pinned_allocations == []
@@ -1467,7 +1470,7 @@ class _FakeThpHost:
 
 
 @pytest.fixture
-def thp_host(monkeypatch: pytest.MonkeyPatch) -> _FakeThpHost:
+def thp_host(huge_page_probe_found_gain: None, monkeypatch: pytest.MonkeyPatch) -> _FakeThpHost:
     host = _FakeThpHost()
     monkeypatch.setattr(_huge_pages, "THP_HOST", host)
     monkeypatch.setattr(_huge_pages, "_HUGE_PAGE_CHUNK_BYTES", _FAKE_HUGE_PAGE)
@@ -1612,6 +1615,15 @@ class TestHugePageGuard:
             "cost over 3 times the 0.06 s small pages would, so the kernel was compacting fragmented host memory"
         )
 
+    def test_diagnostics_skip_mappings_that_are_not_host_blocks(self, fake_cudart, thp_host, caplog):
+        ensure_diagnostics_visible()
+
+        with caplog.at_level(logging.INFO, logger=get_diagnostics_logger().name):
+            _mapping, view, _reason = _huge_pages.map_block(4 * _FAKE_HUGE_PAGE, report=False)
+
+        assert len(view) == 4 * _FAKE_HUGE_PAGE
+        assert [message for message in caplog.messages if message.startswith("Host block")] == []
+
     def test_diagnostics_off_log_nothing_at_info_and_read_smaps_for_the_first_block_only(
         self, fake_cudart, thp_host, monkeypatch, caplog
     ):
@@ -1627,9 +1639,7 @@ class TestHugePageGuard:
         assert [message for message in caplog.messages if message.startswith("Host block")] == []
         assert scans == [first.data_ptr()]
 
-    @pytest.mark.parametrize("defrag", ["madvise", "defer"])
-    def test_huge_page_faults_run_on_gpu_local_cpus(self, fake_cudart, thp_host, fake_numa, monkeypatch, defrag):
-        thp_host.defrag = defrag
+    def test_huge_page_faults_run_on_gpu_local_cpus(self, fake_cudart, thp_host, fake_numa, monkeypatch):
         masks: list[frozenset[int]] = []
         fault_chunk = _huge_pages._fault_chunk  # noqa: SLF001
 
@@ -1646,7 +1656,6 @@ class TestHugePageGuard:
         assert fake_numa.mask == _ALL_CPUS
 
     def test_whole_block_faults_stay_below_the_parallel_grain(self, fake_cudart, thp_host, monkeypatch):
-        thp_host.defrag = "defer"
         chunk = 64 << 20
         monkeypatch.setattr(_huge_pages, "_HUGE_PAGE_CHUNK_BYTES", chunk)
         nbytes = 2 * chunk + _FAKE_HUGE_PAGE
@@ -1665,33 +1674,7 @@ class TestHugePageGuard:
         assert sum(filled) == nbytes // mmap.PAGESIZE
         assert max(filled) <= chunk // mmap.PAGESIZE < _TORCH_PARALLEL_GRAIN
 
-    @pytest.mark.parametrize("defrag", ["defer", "never"])
-    def test_defrag_without_direct_compaction_advises_whole_block(self, fake_cudart, thp_host, caplog, defrag):
-        thp_host.defrag = defrag
-
-        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
-            block = HostPinner(HostPinRegistry()).allocate(4 * _FAKE_HUGE_PAGE)
-
-        assert _advised_bytes(block, "hg") == 4 * _FAKE_HUGE_PAGE
-        assert _warnings(caplog) == []
-
-    @pytest.mark.parametrize("defrag", ["defer", "never"])
-    def test_defrag_without_direct_compaction_warns_when_faults_fall_back(
-        self, fake_cudart, thp_host, monkeypatch, caplog, defrag
-    ):
-        thp_host.defrag = defrag
-        monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda _start, _end: 0)
-
-        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
-            block = HostPinner(HostPinRegistry()).allocate(4 * _FAKE_HUGE_PAGE)
-
-        assert _advised_bytes(block, "hg") == 4 * _FAKE_HUGE_PAGE
-        [warning] = _warnings(caplog)
-        assert "fell back to small pages" in warning
-
-    @pytest.mark.parametrize("defrag", ["madvise", "defer"])
-    def test_first_block_found_on_huge_pages_does_not_warn(self, fake_cudart, thp_host, monkeypatch, caplog, defrag):
-        thp_host.defrag = defrag
+    def test_first_block_found_on_huge_pages_does_not_warn(self, fake_cudart, thp_host, monkeypatch, caplog):
         monkeypatch.setattr(_huge_pages, "anon_huge_page_bytes", lambda start, end: end - start)
 
         with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
@@ -1741,36 +1724,6 @@ class TestHugePageGuard:
 
         assert len(scans) == 2
 
-    @pytest.mark.parametrize(
-        ("off", "fix"),
-        [("enabled_never", "transparent_hugepage/enabled to 'madvise' or 'always'"), ("process", "PR_SET_THP_DISABLE")],
-    )
-    def test_thp_off_leaves_blocks_unadvised_and_names_the_setting_once(
-        self, fake_cudart, thp_host, monkeypatch, caplog, off, fix
-    ):
-        monkeypatch.setattr(_huge_pages, "_thp_off_warned", False)
-        thp_host.enabled = "never" if off == "enabled_never" else "madvise"
-        thp_host.disabled = off == "process"
-
-        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
-            first = HostPinner(HostPinRegistry()).allocate(4 * _FAKE_HUGE_PAGE)
-            second = make_host_pinner(True, "torch").pin(torch.ones(4 * _FAKE_HUGE_PAGE, dtype=torch.uint8))
-
-        assert _advised_bytes(first, "hg") == _advised_bytes(second, "hg") == 0
-        [warning] = _warnings(caplog)
-        assert fix in warning
-
-    def test_unreadable_defrag_setting_forbids_huge_pages_and_names_the_file(self, fake_cudart, thp_host, caplog):
-        thp_host.defrag = None
-
-        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
-            block = HostPinner(HostPinRegistry()).allocate(4 * _FAKE_HUGE_PAGE)
-
-        assert _advised_bytes(block, "hg") == 0
-        assert _advised_bytes(block, "nh") == 4 * _FAKE_HUGE_PAGE
-        [warning] = _warnings(caplog)
-        assert "transparent_hugepage/defrag" in warning
-
     def test_warns_once_per_pinner(self, fake_cudart, thp_host, monkeypatch, caplog):
         _slow_after(monkeypatch, 0)
         first, second = HostPinner(HostPinRegistry()), HostPinner(HostPinRegistry())
@@ -1782,22 +1735,165 @@ class TestHugePageGuard:
 
         assert len(_warnings(caplog)) == 2
 
-    @pytest.mark.parametrize("enabled", ["madvise", "never"])
-    def test_huge_pages_above_2_mib_keep_block_off_huge_pages_silently(
-        self, fake_cudart, thp_host, monkeypatch, caplog, enabled
+
+_SMALL_PAGE_MS = 128.0  # a 1 GiB probe copy at 8.4 GB/s
+
+
+@dataclass
+class _FakeProbe:
+    huge_ms: list[float]
+    huge_share: float = 1.0
+    error: Exception | None = None
+    timed: list[torch.device] = field(default_factory=list)
+
+    def measure(self, device: torch.device) -> tuple[list[float], list[float], float]:
+        self.timed.append(device)
+        if self.error is not None:
+            raise self.error
+        return [_SMALL_PAGE_MS] * len(self.huge_ms), self.huge_ms, self.huge_share
+
+
+@pytest.fixture
+def probe(thp_host: _FakeThpHost, monkeypatch: pytest.MonkeyPatch) -> _FakeProbe:
+    """Undo conftest's decision so the probe runs, on fake copy times."""
+    monkeypatch.setattr(_huge_pages, "_use_huge_pages", None)
+    fake = _FakeProbe(huge_ms=[_SMALL_PAGE_MS] * 5)
+    monkeypatch.setattr(_huge_pages, "_measure", fake.measure)
+    return fake
+
+
+def _probe_finding(caplog: pytest.LogCaptureFixture) -> str:
+    [finding] = [m for m in caplog.messages if m.startswith("Huge-page probe: ")]
+    return finding
+
+
+def _map_block_and_copy(device: torch.device | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    block = HostPinner(HostPinRegistry(), device=device).allocate(4 * _FAKE_HUGE_PAGE)
+    copy = make_host_pinner(True, "torch").pin(torch.ones(4 * _FAKE_HUGE_PAGE, dtype=torch.uint8))
+    return block, copy
+
+
+@_needs_thp
+class TestHugePageProbe:
+    def test_gain_puts_blocks_and_copies_on_huge_pages(self, fake_cudart, probe, caplog):
+        probe.huge_ms = [_SMALL_PAGE_MS / 1.5] * 5
+        ensure_diagnostics_visible()
+
+        with caplog.at_level(logging.INFO, logger="flextensor"):
+            block, copy = _map_block_and_copy(_GPU)
+
+        assert block.data_ptr() % _FAKE_HUGE_PAGE == 0
+        assert _advised_bytes(block, "hg") == _advised_bytes(copy, "hg") == 4 * _FAKE_HUGE_PAGE
+        assert probe.timed == [_GPU]
+        assert _probe_finding(caplog).startswith(
+            f"Huge-page probe: host memory uses huge pages: copies to {_GPU} ran at 12.58 GB/s from a buffer 100% on "
+            "huge pages and 8.39 GB/s from small pages"
+        )
+
+    @pytest.mark.parametrize(
+        ("huge_ms", "huge_share"),
+        [
+            pytest.param([_SMALL_PAGE_MS] * 5, 1.0, id="no-gain"),
+            pytest.param([_SMALL_PAGE_MS / 1.08] * 5, 1.0, id="gain-within-noise"),
+            pytest.param([_SMALL_PAGE_MS / 1.5] * 4 + [_SMALL_PAGE_MS * 1.01], 1.0, id="one-round-without-gain"),
+        ],
+    )
+    def test_no_gain_beyond_noise_keeps_blocks_and_copies_on_small_pages(
+        self, fake_cudart, probe, caplog, huge_ms, huge_share
     ):
-        monkeypatch.setattr(_huge_pages, "_thp_off_warned", False)
-        pmd_with_64k_base_pages = 512 << 20
-        thp_host.huge_page, thp_host.enabled = pmd_with_64k_base_pages, enabled
+        probe.huge_ms, probe.huge_share = huge_ms, huge_share
 
-        with caplog.at_level(logging.WARNING, logger=_huge_pages.__name__):
-            block = HostPinner(HostPinRegistry()).allocate(pmd_with_64k_base_pages)
+        with caplog.at_level(logging.WARNING, logger="flextensor"):
+            block, copy = _map_block_and_copy(_GPU)
 
-        assert block.data_ptr() % pmd_with_64k_base_pages == 0
-        assert fake_cudart.register_calls == [(block.data_ptr(), pmd_with_64k_base_pages, 1)]
-        assert _advised_bytes(block, "hg") == 0
-        assert _advised_bytes(block, "nh") == pmd_with_64k_base_pages
+        assert _advised_bytes(block, "hg") == _advised_bytes(copy, "hg") == 0
+        assert _advised_bytes(block, "nh") == _advised_bytes(copy, "nh") == 4 * _FAKE_HUGE_PAGE
+        assert int(block.count_nonzero()) == 0
         assert _warnings(caplog) == []
+
+    def test_gain_from_a_partly_fragmented_probe_buffer_still_uses_huge_pages(self, fake_cudart, probe, caplog):
+        probe.huge_ms, probe.huge_share = [_SMALL_PAGE_MS / 1.3] * 5, 0.5
+
+        with caplog.at_level(logging.WARNING, logger="flextensor"):
+            block, copy = _map_block_and_copy(_GPU)
+
+        assert _advised_bytes(block, "hg") == _advised_bytes(copy, "hg") == 4 * _FAKE_HUGE_PAGE
+        assert _warnings(caplog) == []
+
+    def test_no_gain_from_a_fragmented_probe_buffer_keeps_small_pages_and_warns_with_the_fix(
+        self, fake_cudart, probe, caplog
+    ):
+        probe.huge_share = 0.5
+
+        with caplog.at_level(logging.WARNING, logger="flextensor"):
+            block, copy = _map_block_and_copy(_GPU)
+
+        assert _advised_bytes(block, "hg") == _advised_bytes(copy, "hg") == 0
+        [warning] = _warnings(caplog)
+        assert "only 50% of the huge-page probe's buffer got huge pages" in warning
+        assert "compact_memory" in warning
+
+    def test_one_probe_decides_for_every_pinner_and_gpu(self, fake_cudart, probe):
+        probe.huge_ms = [_SMALL_PAGE_MS / 1.5] * 5
+        other_gpu = torch.device("cuda", 1)
+
+        first, _ = _map_block_and_copy(_GPU)
+        second, _ = _map_block_and_copy(other_gpu)
+
+        assert probe.timed == [_GPU]
+        assert _advised_bytes(first, "hg") == _advised_bytes(second, "hg") == 4 * _FAKE_HUGE_PAGE
+
+    def test_mappings_below_a_huge_page_do_not_probe(self, fake_cudart, probe):
+        HostPinner(HostPinRegistry()).allocate(_FAKE_HUGE_PAGE - 1)
+
+        assert probe.timed == []
+        assert _huge_pages._use_huge_pages is None  # noqa: SLF001
+
+    @pytest.mark.parametrize(
+        "error",
+        [RuntimeError("CUDA out of memory"), OSError(12, "Cannot allocate memory")],
+        ids=["cuda-out-of-memory", "mmap-out-of-memory"],
+    )
+    def test_failed_timing_keeps_small_pages_and_names_the_error(self, fake_cudart, probe, caplog, error):
+        probe.error = error
+        ensure_diagnostics_visible()
+
+        with caplog.at_level(logging.INFO, logger="flextensor"):
+            block, _ = _map_block_and_copy(_GPU)
+
+        assert _advised_bytes(block, "hg") == 0
+        assert _probe_finding(caplog) == (
+            f"Huge-page probe: host memory stays on small pages because timing copies failed: {error}"
+        )
+
+    @pytest.mark.parametrize(
+        ("host", "reason"),
+        [
+            pytest.param({"enabled": "never"}, "transparent_hugepage/enabled is 'never'", id="thp-off"),
+            pytest.param({"disabled": True}, "prctl(PR_SET_THP_DISABLE)", id="thp-off-for-process"),
+            pytest.param({"cuda": False}, "without CUDA", id="no-cuda"),
+        ],
+    )
+    def test_host_that_cannot_gain_keeps_small_pages_without_timing_or_warning(
+        self, fake_cudart, probe, thp_host, monkeypatch, caplog, host, reason
+    ):
+        if host.get("cuda") is False:
+            monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        for name, value in host.items():
+            if name != "cuda":
+                setattr(thp_host, name, value)
+        nbytes = max(4 * _FAKE_HUGE_PAGE, thp_host.huge_page)
+        ensure_diagnostics_visible()
+
+        with caplog.at_level(logging.INFO, logger="flextensor"):
+            block = HostPinner(HostPinRegistry(), device=_GPU).allocate(nbytes)
+
+        assert _advised_bytes(block, "hg") == 0
+        assert _advised_bytes(block, "nh") == nbytes
+        assert fake_cudart.register_calls == [(block.data_ptr(), nbytes, 1)]
+        assert probe.timed == []
+        assert _warnings(caplog) == []
+        assert reason in _probe_finding(caplog)
 
 
 class TestMakeHostPinner:
