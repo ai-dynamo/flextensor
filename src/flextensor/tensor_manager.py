@@ -15,7 +15,6 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 from flextensor import _numa
 from flextensor._logging import ensure_diagnostics_visible, get_diagnostics_logger
-from flextensor.allocation_block import AllocationBlock
 from flextensor.benchmark_tensor_mode import BenchmarkReplace, NoOpBenchmark, TensorBenchmarkMode
 from flextensor.collectors import (
     IterativeLayerStatistics,
@@ -44,6 +43,7 @@ from flextensor.layer_statistics_analyzer import (
 )
 from flextensor.loaders import (
     AllocationBlockController,
+    MemoryBlockController,
     PreallocatedBatchTransferTensorLoader,
     PreallocatedBatchTransferTensorLoaderReordered,
     PreallocatedLoader,
@@ -138,7 +138,6 @@ from flextensor.trap_tensor_mode import (
     WarmupTrapDirect,
 )
 from flextensor.types import GPUMemoryUsage
-from flextensor.utils import get_tensor_data, set_tensor_data
 
 _PROFILE_MODES: tuple[str, ...] = get_args(ProfileMode)
 
@@ -1260,10 +1259,7 @@ class TensorManager:
         if not placement.applies:
             return
         loader = self._runtime_preallocated_loader()
-        controller = loader.allocation_controller if loader is not None else None
-        created, attached = (
-            controller.shm_host_ranges() if isinstance(controller, AllocationBlockController) else ([], [])
-        )
+        created, attached = loader.allocation_controller.shm_host_ranges() if loader is not None else ([], [])
         placement.report(self.host_pinner.host_memory_by_node(), created=created, attached=attached)
 
     def _runtime_preallocated_loader(self) -> PreallocatedLoader | None:
@@ -1345,7 +1341,7 @@ class TensorManager:
             self._create_loader(loader_data, prepare_state=False, release_tensor_memory=release_tensor_memory)
             if getattr(self, "cpu_ans_enabled", False):
                 controller = self.tensor_layer_loader.allocation_controller
-                self.tensor_manager_state.ans_block_descriptors = controller.ans_transfer.export()
+                self.tensor_manager_state.ans_block_descriptors = controller.export_block_descriptors()
 
         self._build_first_inference_loader(build)
 
@@ -2296,14 +2292,10 @@ class TensorManager:
         if loader is None:
             return []
 
-        controller = getattr(loader, "allocation_controller", None)
-        if (
-            isinstance(controller, (AllocationBlockController, RawBlockController))
-            and getattr(controller, "ans_transfer", None) is not None
-        ):
+        if isinstance(loader, PreallocatedLoader) and loader.allocation_controller.holds_sole_source:
             # Do not start a new generation after a failed sole-source teardown.
             loader.shutdown()
-            controller.release_gpu_blocks()
+            loader.allocation_controller.release_gpu_blocks()
             return []
 
         problems = []
@@ -2757,88 +2749,23 @@ class TensorManager:
         if self.tensor_layer_loader is not None:
             self.tensor_layer_loader.release_memory()
 
-    def _restore_block_loader_tensor_data(self) -> None:
-        controller = getattr(self.tensor_layer_loader, "allocation_controller", None)
-        if (
-            isinstance(controller, (AllocationBlockController, RawBlockController))
-            and getattr(controller, "ans_transfer", None) is not None
-        ):
-            self._restore_ans_block_loader(controller)
-            return
-        if isinstance(controller, AllocationBlockController):
-            views_by_label = {label: block.views for label, block in controller.block_map_cpu.items()}
-        elif isinstance(controller, RawBlockController):
-            views_by_label = {
-                label: controller.reconstruct_original_shapes(block, controller.block_meta_map[label])
-                for label, block in controller.block_map_cpu.items()
-            }
-        else:
-            return
-
-        for label, views in views_by_label.items():
-            for tensor_id, source_view in zip(controller.label_to_cpu_tensor_id_map[label], views, strict=True):
-                tensor = self.tensors_map[tensor_id]
-                if isinstance(controller, AllocationBlockController) and not controller.shared_ready:
-                    set_tensor_data(tensor, source_view)
-                    continue
-                current_data = get_tensor_data(tensor)
-                current_storage = current_data.untyped_storage()._cdata  # noqa: SLF001
-                loader_storage = (
-                    controller.tensor_id_to_view_map[tensor_id].untyped_storage()._cdata  # noqa: SLF001
-                )
-                if current_storage == loader_storage:
-                    # Regular CPU blocks are ordinary tensor storage. Rebinding
-                    # transfers ownership to the model, so controller teardown
-                    # can drop its references without a second full weight copy.
-                    # SHM blocks are explicitly unmapped by ``block.release()``
-                    # and therefore still need independent storage.
-                    requires_copy = (
-                        controller.block_map_cpu[label].shm_block is not None
-                        if isinstance(controller, AllocationBlockController)
-                        else False
-                    )
-                    restored_data = (
-                        source_view.clone(memory_format=torch.preserve_format) if requires_copy else source_view
-                    )
-                    set_tensor_data(tensor, restored_data)
-
-    def _restore_ans_block_loader(  # noqa: C901 - quiescing, recovery, and rebinding form one source handoff.
-        self, controller: RawBlockController | AllocationBlockController
-    ) -> None:
-        ans = controller.ans_transfer
-        if ans is None:
-            raise RuntimeError("CPU-ANS backing is not available")
-        # Restore only after all output consumers have finished. The decoder uses
-        # the same slots and must not be blocked by this loader's abandoned lease.
-        if self.device_gpu.type == "cuda":
-            torch.cuda.synchronize(self.device_gpu)
+    def _block_controller(self) -> MemoryBlockController | None:
         loader = self._runtime_preallocated_loader()
-        if loader is not None:
-            loader._quiesce_for_source_restore()  # noqa: SLF001 - manager owns the source-restoration boundary.
-        if isinstance(controller, AllocationBlockController) and not controller.shared_ready:
-            # No model binding or ANS source retirement happened before pool allocation.
-            # On a failed deferred bind, the retained construction ledger performs recovery.
-            controller.restore_deferred_sources()
+        return loader.allocation_controller if loader is not None else None
+
+    def _restore_block_loader_tensor_data(self) -> None:
+        controller = self._block_controller()
+        if controller is None:
             return
-        for label in ans.layouts:
-            pending = set()
-            for tid in controller.label_to_cpu_tensor_id_map[label]:
-                current = get_tensor_data(self.tensors_map[tid])
-                loader_view = controller.tensor_id_to_view_map[tid]
-                # Released sources keep an empty placeholder until the model is bound to loader views.
-                released = current.numel() == 0 < loader_view.numel()
-                if released or current.untyped_storage()._cdata == loader_view.untyped_storage()._cdata:  # noqa: SLF001
-                    pending.add(tid)
-            if not pending:
-                continue  # Already restored during a previous, interrupted handoff.
-            views = ans.cpu_views(label)
-            block = controller.block_map_cpu.get(label)
-            shared_raw = isinstance(block, AllocationBlock) and block.shm_block is not None
-            for tid, source in zip(controller.label_to_cpu_tensor_id_map[label], views, strict=True):
-                if tid in pending:
-                    restored = source.clone(memory_format=torch.preserve_format) if shared_raw else source
-                    set_tensor_data(self.tensors_map[tid], restored)
-            del views, source
+        if controller.holds_sole_source:
+            # Restore only after all output consumers have finished. The decoder uses
+            # the same slots and must not be blocked by this loader's abandoned lease.
+            if self.device_gpu.type == "cuda":
+                torch.cuda.synchronize(self.device_gpu)
+            loader = self._runtime_preallocated_loader()
+            if loader is not None:
+                loader._quiesce_for_source_restore()  # noqa: SLF001 - manager owns the source-restoration boundary.
+        controller.restore_tensor_data(self.tensors_map)
 
     def _discard_block_loader_tensor_data(self) -> None:
         """Detach managed tensors from loader-owned storage without copying values.
@@ -2848,23 +2775,9 @@ class TensorManager:
         teardown release its rolling GPU blocks and CPU SHM blocks without
         first cloning every shared weight into private storage.
         """
-        controller = getattr(self.tensor_layer_loader, "allocation_controller", None)
-        if not isinstance(controller, (AllocationBlockController, RawBlockController)):
-            return
-
-        for tensor_id, loader_view in controller.tensor_id_to_view_map.items():
-            tensor = self.tensors_map[tensor_id]
-            current_data = get_tensor_data(tensor)
-            current_storage = current_data.untyped_storage()._cdata  # noqa: SLF001
-            loader_storage = loader_view.untyped_storage()._cdata  # noqa: SLF001
-            if current_storage == loader_storage:
-                discarded_data = torch.empty(0, dtype=current_data.dtype, device=current_data.device)
-                set_tensor_data(tensor, discarded_data)
-
-        if isinstance(controller, AllocationBlockController):
-            # Deferred ANS recovery must not reconstruct an explicitly discarded model.
-            # Cancel it only after every loader-backed tensor has been detached.
-            controller.cancel_construction_recovery()
+        controller = self._block_controller()
+        if controller is not None:
+            controller.discard_tensor_data(self.tensors_map)
 
     def _restore_owned_module_classes(self) -> None:
         """Remove this manager's getters, keeping failed restorations available for retry."""
@@ -3107,22 +3020,17 @@ class TensorManager:
                 refreshed_tensors_map[tensor_id] = replacement
             self.tensors_map = refreshed_tensors_map
 
-    def _bind_deferred_view_model(self, model: Any, controller: AllocationBlockController) -> None:
-        self._prepare_view_model_from_id_to_view_map(model, controller.get_tensor_id_to_view_mapping())
-
     def prepare_view_model(
         self, model: torch.nn.Module | dict[str, object] | ModelDict | None
     ) -> torch.nn.Module | dict[str, object] | ModelDict | None:
         new_model = model
         if self.loader_type in {"allocation_block_transfer", "raw_block_transfer"}:
             block_controller = self.tensor_layer_loader.allocation_controller
-            if isinstance(block_controller, AllocationBlockController) and not block_controller.shared_ready:
-                block_controller.defer_model_binding(
-                    lambda: self._bind_deferred_view_model(new_model, block_controller)
+            block_controller.bind_model(
+                lambda: self._prepare_view_model_from_id_to_view_map(
+                    new_model, block_controller.get_tensor_id_to_view_mapping()
                 )
-            else:
-                tensor_id_to_view_map = block_controller.get_tensor_id_to_view_mapping()
-                self._prepare_view_model_from_id_to_view_map(new_model, tensor_id_to_view_map)
+            )
 
         return new_model
 

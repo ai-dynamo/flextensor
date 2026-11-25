@@ -23,6 +23,7 @@ from flextensor.loaders import (
     PreallocatedBatchTransferTensorLoader,
     PreallocatedBatchTransferTensorLoaderReordered,
     PreallocatedLoader,
+    RawBlockController,
     TensorStrategyLoader,
 )
 from flextensor.state_handler import LoaderInputData
@@ -448,7 +449,9 @@ def test_shutdown_synchronizes_preallocated_loader_once(loader_type) -> None:
     tm = _make_manager(pinned_memory=False)
     loader = loader_type.__new__(loader_type)
     loader._transfer_runtime = SimpleNamespace(close=lambda: events.append("synchronize"))
-    loader.allocation_controller = SimpleNamespace(shutdown=lambda: events.append("shutdown"))
+    loader.allocation_controller = MagicMock(
+        spec=RawBlockController, holds_sole_source=False, shutdown=lambda: events.append("shutdown")
+    )
     tm.tensor_layer_loader = loader
 
     tm.shutdown()
@@ -465,6 +468,7 @@ def test_shutdown_transfer_sync_failure_retains_pins(_fake_cudart_available, loa
 
     loader = loader_type.__new__(loader_type)
     if loader_type is PreallocatedBatchTransferTensorLoader:
+        loader.allocation_controller = MagicMock(spec=RawBlockController, holds_sole_source=False)
         loader._transfer_runtime = MagicMock()
         loader._transfer_runtime.close.side_effect = TransferStreamSynchronizationError("transfer sync failed")
     else:

@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import torch
 
@@ -34,7 +34,14 @@ from flextensor.shm.flexible_shm import FlexibleSharedMemory
 from flextensor.strategy_operations import find_transfers_for_preload
 
 from .collectors import IterativeLayerStatistics, LayerStatistics, TensorStatistics
-from .utils import _DEFAULT_PACKED_TENSOR_ALIGNMENT_BYTES, clear_and_delete_tensor, delete_tensor, is_dense_layout
+from .utils import (
+    _DEFAULT_PACKED_TENSOR_ALIGNMENT_BYTES,
+    clear_and_delete_tensor,
+    delete_tensor,
+    get_tensor_data,
+    is_dense_layout,
+    set_tensor_data,
+)
 
 if TYPE_CHECKING:
     from flextensor.compression.runtime import CpuAnsTransfer
@@ -924,6 +931,108 @@ def _validate_raw_tensor_layout(tensors: Iterable[tuple[str, torch.Tensor]]) -> 
         offset_bytes += tensor.numel() * tensor.element_size()
 
 
+@runtime_checkable
+class MemoryBlockController(Protocol):
+    """Owns a block-transfer loader's host blocks and GPU blocks, and performs tensor data restoration for them."""
+
+    @property
+    def holds_sole_source(self) -> bool:
+        """Whether this controller's backing is the only copy of the source weights (CPU-ANS)."""
+        ...
+
+    def restore_tensor_data(self, tensors: Mapping[int, torch.Tensor]) -> None:
+        """Rebind tensors still backed by this controller to CPU source data that outlives it.
+
+        Rebound tensors keep their values after :meth:`shutdown`. When :attr:`holds_sole_source` is true, call only
+        after every output consumer has finished and the runtime loader has quiesced. Repeating the call after an
+        interrupted restore rebinds only the remaining tensors.
+        """
+        ...
+
+    def discard_tensor_data(self, tensors: Mapping[int, torch.Tensor]) -> None:
+        """Detach tensors backed by this controller without copying their values; the model must be discarded."""
+        ...
+
+    def bind_model(self, bind: Callable[[], None]) -> None:
+        """Run ``bind`` once this controller's GPU views exist: now, or when deferred shared GPU slots bind."""
+        ...
+
+    def export_block_descriptors(self) -> dict[str, dict[str, Any]]:
+        """Describe each host block's encoded payload so another process can attach it; ``{}`` when none is shared."""
+        ...
+
+    def shm_host_ranges(self) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        """Return address ranges of SHM host memory this process created, and of SHM host memory it attached to."""
+        ...
+
+    def get_tensor_id_to_view_mapping(self) -> dict[int, torch.Tensor]: ...
+
+    def get_gpu_memory_bytes(self) -> int: ...
+
+    def shutdown(self) -> None: ...
+
+    def release_gpu_blocks(self) -> None: ...
+
+
+def _restore_packed_sources(
+    tensors: Mapping[int, torch.Tensor],
+    tensor_ids: list[int],
+    sources: list[torch.Tensor],
+    loader_views: Mapping[int, torch.Tensor],
+    *,
+    copy: bool,
+) -> None:
+    """Rebind tensors that still use loader storage to their packed CPU sources."""
+    for tensor_id, source in zip(tensor_ids, sources, strict=True):
+        tensor = tensors[tensor_id]
+        current_storage = get_tensor_data(tensor).untyped_storage()._cdata  # noqa: SLF001
+        if current_storage == loader_views[tensor_id].untyped_storage()._cdata:  # noqa: SLF001
+            # Regular CPU blocks are ordinary tensor storage. Rebinding transfers
+            # ownership to the model, so teardown can drop its references without a
+            # second full weight copy. SHM blocks are explicitly unmapped by
+            # ``block.release()`` and therefore still need independent storage.
+            set_tensor_data(tensor, source.clone(memory_format=torch.preserve_format) if copy else source)
+
+
+def _restore_ans_sources(
+    controller: "RawBlockController | AllocationBlockController", tensors: Mapping[int, torch.Tensor]
+) -> None:
+    """Decode CPU-ANS sources for tensors that still use loader storage or a released placeholder."""
+    ans = controller.ans_transfer
+    if ans is None:
+        raise RuntimeError("CPU-ANS backing is not available")
+    if controller.device_gpu.type == "cuda":
+        torch.cuda.synchronize(controller.device_gpu)
+    for label in ans.layouts:
+        pending = set()
+        for tid in controller.label_to_cpu_tensor_id_map[label]:
+            current = get_tensor_data(tensors[tid])
+            loader_view = controller.tensor_id_to_view_map[tid]
+            # Released sources keep an empty placeholder until the model is bound to loader views.
+            released = current.numel() == 0 < loader_view.numel()
+            if released or current.untyped_storage()._cdata == loader_view.untyped_storage()._cdata:  # noqa: SLF001
+                pending.add(tid)
+        if not pending:
+            continue  # Already restored during a previous, interrupted handoff.
+        views = ans.cpu_views(label)
+        block = controller.block_map_cpu.get(label)
+        shared_raw = isinstance(block, AllocationBlock) and block.shm_block is not None
+        for tid, source in zip(controller.label_to_cpu_tensor_id_map[label], views, strict=True):
+            if tid in pending:
+                restored = source.clone(memory_format=torch.preserve_format) if shared_raw else source
+                set_tensor_data(tensors[tid], restored)
+        del views, source
+
+
+def _discard_loader_sources(tensors: Mapping[int, torch.Tensor], loader_views: Mapping[int, torch.Tensor]) -> None:
+    """Rebind tensors that still use loader storage to empty tensors."""
+    for tensor_id, loader_view in loader_views.items():
+        tensor = tensors[tensor_id]
+        current_data = get_tensor_data(tensor)
+        if current_data.untyped_storage()._cdata == loader_view.untyped_storage()._cdata:  # noqa: SLF001
+            set_tensor_data(tensor, torch.empty(0, dtype=current_data.dtype, device=current_data.device))
+
+
 @instrumentable
 class RawBlockController:
     def __init__(
@@ -1164,6 +1273,33 @@ class RawBlockController:
         self.gpu_block_view_map.clear()
         self.label_to_tensor_views_map.clear()
         self.tensor_id_to_view_map.clear()
+
+    @property
+    def holds_sole_source(self) -> bool:
+        return self.ans_transfer is not None
+
+    def restore_tensor_data(self, tensors: Mapping[int, torch.Tensor]) -> None:
+        if self.ans_transfer is not None:
+            _restore_ans_sources(self, tensors)
+            return
+        for label, block in self.block_map_cpu.items():
+            views = self.reconstruct_original_shapes(block, self.block_meta_map[label])
+            _restore_packed_sources(
+                tensors, self.label_to_cpu_tensor_id_map[label], views, self.tensor_id_to_view_map, copy=False
+            )
+
+    def discard_tensor_data(self, tensors: Mapping[int, torch.Tensor]) -> None:
+        _discard_loader_sources(tensors, self.tensor_id_to_view_map)
+
+    def bind_model(self, bind: Callable[[], None]) -> None:
+        bind()
+
+    def export_block_descriptors(self) -> dict[str, dict[str, Any]]:
+        return self.ans_transfer.export() if self.ans_transfer is not None else {}
+
+    def shm_host_ranges(self) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        # Raw blocks are private host memory registered through ``host_pinner``.
+        return [], []
 
     def release_gpu_blocks(self) -> None:
         """Drop every reference to this controller's GPU block allocations.
@@ -1569,6 +1705,44 @@ class AllocationBlockController:
     def cancel_construction_recovery(self) -> None:
         """Cancel recovery only after every discarded loader-backed tensor is detached."""
         self._construction_rollback.commit()
+
+    @property
+    def holds_sole_source(self) -> bool:
+        return self.ans_transfer is not None
+
+    def restore_tensor_data(self, tensors: Mapping[int, torch.Tensor]) -> None:
+        if self.ans_transfer is not None:
+            if not self.shared_ready:
+                # No model binding or ANS source retirement happened before pool allocation.
+                # On a failed deferred bind, the retained construction ledger performs recovery.
+                self.restore_deferred_sources()
+                return
+            _restore_ans_sources(self, tensors)
+            return
+        for label, block in self.block_map_cpu.items():
+            tensor_ids = self.label_to_cpu_tensor_id_map[label]
+            if not self.shared_ready:
+                for tensor_id, view in zip(tensor_ids, block.views, strict=True):
+                    set_tensor_data(tensors[tensor_id], view)
+                continue
+            _restore_packed_sources(
+                tensors, tensor_ids, block.views, self.tensor_id_to_view_map, copy=block.shm_block is not None
+            )
+
+    def discard_tensor_data(self, tensors: Mapping[int, torch.Tensor]) -> None:
+        _discard_loader_sources(tensors, self.tensor_id_to_view_map)
+        # Deferred ANS recovery must not reconstruct an explicitly discarded model.
+        # Cancel it only after every loader-backed tensor has been detached.
+        self.cancel_construction_recovery()
+
+    def bind_model(self, bind: Callable[[], None]) -> None:
+        if self.shared_ready:
+            bind()
+        else:
+            self.defer_model_binding(bind)
+
+    def export_block_descriptors(self) -> dict[str, dict[str, Any]]:
+        return self.ans_transfer.export() if self.ans_transfer is not None else {}
 
     def abort_construction(self, primary_error: BaseException | None = None) -> None:
         """Restore source tensors and release resources after handoff failure."""

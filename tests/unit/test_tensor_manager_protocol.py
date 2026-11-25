@@ -18,7 +18,7 @@ from flextensor.compression.runtime import CpuAnsTransfer
 from flextensor.core.transfer import TransferStreamSynchronizationError
 from flextensor.helpers import NoOpTensorManager
 from flextensor.host_pinning import HostPinner, HostPinRegistry
-from flextensor.loaders import AllocationBlockController
+from flextensor.loaders import AllocationBlockController, PreallocatedLoader
 from flextensor.offload_manager import TensorManagerProtocol
 from flextensor.piecewise_prefetch_policy import PiecewisePrefetchPolicy
 from flextensor.shared_gpu_blocks import SharedGpuBlocks
@@ -319,6 +319,7 @@ def _block_restore_case() -> tuple[
     controller._owned_blocks = [block]  # noqa: SLF001 - construct focused controller fixture
     manager.tensors_map = {id(parameter): parameter}
     manager.tensor_layer_loader = MagicMock(
+        spec=PreallocatedLoader,
         allocation_controller=controller,
         shutdown=controller.shutdown,
     )
@@ -362,7 +363,9 @@ def test_reoffload_after_shutdown_accepts_disjoint_weights_in_retained_cpu_block
         controller.commit_construction()
         controller.schedule_transfer("layer", non_blocking=False)
         torch.testing.assert_close(model(inputs), expected)
-        manager.tensor_layer_loader = MagicMock(allocation_controller=controller, shutdown=controller.shutdown)
+        manager.tensor_layer_loader = MagicMock(
+            spec=PreallocatedLoader, allocation_controller=controller, shutdown=controller.shutdown
+        )
 
         manager.shutdown()
 
@@ -406,7 +409,9 @@ def test_shutdown_retries_partial_block_release(pool_mode: str, failed_block_kin
             host_pinner=manager.host_pinner,
             shared_gpu_blocks=pool,
         )
-        manager.tensor_layer_loader = MagicMock(allocation_controller=controller, shutdown=controller.shutdown)
+        manager.tensor_layer_loader = MagicMock(
+            spec=PreallocatedLoader, allocation_controller=controller, shutdown=controller.shutdown
+        )
         try:
             if pool is not None and pool.defer_allocation:
                 pool.allocate()
@@ -794,7 +799,9 @@ def _deferred_ans_shutdown_case(
     controller.ans_transfer = MagicMock()
     controller.commit_construction()
     assert controller._construction_rollback._tensor_rollbacks
-    manager.tensor_layer_loader = MagicMock(allocation_controller=controller, shutdown=controller.shutdown)
+    manager.tensor_layer_loader = MagicMock(
+        spec=PreallocatedLoader, allocation_controller=controller, shutdown=controller.shutdown
+    )
     if partial_binding:
 
         def fail_binding() -> None:
@@ -879,7 +886,7 @@ def test_deferred_ans_discard_retains_recovery_until_all_views_detach() -> None:
     rollback = controller._construction_rollback
     with patch.object(rollback, "commit", wraps=rollback.commit) as commit:
         with (
-            patch("flextensor.tensor_manager.set_tensor_data", side_effect=RuntimeError("injected detach failure")),
+            patch("flextensor.loaders.set_tensor_data", side_effect=RuntimeError("injected detach failure")),
             pytest.raises(RuntimeError, match="injected detach failure"),
         ):
             manager.shutdown(preserve_model=False)

@@ -354,6 +354,14 @@ shared segment instead. Host blocks land on the
 unless the process binds its memory or CPUs elsewhere; a shared SHM segment
 lands on the GPU-local NUMA node of the process that creates it.
 
+### Memory-Block Controller
+
+The part of a block-transfer loader that owns its [host blocks](#host-block) and
+[memory blocks](#memory-block), copies host blocks into memory blocks, and
+performs [tensor data restoration](#tensor-data-restoration) for the tensors bound
+to its views. When it holds the only copy of the source weights, as with
+[CPU-ANS](#cpu-ans), restoration decodes them and its release failures stop teardown.
+
 ### CPU-ANS
 
 An optional block retrieval path using nvCOMP's lossless **Asymmetric Numeral

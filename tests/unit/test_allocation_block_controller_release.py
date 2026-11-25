@@ -263,3 +263,48 @@ def test_shutdown_unregisters_cpu_blocks(registering_cudart, mode: str) -> None:
     controller.shutdown()
 
     assert registering_cudart.registered == {}
+
+
+def _bind_to_loader_views(controller: AllocationBlockController, tensors_map: dict[int, torch.Tensor]) -> None:
+    for tensor_id, view in controller.get_tensor_id_to_view_mapping().items():
+        tensors_map[tensor_id].data = view
+
+
+def test_restore_tensor_data_keeps_source_values_after_shutdown() -> None:
+    controller, tensors_map = _build_controller(release_tensor_memory=True)
+    _bind_to_loader_views(controller, tensors_map)
+    loader_storage = tensors_map[1].untyped_storage().data_ptr()
+
+    controller.restore_tensor_data(tensors_map)
+    restored_storage = tensors_map[1].untyped_storage().data_ptr()
+    controller.restore_tensor_data(tensors_map)  # A repeated restore leaves rebound tensors alone.
+    controller.shutdown()
+
+    assert tensors_map[1].untyped_storage().data_ptr() == restored_storage != loader_storage
+    assert torch.equal(tensors_map[1], torch.arange(64, dtype=torch.uint8))
+
+
+def test_discard_tensor_data_detaches_tensors_without_copying() -> None:
+    controller, tensors_map = _build_controller(release_tensor_memory=True)
+    _bind_to_loader_views(controller, tensors_map)
+
+    controller.discard_tensor_data(tensors_map)
+    controller.shutdown()
+
+    assert tensors_map[1].numel() == 0
+    assert tensors_map[1].dtype == torch.uint8
+
+
+def test_bind_model_waits_for_deferred_shared_slots() -> None:
+    pool = SharedGpuBlocks(device="cpu", defer_allocation=True)
+    controller, _tensors_map = _build_controller(release_tensor_memory=False, pool=pool)
+    bound: list[int] = []
+    try:
+        controller.bind_model(lambda: bound.append(len(controller.tensor_id_to_view_map)))
+        assert bound == []
+
+        pool.allocate()
+
+        assert bound == [1]
+    finally:
+        controller.shutdown()

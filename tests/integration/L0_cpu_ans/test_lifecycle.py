@@ -9,7 +9,6 @@ import logging
 import mmap
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -284,12 +283,8 @@ def test_winner_sole_backing_mixed_restore_and_repeated_slots(kind: str, monkeyp
                     )
         for tid, tensor in weights.items():
             tensor.data = controller.tensor_id_to_view_map[tid]
-        manager = TensorManager.__new__(TensorManager)
-        manager.tensor_layer_loader = SimpleNamespace(allocation_controller=controller)
-        manager.tensors_map = weights
-        manager.device_gpu = torch.device("cuda:0")
-        manager._restore_block_loader_tensor_data()
-        manager._restore_block_loader_tensor_data()  # Idempotent; no duplicate reconstruction.
+        controller.restore_tensor_data(weights)
+        controller.restore_tensor_data(weights)  # Idempotent; no duplicate reconstruction.
         for tid, tensor in weights.items():
             assert tensor.device.type == "cpu" and tensor.stride() == expected[tid].stride()
             torch.testing.assert_close(tensor, expected[tid], rtol=0, atol=0)

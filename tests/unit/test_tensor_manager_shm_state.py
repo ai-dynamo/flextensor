@@ -690,15 +690,15 @@ def test_meta_replacement_refreshes_old_id_value_for_block_teardown_restore() ->
     assert model.weight.untyped_storage().data_ptr() == projected_view.untyped_storage().data_ptr()
 
     controller = AllocationBlockController.__new__(AllocationBlockController)
+    controller.ans_transfer = None
     controller.shared_ready = True
     controller.block_map_cpu = {
         "layer": SimpleNamespace(views=[cpu_source_view], shm_block=object()),
     }
     controller.label_to_cpu_tensor_id_map = {"layer": [source_id]}
     controller.tensor_id_to_view_map = {source_id: projected_view}
-    manager.tensor_layer_loader = SimpleNamespace(allocation_controller=controller)
 
-    manager._restore_block_loader_tensor_data()
+    controller.restore_tensor_data(manager.tensors_map)
 
     assert torch.equal(model.weight, cpu_source_view)
     assert model.weight.untyped_storage().data_ptr() != cpu_source_view.untyped_storage().data_ptr()

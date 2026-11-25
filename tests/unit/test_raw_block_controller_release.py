@@ -94,3 +94,41 @@ def test_shutdown_unregisters_cpu_blocks(registering_cudart, mode: str) -> None:
     controller.shutdown()
 
     assert registering_cudart.registered == {}
+
+
+def _bind_to_loader_views(controller: RawBlockController, tensors_map: dict[int, torch.Tensor]) -> None:
+    for tensor_id, view in controller.get_tensor_id_to_view_mapping().items():
+        tensors_map[tensor_id].data = view
+
+
+def test_restore_tensor_data_keeps_source_values_after_shutdown() -> None:
+    controller, tensors_map = _build_controller(release_tensor_memory=True)
+    _bind_to_loader_views(controller, tensors_map)
+    loader_storage = tensors_map[1].untyped_storage().data_ptr()
+
+    controller.restore_tensor_data(tensors_map)
+    restored = tensors_map[1]
+    controller.restore_tensor_data(tensors_map)  # A repeated restore leaves rebound tensors alone.
+    controller.shutdown()
+
+    assert tensors_map[1] is restored
+    assert tensors_map[1].untyped_storage().data_ptr() != loader_storage
+    assert torch.equal(tensors_map[1], torch.arange(64, dtype=torch.uint8))
+
+
+def test_discard_tensor_data_detaches_tensors_without_copying() -> None:
+    controller, tensors_map = _build_controller(release_tensor_memory=True)
+    _bind_to_loader_views(controller, tensors_map)
+
+    controller.discard_tensor_data(tensors_map)
+    controller.shutdown()
+
+    assert tensors_map[1].numel() == 0
+    assert tensors_map[1].dtype == torch.uint8
+
+
+def test_export_block_descriptors_is_empty_without_encoded_payloads() -> None:
+    controller, _tensors_map = _build_controller(release_tensor_memory=False)
+
+    assert controller.export_block_descriptors() == {}
+    controller.shutdown()
