@@ -10,6 +10,8 @@ It is intended for memory-constrained single-GPU experiments where the unmodifie
 
 The single-manager approach is flexible for Cosmos because the pipeline has several independently expensive owners, but they share one execution path and one profile lifecycle. Users can adjust `include_patterns` or `exclude_patterns` in `run_infer.py` to change coverage while keeping one manager name, one state machine, one saved profile, and one cleanup path.
 
+For Cosmos 3 with the stock Diffusers pipeline (no patch, no Dockerfile), see [`examples/cosmos3`](../cosmos3/).
+
 Minimum tested requirements:
 
 - GPU: 32 GB VRAM. This path was validated on an NVIDIA GeForce RTX 5090 with default robot edge frames and a 2-step guarded smoke run.

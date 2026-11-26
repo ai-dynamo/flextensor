@@ -51,7 +51,13 @@ integration tests and examples.
 | Qwen/Qwen2.5-72B-Instruct | Qwen License | Examples |
 | Qwen/Qwen3-VL-32B-Instruct | Apache 2.0 | Examples |
 | Wan-AI/Wan2.2-T2V-A14B-Diffusers | Apache 2.0 | Examples |
-| NVIDIA Cosmos models | NVIDIA Open Model License | Examples |
+| nvidia/Cosmos3-Nano-FP8 | [OpenMDW License Agreement, version 1.1](https://openmdw.ai/license/1-1/) | Examples |
+| nvidia/Cosmos-1.0-Guardrail | NVIDIA Open Model License | Examples |
+| Qwen/Qwen3Guard-Gen-0.6B | Apache 2.0 | Examples |
+| google/siglip-so400m-patch14-384 | Apache 2.0 | Examples |
+| nvidia/Cosmos-Transfer2.5-2B | NVIDIA Open Model License | Examples |
+| nvidia/Cosmos-Reason1-7B | NVIDIA Open Model License | Examples |
+| nvidia/Cosmos-Predict2.5-2B | NVIDIA Open Model License | Examples |
 | Lightricks/LTX-2.3 | [LTX-2 Community License Agreement](https://huggingface.co/Lightricks/LTX-2.3/raw/main/LICENSE) | Examples |
 | Lightricks/LTX-2.3-22b-IC-LoRA-LipDub | [LTX-2 Community License Agreement](https://huggingface.co/Lightricks/LTX-2.3/raw/main/LICENSE) | Examples |
 | oumoumad/LTX-2.3-22b-IC-LoRA-Outpaint | [LTX-2 Community License Agreement](https://huggingface.co/Lightricks/LTX-2.3/raw/main/LICENSE) | Examples |
