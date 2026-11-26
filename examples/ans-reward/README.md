@@ -12,6 +12,11 @@ and generates one token per input.
 
 [model]: https://huggingface.co/nvidia/Llama-3.3-Nemotron-70B-Reward-Principle
 
+**Note:** The results in this README are provided for information only and are not official NVIDIA performance
+results. They were measured on development machines without controlled temperature, power supply or GPU clock
+settings, and performance varies with hardware, configuration, temperature and load. They should not be used for
+performance claims or hardware comparisons.
+
 | FlexTensor on one GPU (TP=1, latency mode) | Outcome in two independent attempts | Estimated GPU memory for the plan | Median time per batch |
 | --- | --- | ---: | ---: |
 | ANS disabled | CUDA OOM at startup both times | 72.16 GiB | — |

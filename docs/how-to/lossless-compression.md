@@ -230,7 +230,9 @@ CPU-ANS can reduce inference latency when computation waits for offloaded weight
 weight retrieval is on the critical path, rather than fully hidden by earlier
 computation. Small-batch language model decoding can be such a workload. Compare
 retrieval time with the computation available to hide each transfer, not only total
-transfer and compute times per forward.
+transfer and compute times per forward. In the
+[VQAScore example](https://github.com/ai-dynamo/flextensor/tree/main/examples/vqascore-qwen3-vl),
+each score is one forward pass that waits for streamed weights on a PCIe Gen4 link.
 
 Calibration measures isolated block retrieval, not a model forward. All blocks
 can pass the gate without improving end-to-end latency. When computation already

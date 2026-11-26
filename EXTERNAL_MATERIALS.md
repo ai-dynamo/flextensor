@@ -49,6 +49,7 @@ integration tests and examples.
 | nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 | NVIDIA Nemotron Open Model License | Integration tests |
 | nvidia/Llama-3.3-Nemotron-70B-Reward-Principle | [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/) (governing terms). The model card also references the [Llama 3.3 Community License Agreement](https://www.llama.com/llama3_3/license/). | Examples |
 | Qwen/Qwen2.5-72B-Instruct | Qwen License | Examples |
+| Qwen/Qwen3-VL-32B-Instruct | Apache 2.0 | Examples |
 | Wan-AI/Wan2.2-T2V-A14B-Diffusers | Apache 2.0 | Examples |
 | NVIDIA Cosmos models | NVIDIA Open Model License | Examples |
 | Lightricks/LTX-2.3 | [LTX-2 Community License Agreement](https://huggingface.co/Lightricks/LTX-2.3/raw/main/LICENSE) | Examples |
