@@ -254,7 +254,10 @@ calibration. With a GPU budget, the codec's worst-case GPU memory is reserved fr
 Shared-memory (SHM) followers reuse the creator's selection rather than calibrating
 again.
 
-Measure repeated, representative end-to-end inference in your deployment.
+Measure repeated, representative end-to-end inference in your deployment. The
+[ESM-2 variant-scan example](https://github.com/ai-dynamo/flextensor/tree/main/examples/esm2-variant-scan)
+shows both cases on one model: CPU-ANS shortens passes that wait for streamed weights
+and lengthens passes whose computation already hides the stream.
 
 ## Choose codec budget enforcement
 

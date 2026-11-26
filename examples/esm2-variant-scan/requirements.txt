@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Install PyTorch with CUDA, and FlexTensor with CPU-ANS (see README.md), first.
+transformers>=4.56

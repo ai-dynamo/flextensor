@@ -21,6 +21,7 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   The [vLLM reward-model example](examples/ans-reward/README.md) compares raw and CPU-ANS offloading in latency mode
   on one A100 80GB.
   The [VQAScore example](examples/vqascore-qwen3-vl/README.md) runs the 67 GB Qwen3-VL-32B-Instruct on a 40 GB GPU.
+  The [ESM-2 variant-scan example](examples/esm2-variant-scan/README.md) runs the 30 GB ESM-2 15B on a 16 GB GPU.
 - Add speculative decoding with a draft model (`mtp`, `eagle`, `eagle3`) to the vLLM worker. The draft model stays on
   the GPU and counts against `FT_MAX_GPU_MEM_FRACTION`. Other draft-model methods, such as `draft_model` and `medusa`,
   stop the server before loading with `does not support speculative decoding method=...`.
