@@ -238,7 +238,10 @@ Calibration measures isolated block retrieval, not a model forward. All blocks
 can pass the gate without improving end-to-end latency. When computation already
 hides weight transfers, as can happen in compute-heavy video diffusion, the main
 benefit may be lower steady-state pinned host memory. GPU decoding also uses
-execution resources and can contend with model computation.
+execution resources and can contend with model computation. The
+[Qwen-Image example](https://github.com/ai-dynamo/flextensor/tree/main/examples/diffusers/cpu-ans)
+compares both modes for image diffusion, where the image size and the PCIe link
+decide which case applies.
 
 If any blocks remain compressed, their payload-size ratio is
 `compressed_bytes / raw_bytes` from the ready log; a ratio of 0.84 means about 16%

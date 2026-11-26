@@ -55,6 +55,7 @@ integration tests and examples.
 | Lightricks/LTX-2.3 | [LTX-2 Community License Agreement](https://huggingface.co/Lightricks/LTX-2.3/raw/main/LICENSE) | Examples |
 | Lightricks/LTX-2.3-22b-IC-LoRA-LipDub | [LTX-2 Community License Agreement](https://huggingface.co/Lightricks/LTX-2.3/raw/main/LICENSE) | Examples |
 | oumoumad/LTX-2.3-22b-IC-LoRA-Outpaint | [LTX-2 Community License Agreement](https://huggingface.co/Lightricks/LTX-2.3/raw/main/LICENSE) | Examples |
+| Qwen/Qwen-Image-2512 | Apache 2.0 | Examples |
 | google/gemma-3-12b-it-qat-q4_0-unquantized | Gemma Terms of Use | Examples |
 | biohub/esm2_t48_15B_UR50D | MIT | Examples |
 
