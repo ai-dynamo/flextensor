@@ -1,0 +1,127 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="910" height="362" viewBox="0 0 910 362" font-family="Helvetica, Arial, sans-serif">
+<rect width="910" height="362" fill="#ffffff"/>
+<text x="455.0" y="22.0" font-size="14" fill="#222" text-anchor="middle" font-weight="bold">With FlexTensor, more KV cache costs much less throughput</text>
+<text x="256.0" y="58.0" font-size="13" fill="#222" text-anchor="middle" font-weight="bold">cold prefill</text>
+<line x1="76" y1="292.0" x2="436" y2="292.0" stroke="#eeeeee"/>
+<text x="68.0" y="296.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">1,320</text>
+<line x1="76" y1="255.3" x2="436" y2="255.3" stroke="#eeeeee"/>
+<text x="68.0" y="259.3" font-size="11" fill="#666" text-anchor="end" font-weight="normal">1,360</text>
+<line x1="76" y1="218.7" x2="436" y2="218.7" stroke="#eeeeee"/>
+<text x="68.0" y="222.7" font-size="11" fill="#666" text-anchor="end" font-weight="normal">1,400</text>
+<line x1="76" y1="182.0" x2="436" y2="182.0" stroke="#eeeeee"/>
+<text x="68.0" y="186.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">1,440</text>
+<line x1="76" y1="145.3" x2="436" y2="145.3" stroke="#eeeeee"/>
+<text x="68.0" y="149.3" font-size="11" fill="#666" text-anchor="end" font-weight="normal">1,480</text>
+<line x1="76" y1="108.7" x2="436" y2="108.7" stroke="#eeeeee"/>
+<text x="68.0" y="112.7" font-size="11" fill="#666" text-anchor="end" font-weight="normal">1,520</text>
+<line x1="76" y1="72.0" x2="436" y2="72.0" stroke="#eeeeee"/>
+<text x="68.0" y="76.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">1,560</text>
+<line x1="76.0" y1="72" x2="76.0" y2="292" stroke="#eeeeee"/>
+<text x="76.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">400K</text>
+<line x1="148.0" y1="72" x2="148.0" y2="292" stroke="#eeeeee"/>
+<text x="148.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">600K</text>
+<line x1="220.0" y1="72" x2="220.0" y2="292" stroke="#eeeeee"/>
+<text x="220.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">800K</text>
+<line x1="292.0" y1="72" x2="292.0" y2="292" stroke="#eeeeee"/>
+<text x="292.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">1,000K</text>
+<line x1="364.0" y1="72" x2="364.0" y2="292" stroke="#eeeeee"/>
+<text x="364.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">1,200K</text>
+<line x1="436.0" y1="72" x2="436.0" y2="292" stroke="#eeeeee"/>
+<text x="436.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">1,400K</text>
+<rect x="76" y="72" width="360" height="220" fill="none" stroke="#bbbbbb"/>
+<text x="256.0" y="326.0" font-size="11" fill="#444" text-anchor="middle" font-weight="normal">KV tokens</text>
+<text x="24.0" y="58.0" font-size="11" fill="#444" text-anchor="start" font-weight="normal">tok/s</text>
+<polyline points="117.2,155.4 183.4,178.3 250.1,191.2 334.3,207.7 384.7,220.5" fill="none" stroke="#4C78A8" stroke-width="1.5" opacity="0.6"/>
+<circle cx="117.2" cy="155.4" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="117.2" y="175.4" font-size="11" fill="#4C78A8" text-anchor="middle" font-weight="bold">g8n6s2</text>
+<circle cx="183.4" cy="178.3" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="183.4" y="198.3" font-size="11" fill="#4C78A8" text-anchor="middle" font-weight="bold">g10n8s2</text>
+<circle cx="250.1" cy="191.2" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="250.1" y="211.2" font-size="11" fill="#4C78A8" text-anchor="middle" font-weight="bold">g13n11s2</text>
+<circle cx="334.3" cy="207.7" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="334.3" y="227.7" font-size="11" fill="#4C78A8" text-anchor="middle" font-weight="bold">g13n12s2</text>
+<circle cx="384.7" cy="220.5" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="384.7" y="240.5" font-size="11" fill="#4C78A8" text-anchor="middle" font-weight="bold">g27n26s2</text>
+<polyline points="129.1,127.0 190.3,115.1 260.5,132.5 340.4,146.2 400.3,149.9" fill="none" stroke="#54A24B" stroke-width="1.5" opacity="0.6"/>
+<rect x="124.1" y="122.0" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="129.1" y="116.0" font-size="11" fill="#54A24B" text-anchor="middle" font-weight="bold">0.5</text>
+<rect x="185.3" y="110.1" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="190.3" y="104.1" font-size="11" fill="#54A24B" text-anchor="middle" font-weight="bold">0.4</text>
+<rect x="255.5" y="127.5" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="260.5" y="121.5" font-size="11" fill="#54A24B" text-anchor="middle" font-weight="bold">0.3</text>
+<rect x="335.4" y="141.2" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="340.4" y="135.2" font-size="11" fill="#54A24B" text-anchor="middle" font-weight="bold">0.2</text>
+<rect x="395.3" y="144.9" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="400.3" y="138.9" font-size="11" fill="#54A24B" text-anchor="middle" font-weight="bold">0.1</text>
+<text x="705.0" y="58.0" font-size="13" fill="#222" text-anchor="middle" font-weight="bold">80K shared prefix</text>
+<line x1="525" y1="292.0" x2="885" y2="292.0" stroke="#eeeeee"/>
+<text x="517.0" y="296.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">13,400</text>
+<line x1="525" y1="264.5" x2="885" y2="264.5" stroke="#eeeeee"/>
+<text x="517.0" y="268.5" font-size="11" fill="#666" text-anchor="end" font-weight="normal">13,600</text>
+<line x1="525" y1="237.0" x2="885" y2="237.0" stroke="#eeeeee"/>
+<text x="517.0" y="241.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">13,800</text>
+<line x1="525" y1="209.5" x2="885" y2="209.5" stroke="#eeeeee"/>
+<text x="517.0" y="213.5" font-size="11" fill="#666" text-anchor="end" font-weight="normal">14,000</text>
+<line x1="525" y1="182.0" x2="885" y2="182.0" stroke="#eeeeee"/>
+<text x="517.0" y="186.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">14,200</text>
+<line x1="525" y1="154.5" x2="885" y2="154.5" stroke="#eeeeee"/>
+<text x="517.0" y="158.5" font-size="11" fill="#666" text-anchor="end" font-weight="normal">14,400</text>
+<line x1="525" y1="127.0" x2="885" y2="127.0" stroke="#eeeeee"/>
+<text x="517.0" y="131.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">14,600</text>
+<line x1="525" y1="99.5" x2="885" y2="99.5" stroke="#eeeeee"/>
+<text x="517.0" y="103.5" font-size="11" fill="#666" text-anchor="end" font-weight="normal">14,800</text>
+<line x1="525" y1="72.0" x2="885" y2="72.0" stroke="#eeeeee"/>
+<text x="517.0" y="76.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">15,000</text>
+<line x1="525.0" y1="72" x2="525.0" y2="292" stroke="#eeeeee"/>
+<text x="525.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">400K</text>
+<line x1="597.0" y1="72" x2="597.0" y2="292" stroke="#eeeeee"/>
+<text x="597.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">600K</text>
+<line x1="669.0" y1="72" x2="669.0" y2="292" stroke="#eeeeee"/>
+<text x="669.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">800K</text>
+<line x1="741.0" y1="72" x2="741.0" y2="292" stroke="#eeeeee"/>
+<text x="741.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">1,000K</text>
+<line x1="813.0" y1="72" x2="813.0" y2="292" stroke="#eeeeee"/>
+<text x="813.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">1,200K</text>
+<line x1="885.0" y1="72" x2="885.0" y2="292" stroke="#eeeeee"/>
+<text x="885.0" y="308.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">1,400K</text>
+<rect x="525" y="72" width="360" height="220" fill="none" stroke="#bbbbbb"/>
+<text x="705.0" y="326.0" font-size="11" fill="#444" text-anchor="middle" font-weight="normal">KV tokens</text>
+<text x="473.0" y="58.0" font-size="11" fill="#444" text-anchor="start" font-weight="normal">tok/s</text>
+<polyline points="566.2,159.6 632.4,179.9 699.1,201.0 783.3,222.2 833.7,243.6" fill="none" stroke="#4C78A8" stroke-width="1.5" opacity="0.6"/>
+<circle cx="566.2" cy="159.6" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="566.2" y="179.6" font-size="11" fill="#4C78A8" text-anchor="middle" font-weight="bold">g8n6s2</text>
+<circle cx="632.4" cy="179.9" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="632.4" y="199.9" font-size="11" fill="#4C78A8" text-anchor="middle" font-weight="bold">g10n8s2</text>
+<circle cx="699.1" cy="201.0" r="11" fill="none" stroke="#F58518" stroke-width="2.5"/>
+<circle cx="699.1" cy="201.0" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="699.1" y="227.0" font-size="11" fill="#4C78A8" text-anchor="middle" font-weight="bold">g13n11s2</text>
+<circle cx="783.3" cy="222.2" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="783.3" y="242.2" font-size="11" fill="#4C78A8" text-anchor="middle" font-weight="bold">g13n12s2</text>
+<circle cx="833.7" cy="243.6" r="11" fill="none" stroke="#EECA3B" stroke-width="2.5"/>
+<circle cx="833.7" cy="243.6" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="833.7" y="269.6" font-size="11" fill="#4C78A8" text-anchor="middle" font-weight="bold">g27n26s2</text>
+<polyline points="578.1,107.5 639.3,100.7 709.5,129.9 789.4,134.0 849.3,142.3" fill="none" stroke="#54A24B" stroke-width="1.5" opacity="0.6"/>
+<rect x="573.1" y="102.5" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="578.1" y="96.5" font-size="11" fill="#54A24B" text-anchor="middle" font-weight="bold">0.5</text>
+<rect x="634.3" y="95.7" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="639.3" y="89.7" font-size="11" fill="#54A24B" text-anchor="middle" font-weight="bold">0.4</text>
+<circle cx="709.5" cy="129.9" r="11" fill="none" stroke="#F58518" stroke-width="2.5"/>
+<rect x="704.5" y="124.9" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="709.5" y="112.9" font-size="11" fill="#54A24B" text-anchor="middle" font-weight="bold">0.3</text>
+<rect x="784.4" y="129.0" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="789.4" y="123.0" font-size="11" fill="#54A24B" text-anchor="middle" font-weight="bold">0.2</text>
+<circle cx="849.3" cy="142.3" r="11" fill="none" stroke="#EECA3B" stroke-width="2.5"/>
+<rect x="844.3" y="137.3" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="849.3" y="125.3" font-size="11" fill="#54A24B" text-anchor="middle" font-weight="bold">0.1</text>
+<rect x="82" y="242" width="232" height="44" fill="#ffffff" opacity="0.9"/>
+<rect x="85.0" y="251.0" width="10" height="10" fill="#54A24B" stroke="#54A24B" stroke-width="2"/>
+<text x="102.0" y="260.0" font-size="12" fill="#222" text-anchor="start" font-weight="normal">FlexTensor with CPU-ANS (fraction)</text>
+<circle cx="90.0" cy="276.0" r="5.5" fill="#4C78A8" stroke="#4C78A8" stroke-width="2"/>
+<text x="102.0" y="280.0" font-size="12" fill="#222" text-anchor="start" font-weight="normal">vLLM native offloader (gGnNsS)</text>
+<rect x="531" y="262" width="250" height="24" fill="#ffffff" opacity="0.9"/>
+<circle cx="539.0" cy="276.0" r="6" fill="none" stroke="#EECA3B" stroke-width="2.5"/><circle cx="553.0" cy="276.0" r="6" fill="none" stroke="#F58518" stroke-width="2.5"/>
+<text x="565.0" y="280.0" font-size="12" fill="#222" text-anchor="start" font-weight="normal">the pairs compared in the next chart</text>
+<text x="455.0" y="352.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">KV tokens and input throughput of each setting, TP4</text>
+</svg>

@@ -42,6 +42,8 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - Add `profile_validator` to `SharedOffloadSession.offload_from_profile` to check the profile each worker will
   restore before its model is built. Return a reason to reject the profile: the session cleans up and raises
   `ProfileMismatchError`.
+- Add a [GLM-5.2 example](examples/vllm-glm5/README.md) that serves `zai-org/GLM-5.2-FP8` with vLLM on four 96 GB
+  PCIe GPUs and compares FlexTensor with CPU-ANS to vLLM's native offloader.
 
 ### Changed
 

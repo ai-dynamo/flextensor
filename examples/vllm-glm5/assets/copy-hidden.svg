@@ -1,0 +1,59 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="910" height="182" viewBox="0 0 910 182" font-family="Helvetica, Arial, sans-serif">
+<rect width="910" height="182" fill="#ffffff"/>
+<clipPath id="plot"><rect x="112" y="0" width="780" height="182"/></clipPath>
+<text x="12.0" y="22.0" font-size="14" fill="#222" text-anchor="start" font-weight="bold">The copy hides under the previous layer&#x27;s compute</text>
+<line x1="112.0" y1="30" x2="112.0" y2="138" stroke="#eeeeee"/>
+<text x="112.0" y="154.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">0 ms</text>
+<line x1="209.5" y1="30" x2="209.5" y2="138" stroke="#eeeeee"/>
+<text x="209.5" y="154.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">50</text>
+<line x1="307.0" y1="30" x2="307.0" y2="138" stroke="#eeeeee"/>
+<text x="307.0" y="154.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">100</text>
+<line x1="404.5" y1="30" x2="404.5" y2="138" stroke="#eeeeee"/>
+<text x="404.5" y="154.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">150</text>
+<line x1="502.0" y1="30" x2="502.0" y2="138" stroke="#eeeeee"/>
+<text x="502.0" y="154.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">200</text>
+<line x1="599.5" y1="30" x2="599.5" y2="138" stroke="#eeeeee"/>
+<text x="599.5" y="154.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">250</text>
+<line x1="697.0" y1="30" x2="697.0" y2="138" stroke="#eeeeee"/>
+<text x="697.0" y="154.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">300</text>
+<line x1="794.5" y1="30" x2="794.5" y2="138" stroke="#eeeeee"/>
+<text x="794.5" y="154.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">350</text>
+<line x1="892.0" y1="30" x2="892.0" y2="138" stroke="#eeeeee"/>
+<text x="892.0" y="154.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">400</text>
+<line x1="112" y1="138" x2="892" y2="138" stroke="#999"/>
+<g clip-path="url(#plot)">
+<rect x="113.5" y="34.0" width="118.3" height="36.0" rx="2" fill="#4C78A8"/>
+<text x="172.6" y="56.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">layer 1</text>
+<rect x="234.8" y="34.0" width="118.3" height="36.0" rx="2" fill="#4C78A8"/>
+<text x="293.9" y="56.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">layer 2</text>
+<rect x="356.0" y="34.0" width="118.3" height="36.0" rx="2" fill="#4C78A8"/>
+<text x="415.2" y="56.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">layer 3</text>
+<rect x="477.3" y="34.0" width="118.3" height="36.0" rx="2" fill="#4C78A8"/>
+<text x="536.4" y="56.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">layer 4</text>
+<rect x="598.6" y="34.0" width="118.3" height="36.0" rx="2" fill="#4C78A8"/>
+<text x="657.7" y="56.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">layer 5</text>
+<rect x="719.9" y="34.0" width="118.3" height="36.0" rx="2" fill="#4C78A8"/>
+<text x="779.0" y="56.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">layer 6</text>
+<rect x="841.1" y="34.0" width="118.3" height="36.0" rx="2" fill="#4C78A8"/>
+<text x="866.6" y="56.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">layer 7</text>
+<rect x="113.5" y="90.0" width="81.9" height="36.0" rx="2" fill="#54A24B"/>
+<text x="154.4" y="112.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">copy 2</text>
+<rect x="234.8" y="90.0" width="81.9" height="36.0" rx="2" fill="#54A24B"/>
+<text x="275.7" y="112.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">copy 3</text>
+<rect x="356.0" y="90.0" width="81.9" height="36.0" rx="2" fill="#54A24B"/>
+<text x="397.0" y="112.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">copy 4</text>
+<rect x="477.3" y="90.0" width="81.9" height="36.0" rx="2" fill="#54A24B"/>
+<text x="518.3" y="112.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">copy 5</text>
+<rect x="598.6" y="90.0" width="81.9" height="36.0" rx="2" fill="#54A24B"/>
+<text x="639.5" y="112.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">copy 6</text>
+<rect x="719.9" y="90.0" width="81.9" height="36.0" rx="2" fill="#54A24B"/>
+<text x="760.8" y="112.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">copy 7</text>
+<rect x="841.1" y="90.0" width="81.9" height="36.0" rx="2" fill="#54A24B"/>
+<text x="866.6" y="112.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">copy 8</text>
+</g>
+<text x="102.0" y="56.0" font-size="12" fill="#333" text-anchor="end" font-weight="normal">compute</text>
+<text x="102.0" y="112.0" font-size="12" fill="#333" text-anchor="end" font-weight="normal">weight copy</text>
+<text x="12.0" y="174.0" font-size="11" fill="#777" text-anchor="start" font-weight="normal">Illustration for one GPU.</text>
+</svg>

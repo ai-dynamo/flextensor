@@ -64,6 +64,7 @@ integration tests and examples.
 | Qwen/Qwen-Image-2512 | Apache 2.0 | Examples |
 | google/gemma-3-12b-it-qat-q4_0-unquantized | Gemma Terms of Use | Examples |
 | biohub/esm2_t48_15B_UR50D | MIT | Examples |
+| zai-org/GLM-5.2-FP8 | MIT | Examples |
 
 ## Notice and Disclaimer
 

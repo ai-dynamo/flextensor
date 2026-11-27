@@ -1,0 +1,32 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="910" height="242" viewBox="0 0 910 242" font-family="Helvetica, Arial, sans-serif">
+<rect width="910" height="242" fill="#ffffff"/>
+<defs><marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#333"/></marker></defs>
+<rect x="76.0" y="26" width="419.3" height="60" fill="#D0D0D0" stroke="#888" stroke-width="0.8"/>
+<text x="66.0" y="61.0" font-size="13" fill="#333" text-anchor="end" font-weight="bold">GPU</text>
+<text x="501.3" y="54.0" font-size="12" fill="#222" text-anchor="start" font-weight="normal">95.1</text>
+<text x="501.3" y="68.0" font-size="12" fill="#222" text-anchor="start" font-weight="normal">GiB</text>
+<rect x="76.0" y="110" width="781.6" height="60" fill="#8C8C8C" stroke="#888" stroke-width="0.8"/>
+<text x="66.0" y="140.0" font-size="13" fill="#333" text-anchor="end" font-weight="bold">model</text>
+<text x="66.0" y="154.0" font-size="11" fill="#555" text-anchor="end" font-weight="normal">TP4 share</text>
+<text x="863.6" y="138.0" font-size="12" fill="#222" text-anchor="start" font-weight="normal">177.2</text>
+<text x="863.6" y="152.0" font-size="12" fill="#222" text-anchor="start" font-weight="normal">GiB</text>
+<line x1="76.0" y1="196" x2="76.0" y2="200" stroke="#999"/>
+<text x="76.0" y="213.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">0 GiB</text>
+<line x1="186.3" y1="196" x2="186.3" y2="200" stroke="#999"/>
+<text x="186.3" y="213.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">25</text>
+<line x1="296.6" y1="196" x2="296.6" y2="200" stroke="#999"/>
+<text x="296.6" y="213.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">50</text>
+<line x1="406.8" y1="196" x2="406.8" y2="200" stroke="#999"/>
+<text x="406.8" y="213.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">75</text>
+<line x1="517.1" y1="196" x2="517.1" y2="200" stroke="#999"/>
+<text x="517.1" y="213.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">100</text>
+<line x1="627.4" y1="196" x2="627.4" y2="200" stroke="#999"/>
+<text x="627.4" y="213.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">125</text>
+<line x1="737.7" y1="196" x2="737.7" y2="200" stroke="#999"/>
+<text x="737.7" y="213.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">150</text>
+<line x1="847.9" y1="196" x2="847.9" y2="200" stroke="#999"/>
+<text x="847.9" y="213.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">175</text>
+<line x1="76" y1="196" x2="870.0" y2="196" stroke="#999"/>
+</svg>

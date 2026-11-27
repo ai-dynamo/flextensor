@@ -1,0 +1,44 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="470" height="326" viewBox="0 0 470 326" font-family="Helvetica, Arial, sans-serif">
+<rect width="470" height="326" fill="#ffffff"/>
+<text x="235.0" y="22.0" font-size="14" fill="#222" text-anchor="middle" font-weight="bold">Fewer requests in flight, even larger gain</text>
+<line x1="76" y1="256.0" x2="436" y2="256.0" stroke="#eeeeee"/>
+<text x="68.0" y="260.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">0%</text>
+<line x1="76" y1="216.0" x2="436" y2="216.0" stroke="#eeeeee"/>
+<text x="68.0" y="220.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">+4%</text>
+<line x1="76" y1="176.0" x2="436" y2="176.0" stroke="#eeeeee"/>
+<text x="68.0" y="180.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">+8%</text>
+<line x1="76" y1="136.0" x2="436" y2="136.0" stroke="#eeeeee"/>
+<text x="68.0" y="140.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">+12%</text>
+<line x1="76" y1="96.0" x2="436" y2="96.0" stroke="#eeeeee"/>
+<text x="68.0" y="100.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">+16%</text>
+<line x1="76" y1="56.0" x2="436" y2="56.0" stroke="#eeeeee"/>
+<text x="68.0" y="60.0" font-size="11" fill="#666" text-anchor="end" font-weight="normal">+20%</text>
+<rect x="94.0" y="103.3" width="40" height="152.7" fill="#8c8c8c"/>
+<text x="114.0" y="95.3" font-size="12" fill="#444" text-anchor="middle" font-weight="bold">+15%</text>
+<rect x="214.0" y="182.2" width="40" height="73.8" fill="#8c8c8c"/>
+<text x="234.0" y="174.2" font-size="12" fill="#444" text-anchor="middle" font-weight="bold">+7.4%</text>
+<rect x="334.0" y="202.4" width="40" height="53.6" fill="#8c8c8c" stroke="#EECA3B" stroke-width="3"/>
+<text x="354.0" y="194.4" font-size="12" fill="#444" text-anchor="middle" font-weight="bold">+5.4%</text>
+<rect x="138.0" y="149.9" width="40" height="106.1" fill="#cfcfcf"/>
+<text x="158.0" y="141.9" font-size="12" fill="#444" text-anchor="middle" font-weight="bold">+11%</text>
+<rect x="258.0" y="203.9" width="40" height="52.1" fill="#cfcfcf"/>
+<text x="278.0" y="195.9" font-size="12" fill="#444" text-anchor="middle" font-weight="bold">+5.2%</text>
+<rect x="378.0" y="219.2" width="40" height="36.8" fill="#cfcfcf" stroke="#F58518" stroke-width="3"/>
+<text x="398.0" y="211.2" font-size="12" fill="#444" text-anchor="middle" font-weight="bold">+3.7%</text>
+<text x="136.0" y="272.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">1</text>
+<text x="256.0" y="272.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">4</text>
+<text x="376.0" y="272.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">16</text>
+<rect x="76" y="56" width="360" height="200" fill="none" stroke="#bbbbbb"/>
+<text x="256.0" y="290.0" font-size="11" fill="#444" text-anchor="middle" font-weight="normal">requests in flight</text>
+<text x="24.0" y="42.0" font-size="11" fill="#444" text-anchor="start" font-weight="normal">input tok/s gain</text>
+<text x="394.0" y="78.0" font-size="12" fill="#222" text-anchor="end" font-weight="normal">FlexTensor 0.1 over native g27n26s2</text>
+<rect x="409" y="68" width="10" height="10" fill="#8c8c8c"/>
+<text x="394.0" y="98.0" font-size="12" fill="#222" text-anchor="end" font-weight="normal">FlexTensor 0.3 over native g13n11s2</text>
+<rect x="409" y="88" width="10" height="10" fill="#cfcfcf"/>
+<text x="394.0" y="118.0" font-size="12" fill="#222" text-anchor="end" font-weight="normal">the pairs circled above</text>
+<rect x="402" y="108" width="10" height="10" fill="#ffffff" stroke="#EECA3B" stroke-width="2.5"/>
+<rect x="416" y="108" width="10" height="10" fill="#ffffff" stroke="#F58518" stroke-width="2.5"/>
+<text x="235.0" y="312.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">FlexTensor with CPU-ANS over vLLM's native offloader, 80K shared prefix, TP4</text>
+</svg>

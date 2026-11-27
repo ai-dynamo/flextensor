@@ -1,0 +1,74 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="910" height="224" viewBox="0 0 910 224" font-family="Helvetica, Arial, sans-serif">
+<rect width="910" height="224" fill="#ffffff"/>
+<clipPath id="plot"><rect x="112" y="0" width="780" height="224"/></clipPath>
+<text x="12.0" y="22.0" font-size="14" fill="#222" text-anchor="start" font-weight="bold">TP4 + CPU-ANS: fewer bytes to copy, a shorter all-reduce</text>
+<line x1="112.0" y1="46" x2="112.0" y2="180" stroke="#eeeeee"/>
+<text x="112.0" y="196.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">0 ms</text>
+<line x1="209.5" y1="46" x2="209.5" y2="180" stroke="#eeeeee"/>
+<text x="209.5" y="196.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">50</text>
+<line x1="307.0" y1="46" x2="307.0" y2="180" stroke="#eeeeee"/>
+<text x="307.0" y="196.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">100</text>
+<line x1="404.5" y1="46" x2="404.5" y2="180" stroke="#eeeeee"/>
+<text x="404.5" y="196.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">150</text>
+<line x1="502.0" y1="46" x2="502.0" y2="180" stroke="#eeeeee"/>
+<text x="502.0" y="196.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">200</text>
+<line x1="599.5" y1="46" x2="599.5" y2="180" stroke="#eeeeee"/>
+<text x="599.5" y="196.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">250</text>
+<line x1="697.0" y1="46" x2="697.0" y2="180" stroke="#eeeeee"/>
+<text x="697.0" y="196.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">300</text>
+<line x1="794.5" y1="46" x2="794.5" y2="180" stroke="#eeeeee"/>
+<text x="794.5" y="196.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">350</text>
+<line x1="892.0" y1="46" x2="892.0" y2="180" stroke="#eeeeee"/>
+<text x="892.0" y="196.0" font-size="11" fill="#666" text-anchor="middle" font-weight="normal">400</text>
+<line x1="112" y1="180" x2="892" y2="180" stroke="#999"/>
+<g clip-path="url(#plot)">
+<text x="276.9" y="44.0" font-size="12" fill="#4C78A8" text-anchor="middle" font-weight="bold">layer 43</text>
+<text x="605.9" y="44.0" font-size="12" fill="#4C78A8" text-anchor="middle" font-weight="bold">layer 44</text>
+<text x="831.0" y="44.0" font-size="12" fill="#4C78A8" text-anchor="middle" font-weight="bold">layer 45</text>
+<rect x="115.0" y="50.0" width="323.9" height="36.0" rx="2" fill="#4C78A8"/>
+<text x="149.8" y="72.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">attention</text>
+<rect x="189.6" y="53.0" width="35.3" height="30.0" rx="2" fill="#A8CBE8"/>
+<text x="207.3" y="65.6" font-size="10" fill="#1F3A56" text-anchor="middle" font-weight="normal">all</text>
+<text x="207.3" y="77.6" font-size="10" fill="#1F3A56" text-anchor="middle" font-weight="normal">reduce</text>
+<text x="249.9" y="72.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">MoE</text>
+<rect x="278.9" y="53.0" width="157.0" height="30.0" rx="2" fill="#A8CBE8"/>
+<text x="357.4" y="66.0" font-size="11" fill="#1F3A56" text-anchor="middle" font-weight="normal">all</text>
+<text x="357.4" y="78.0" font-size="11" fill="#1F3A56" text-anchor="middle" font-weight="normal">reduce</text>
+<rect x="444.9" y="50.0" width="322.1" height="36.0" rx="2" fill="#4C78A8"/>
+<text x="479.4" y="72.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">attention</text>
+<rect x="518.9" y="53.0" width="34.9" height="30.0" rx="2" fill="#A8CBE8"/>
+<text x="536.4" y="65.6" font-size="10" fill="#1F3A56" text-anchor="middle" font-weight="normal">all</text>
+<text x="536.4" y="77.6" font-size="10" fill="#1F3A56" text-anchor="middle" font-weight="normal">reduce</text>
+<text x="578.8" y="72.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">MoE</text>
+<rect x="607.8" y="53.0" width="156.2" height="30.0" rx="2" fill="#A8CBE8"/>
+<text x="685.9" y="66.0" font-size="11" fill="#1F3A56" text-anchor="middle" font-weight="normal">all</text>
+<text x="685.9" y="78.0" font-size="11" fill="#1F3A56" text-anchor="middle" font-weight="normal">reduce</text>
+<rect x="773.0" y="50.0" width="333.0" height="36.0" rx="2" fill="#4C78A8"/>
+<text x="807.6" y="72.3" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">attention</text>
+<rect x="847.2" y="53.0" width="34.9" height="30.0" rx="2" fill="#A8CBE8"/>
+<text x="864.6" y="65.6" font-size="10" fill="#1F3A56" text-anchor="middle" font-weight="normal">all</text>
+<text x="864.6" y="77.6" font-size="10" fill="#1F3A56" text-anchor="middle" font-weight="normal">reduce</text>
+<rect x="273.7" y="118.0" width="35.5" height="36.0" rx="2" fill="#54A24B"/>
+<rect x="312.2" y="118.0" width="33.5" height="36.0" rx="2" fill="#54A24B"/>
+<rect x="348.6" y="118.0" width="41.2" height="36.0" rx="2" fill="#54A24B"/>
+<rect x="392.8" y="118.0" width="23.0" height="36.0" rx="2" fill="#54A24B"/>
+<rect x="602.6" y="118.0" width="36.9" height="36.0" rx="2" fill="#54A24B"/>
+<rect x="642.4" y="118.0" width="37.8" height="36.0" rx="2" fill="#54A24B"/>
+<rect x="683.3" y="118.0" width="40.7" height="36.0" rx="2" fill="#54A24B"/>
+<rect x="726.9" y="118.0" width="17.1" height="36.0" rx="2" fill="#54A24B"/>
+<text x="344.8" y="166.0" font-size="11" fill="#444" text-anchor="middle" font-weight="normal">4 compressed chunks, 1.93 GiB</text>
+<line x1="472.4" y1="97.0" x2="472.4" y2="107.0" stroke="#4C78A8" stroke-width="1.5"/>
+<line x1="472.4" y1="102.0" x2="447.9" y2="102.0" stroke="#4C78A8" stroke-width="1.5"/>
+<polygon points="441.9,102.0 447.9,98.0 447.9,106.0" fill="#4C78A8"/>
+<text x="478.4" y="106.0" font-size="11" fill="#4C78A8" text-anchor="start" font-weight="normal">saved all-reduce time</text>
+<line x1="487.2" y1="131.0" x2="487.2" y2="141.0" stroke="#54A24B" stroke-width="1.5"/>
+<line x1="487.2" y1="136.0" x2="422.6" y2="136.0" stroke="#54A24B" stroke-width="1.5"/>
+<polygon points="416.6,136.0 422.6,132.0 422.6,140.0" fill="#54A24B"/>
+<text x="493.2" y="140.0" font-size="11" fill="#54A24B" text-anchor="start" font-weight="normal">saved copy time</text>
+</g>
+<text x="102.0" y="72.0" font-size="12" fill="#333" text-anchor="end" font-weight="normal">compute</text>
+<text x="102.0" y="140.0" font-size="12" fill="#333" text-anchor="end" font-weight="normal">weight copy</text>
+<text x="12.0" y="216.0" font-size="11" fill="#777" text-anchor="start" font-weight="normal">Based on Nsight Systems on GPU 0: one 32K-token prefill pass, FlexTensor pre-release build</text>
+</svg>
