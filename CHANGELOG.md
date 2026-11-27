@@ -12,12 +12,19 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-16
+
+This release includes breaking changes to pinning, model lifecycle, and vLLM integration and profiles.
+Follow the migration steps in Changed, Removed, and Fixed before upgrading; regenerate saved profiles to use
+the corrected transfer estimates.
+
 ### Added
 
 - Add experimental, opt-in [lossless CPU-ANS](docs/how-to/lossless-compression.md) (`cpu_ans_enabled`,
-  `ans_buffer_bytes`) with nvCOMP `6.0.0.12` and
-  predicted-cost offload planning. Report byte totals and all-raw warnings, hash SHM only, and reuse PyTorch's Triton.
-  `ans_memory_accounting=True` enforces codec budgets (default: warn).
+  `ans_buffer_bytes`) with nvCOMP `6.0.0.12`, predicted-cost planning, byte totals and all-raw warnings.
+  Use PyTorch's Triton and hash only SHM payloads; `ans_memory_accounting=True` enforces codec budgets (default: warn).
+  Release accepted blocks' raw sources during setup; private payloads use huge-page-eligible memory in planning and
+  execution, with one extra compressed host buffer and CPU copy for the active block. SHM backing is unchanged.
   The [vLLM reward-model example](examples/ans-reward/README.md) compares raw and CPU-ANS offloading in latency mode
   on one A100 80GB.
   The [Qwen-Image example](examples/diffusers/cpu-ans/README.md) streams the 41 GB BF16 Qwen-Image-2512 transformer.
@@ -29,16 +36,12 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   the GPU and counts against `FT_MAX_GPU_MEM_FRACTION`. Other draft-model methods, such as `draft_model` and `medusa`,
   stop the server before loading with `does not support speculative decoding method=...`.
 - Add optional shared GPU stage buffers to LTX LipDub and Outpaint profile-backed serving.
-- Add serializable `SharedGpuPoolSpec` configurations that restore process-local GPU pool sharing after a JSON round
-  trip.
-- Add `claim_memory(..., prepare_weights=False)` to defer weight loading to inference traps.
-- Add `SharedGpuBlocks` with deferred allocation, exclusive claims, streaming and bulk full-model residency, profile
-  reuse and CUDA graph replay. A parameter object shared by two managers is rejected before any weights move.
+- Add `SharedGpuBlocks` for process-local GPU-pool sharing, deferred allocation, exclusive claims, streaming/full-model
+  residency, profile reuse and CUDA graph replay; reject parameters shared between managers before moving weights.
+  Use `SharedGpuPoolSpec` for JSON configuration and `claim_memory(..., prepare_weights=False)` to defer trap loading.
 - Add `keep_resident_weights=False` to include eligible first-trap and small weights in the managed block plan.
 - Add full-model prefetch with per-layer waits and an optional fill-stall budget, `max_stall_ms`. The budget must be
   finite and needs valid transfer estimates; use `None` to leave it unset.
-- Add `device=` to `make_host_pinner`, `HostPinner` and `FlexibleSharedMemory` to place pinned memory on that GPU's
-  GPU-local NUMA node, and `HostPinner.host_memory_by_node()` to report where it landed.
 - Add `profile_validator` to `SharedOffloadSession.offload_from_profile` to check the profile each worker will
   restore before its model is built. Return a reason to reject the profile: the session cleans up and raises
   `ProfileMismatchError`.
@@ -53,17 +56,6 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - **Breaking:** With `pinned_memory_mode="torch"`, `HostPinner.pin()` now raises `TypeError: pinned_memory_mode='torch'
   pins strided tensors only` for sparse tensors and subclasses with their own `__torch_dispatch__`. Pin such weights
   with `pin_memory()` before offloading. Quantized tensors, which never pinned, raise it too.
-- With `pinned_memory_mode="torch"` and a usable `cudart`, weights are copied into memory of their own, registered
-  with `cudaHostRegister`, instead of PyTorch's pinned allocator. The copies are rounded up to a page, no longer to a
-  power of two, neighbouring copies can share kernel memory mappings, and they land on the GPU-local NUMA node even
-  where PyTorch would have reused a cached pinned block. Each copy is unregistered when it is freed, not by
-  `release_all()`.
-- Place host blocks, SHM segments and CPU-ANS payloads on the GPU-local NUMA node on hosts with several NUMA nodes.
-  A memory or CPU binding you set still wins, and a warning names remote host memory above 1% of pinned memory.
-  Offload profiles saved on such hosts still load; re-create them to measure the new placement.
-- CPU-ANS now releases each accepted block's raw copy before encoding the next block; state takeover frees sources as
-  their blocks are built. Private payloads use the same huge-page-eligible allocation as raw in planning and execution,
-  with one extra compressed host buffer and CPU copy for the active block during startup. SHM backing is unchanged.
 - **Breaking:** Extend modules in place during `offload()`. Until `release()`, use managed forwards and avoid exact-type
   checks and whole-model pickling. Apply or remove pruning and parametrizations before offload or after release;
   see [the lifecycle contract](docs/explanation/phases.md).
@@ -71,16 +63,21 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   directory with a `spec=<method>-<k>` suffix, such as `tp2-spec=mtp-3/tp1`, and are used only by runs with the same
   method and token count. Regenerate profiles for speculative runs; profiles for runs without speculative decoding are
   unchanged.
+- With `pinned_memory_mode="torch"` and a usable `cudart`, weights are copied into memory of their own, registered
+  with `cudaHostRegister`, instead of PyTorch's pinned allocator. The copies are rounded up to a page, no longer to a
+  power of two, neighbouring copies can share kernel memory mappings, and they land on the GPU-local NUMA node even
+  where PyTorch would have reused a cached pinned block. Each copy is unregistered when it is freed, not by
+  `release_all()`.
+- Place host blocks, SHM segments and CPU-ANS payloads on the GPU-local NUMA node on hosts with several NUMA nodes.
+  Select the GPU with `device=` on `make_host_pinner`, `HostPinner` or `FlexibleSharedMemory`; inspect placement with
+  `HostPinner.host_memory_by_node()`. Explicit CPU/memory bindings win; warn above 1% remote pinned memory.
+  Existing profiles still load; regenerate them to measure the new placement.
 - Drop "v2" from vLLM worker logs and errors, since it is the only worker: for example,
   `FlexTensor vLLM integration v2 state takeover complete` is now `FlexTensor vLLM state takeover complete`. Update
   scripts that match the old text.
-- `save_profile` now raises if the profile directory, or the parent of a directory it creates, cannot be opened or
-  synced, for example without read permission; filesystems without directory sync are skipped. If `profile.json` was
-  already replaced, it raises `ProfileNotDurableError`, an `OSError`: the new profile may not survive a power loss.
 - Host blocks of one huge page or more now use transparent huge pages on hosts where a check of 1 GiB copies, once
   per process and up to a few seconds, finds them faster; there, host-to-device copies ran up to 1.5x faster. On
-  fragmented memory they fall back to small pages with a warning instead of stalling. With a usable CUDA runtime,
-  `pinned_memory_mode="torch"` no longer rounds these blocks to a power of two.
+  fragmented memory they fall back to small pages with a warning instead of stalling.
 - Reduce host time per block transfer when beartype is enabled (the default).
 - Warn that inference runs slower when a GPU memory budget makes weight transfers outlast compute, and link a guide.
   Replaces the `Original scale (...) is insufficient to meet GPU memory target` `UserWarning`.
@@ -104,6 +101,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ### Fixed
 
+- **Breaking:** Fix TP/PP vLLM workers overwriting each other's profiles: each topology and worker shard now has its own
+  profile path, and reuse requires parallel metadata. Regenerate profiles with SHM disabled and profile writes enabled
+  before reuse or SHM startup.
 - Exclude previous CUDA-graph warmups from selected inference profiling windows, so vLLM prefill profiles use
   the requested batches' timings and decode profiles include breakable CUDA graph replays.
 - Fix vLLM state planning to leave the same 1 GiB of GPU memory free as state takeover, which could reject a planned
@@ -132,9 +132,6 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   and no longer hit Torch's default recompile limit.
 - Fix wrong output from the vLLM worker after a start without FlexTensor used the same vLLM cache. After upgrading, the
   first FlexTensor start per cache compiles again; with a non-dict `additional_config`, every FlexTensor start compiles.
-- **Breaking:** Fix TP/PP vLLM workers overwriting each other's profiles: each topology and worker shard now has its own
-  profile path, and reuse requires parallel metadata. Regenerate profiles with SHM disabled and profile writes enabled
-  before reuse or SHM startup.
 - Restore core `flextensor.*` INFO logs in the vLLM worker when SHM is disabled.
 - Fix `TransferTicket ... is still in use` when a layer runs more than once before the next layer, for example when
   a tool runs one offload unit at a time. The next layer's weights are already being loaded, so they are not loaded
@@ -154,17 +151,17 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
   be off by orders of magnitude. Regenerate profiles saved before upgrading to use the corrected times.
 - Drop retained source-weight snapshots after a failed first inference-loader build, so a later compiled replan
   cannot rebuild weights from a stale snapshot.
-- Retry incomplete loader cleanup during `release()` instead of leaking pinned host memory. Report missing release
-  hooks as unreleased resources.
+- Retry incomplete loader cleanup during `release()` and release independent memory pools even if profile teardown
+  fails. Report missing release hooks as unreleased resources; retain pinned storage still in use after transfer
+  synchronization failures. Failed CPU-ANS planning still attempts vLLM shutdown and reports the original error.
 - Report the underlying compiled-replan failure during parameter access and `get_gpu_memory_usage()`, instead of
   an `AttributeError` or "before inference mode is initialized". Include the original exception and traceback in logs.
 - Fix strategy-profile restore failing with `Expected all tensors to be on the same device`
   when weights outside `include_patterns` stay on GPU.
-- Release independent memory pools even if profile teardown fails. Retain pinned storage still in use after transfer
-  synchronization failures. Failed CPU-ANS planning cleanup still attempts vLLM shutdown and reports the original error.
-- Save `profile.json` with plain-file permissions (`0o666` masked by the umask, typically `0o644`) instead of `0o600`,
-  so another user can load it; saving over an existing profile fixes its mode.
-  Sync the profile and its directory entries to disk before the save returns.
+- Fix `save_profile` to write `profile.json` with mode `0o666` masked by the umask (typically `0o644`), not `0o600`,
+  so another user can load it; saving over an existing profile fixes its mode. Sync the file and directory entries
+  before returning, skipping unsupported directory sync. Raise on directory access/sync failures; after replacement,
+  raise `ProfileNotDurableError` (`OSError`) because the new profile may not survive a power loss.
 
 
 ## [0.5.0] — 2026-10-12
@@ -570,7 +567,8 @@ memory snapshot collection during worker lifecycle.
 **Known limitations** — inference only (no training or backward pass); no data parallelism;
 no MoE support; not thread-safe (one thread per manager instance).
 
-[Unreleased]: https://github.com/ai-dynamo/flextensor/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/ai-dynamo/flextensor/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ai-dynamo/flextensor/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/ai-dynamo/flextensor/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ai-dynamo/flextensor/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ai-dynamo/flextensor/compare/v0.2.1...v0.3.0
