@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: Documentation request
+description: Identify a gap or correction in a guide, example, or API reference.
+labels: ["documentation"]
+body:
+  - type: textarea
+    id: request
+    attributes:
+      label: What information is missing or incorrect?
+      description: Describe the task you need help with. Link the relevant page or example if one exists.
+    validations:
+      required: true

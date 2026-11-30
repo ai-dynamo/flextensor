@@ -8,11 +8,14 @@
 Contributions are welcome, and they are much appreciated! Every little
 helps, and we will always give credit.
 
+The [Code of Conduct](CODE_OF_CONDUCT.md) applies to issues, pull requests and reviews.
+
 ## Types of Contributions
 
 ### Report Bugs
 
-Report bugs at [https://github.com/ai-dynamo/flextensor/issues](https://github.com/ai-dynamo/flextensor/issues).
+Report suspected vulnerabilities privately through [NVIDIA Product Security](SECURITY.md).
+For other bugs, select **Bug report** in the [issue chooser](https://github.com/ai-dynamo/flextensor/issues/new/choose).
 
 If you are reporting a bug, include:
 
@@ -46,7 +49,8 @@ through `make docs-build` and versioned deployments through `make docs-deploy`.
 
 ### Submit Feedback
 
-The best way to send feedback is to file an issue at [https://github.com/ai-dynamo/flextensor/issues](https://github.com/ai-dynamo/flextensor/issues).
+Use the [issue chooser](https://github.com/ai-dynamo/flextensor/issues/new/choose) for feature requests,
+documentation requests and usage questions. You can also open a blank issue to share workload results.
 
 If you are proposing a feature:
 
@@ -186,6 +190,18 @@ Before you submit a pull request, check that it meets these guidelines:
 2. If the pull request adds functionality, you should update the docs. Put
    your new functionality into a function with a docstring, and add the
    feature to the list in README.md.
+
+### Pull request review
+
+FlexTensor maintainers triage public issues and decide which changes to merge. A reviewer checks that the change
+addresses the reported problem and reviews the code, documentation and test results. Post validation results in a
+PR comment, including the commands you ran, their results and any relevant checks you skipped. For GPU tests,
+include the GPU model and framework version. For changes to transfers, prefetching, or memory planning, include
+before-and-after throughput or latency and peak GPU memory, or explain which measurements were unavailable.
+
+If a reviewer requests changes, push your update to the same branch and reply in the review thread with the commit
+SHA. If you disagree, explain your reasoning there. The reviewer resolves the thread. Once the change is ready,
+a maintainer coordinates the squash merge. Accepted changes appear on the public `main` branch when it is mirrored.
 
 ## Documentation
 

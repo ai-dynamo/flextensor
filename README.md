@@ -21,9 +21,16 @@ FlexTensor is actively developed at NVIDIA, with changes **upstreamed** from int
 lag work in progress, but community contributions are welcome: bug reports, workload results, documentation
 improvements and pull requests all help shape the project.
 
-[Open an issue](https://github.com/ai-dynamo/flextensor/issues) to share your use case or discuss a proposed
-change and see the [contribution guide](CONTRIBUTING.md)
-to get started.
+See the [contribution guide](CONTRIBUTING.md) for setup and pull request review.
+
+## Support
+
+For help with setup or performance, start with the [troubleshooting guide](docs/how-to/troubleshooting.md).
+Use [GitHub Issues](https://github.com/ai-dynamo/flextensor/issues/new/choose) to ask a usage question,
+report a bug, request a feature or documentation change, or share workload results.
+Maintainers and other users answer questions there as time permits.
+
+Report suspected vulnerabilities privately using the contacts in [SECURITY.md](SECURITY.md).
 
 ## Release Plan
 

@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: Usage question
+description: Ask the community for help using FlexTensor.
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: What would you like help with?
+      description: Describe your workload, what you have tried, and where you got stuck.
+    validations:
+      required: true

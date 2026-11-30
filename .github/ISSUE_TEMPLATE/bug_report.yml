@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: Bug report
+description: Report unexpected FlexTensor behavior.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report suspected vulnerabilities privately through
+        [NVIDIA Product Security](https://github.com/ai-dynamo/flextensor/security/policy).
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: What did you expect FlexTensor to do, and what happened?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest example or command that shows the problem and any relevant error message.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include your OS, GPU model, and FlexTensor, PyTorch, CUDA, and (if applicable) vLLM versions.
+    validations:
+      required: true

@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/ai-dynamo/flextensor/security/policy
+    about: Use the NVIDIA Product Security contacts in our security policy.
+  - name: FlexTensor troubleshooting guide
+    url: https://github.com/ai-dynamo/flextensor/blob/main/docs/how-to/troubleshooting.md
+    about: Find help with memory usage, transfer overhead, and profiling.
