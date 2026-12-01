@@ -982,11 +982,14 @@ def _restore_packed_sources(
     *,
     copy: bool,
 ) -> None:
-    """Rebind tensors that still use loader storage to their packed CPU sources."""
+    """Rebind tensors that still use loader storage or a released placeholder to their packed CPU sources."""
     for tensor_id, source in zip(tensor_ids, sources, strict=True):
         tensor = tensors[tensor_id]
-        current_storage = get_tensor_data(tensor).untyped_storage()._cdata  # noqa: SLF001
-        if current_storage == loader_views[tensor_id].untyped_storage()._cdata:  # noqa: SLF001
+        current = get_tensor_data(tensor)
+        loader_view = loader_views[tensor_id]
+        # Released sources keep an empty placeholder until the model is bound to loader views.
+        released = current.numel() == 0 < loader_view.numel()
+        if released or current.untyped_storage()._cdata == loader_view.untyped_storage()._cdata:  # noqa: SLF001
             # Regular CPU blocks are ordinary tensor storage. Rebinding transfers
             # ownership to the model, so teardown can drop its references without a
             # second full weight copy. SHM blocks are explicitly unmapped by

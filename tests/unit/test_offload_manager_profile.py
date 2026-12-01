@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 import flextensor
 from flextensor import custom_ops
@@ -149,6 +150,51 @@ def _takeover_state_for_model(model: torch.nn.Module, loader_type: str) -> Tenso
         state.label_to_block_id = {"linear": 0}
         state.transfer_to_compute_map = {"linear": "linear"}
     return state
+
+
+class LayeredModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = torch.nn.ModuleList([torch.nn.Linear(10, 10), torch.nn.Linear(10, 10)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+def _layered_takeover_state(model: LayeredModel, loader_type: str) -> TensorManagerState:
+    """One label and one block per layer, so each layer's sources can be freed once its block is packed."""
+    stats_by_label: dict[str, list[TensorStatistics]] = {}
+    for tensor_id, (name, tensor) in enumerate(model.named_parameters()):
+        label = name.rsplit(".", 1)[0]
+        stats_by_label.setdefault(label, []).append(
+            TensorStatistics(
+                tensor_id=tensor_id,
+                name=name,
+                size_bytes=tensor.numel() * tensor.element_size(),
+                load_time_ms=0.0,
+            )
+        )
+    labels = list(stats_by_label)
+    stats = [stat for label in labels for stat in stats_by_label[label]]
+    label_bytes = {label: sum(stat.size_bytes for stat in stats_by_label[label]) for label in labels}
+    return TensorManagerState(
+        loader_type=loader_type,
+        tensor_id_to_name_map={stat.tensor_id: stat.name for stat in stats},
+        allocation_ordered={block_id: [label] for block_id, label in enumerate(labels)},
+        label_to_size_map=label_bytes,
+        block_sizes={block_id: label_bytes[label] for block_id, label in enumerate(labels)},
+        load_strategy=stats_by_label,
+        release_strategy={},
+        label_to_block_id={label: block_id for block_id, label in enumerate(labels)},
+        stats=[LayerStatistics(label=label, tensors=stats_by_label[label], duration=1.0) for label in labels],
+        transfer_to_compute_map={label: label for label in labels},
+        view_tensors_ids=[stat.tensor_id for stat in stats],
+        view_tensors_names=[stat.name for stat in stats],
+        gpu_tensors_names=[],
+        shm_block_name_map=None,
+    )
 
 
 def _takeover_tensor_manager(loader_type: str) -> TensorManager:
@@ -1381,6 +1427,59 @@ class TestOffloadFromState:
         for name, parameter in model.named_parameters():
             torch.testing.assert_close(parameter, values_before[name])
 
+    @pytest.mark.parametrize("loader_type", ["allocation_block_transfer", "raw_block_transfer"])
+    def test_takeover_frees_each_source_once_its_block_is_packed(self, loader_type):
+        first_layer = {"layers.0.weight", "layers.0.bias"}
+        second_layer = {"layers.1.weight", "layers.1.bias"}
+        manager = OffloadManager(f"takeover-frees-sources-{loader_type}")
+        stream_context = MagicMock(__enter__=MagicMock(), __exit__=MagicMock())
+        with (
+            patch("flextensor.state_handler.TensorManagerStateHandler._validate_adopted_placement"),
+            patch("torch.cuda.Stream", return_value=MagicMock()),
+            patch("torch.cuda.stream", return_value=stream_context),
+            patch("torch.cuda.current_stream", return_value=MagicMock()),
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.device_count", return_value=0),
+        ):
+            for _cycle in range(2):
+                model = LayeredModel().eval()
+                values_before = {name: parameter.detach().clone() for name, parameter in model.named_parameters()}
+                tensor_manager = _takeover_tensor_manager(loader_type)
+                tensor_manager.plan_state_adoption = MagicMock(
+                    return_value=StateTransitionPlan(
+                        migrations=(), pinning_groups=(), peak_host_bytes=0, peak_gpu_bytes=0
+                    )
+                )
+                tensor_manager.execute_state_adoption = MagicMock()
+                sources = {
+                    name: StorageWeakRef(parameter.untyped_storage()) for name, parameter in model.named_parameters()
+                }
+                live_sources_per_allocation: list[set[str]] = []
+                allocate = tensor_manager.host_pinner.allocate
+
+                def record_live_sources(
+                    *args, _allocate=allocate, _sources=sources, _live=live_sources_per_allocation, **kwargs
+                ):
+                    _live.append({name for name, storage in _sources.items() if not storage.expired()})
+                    return _allocate(*args, **kwargs)
+
+                tensor_manager.host_pinner.allocate = record_live_sources
+                manager._tensor_manager = tensor_manager
+                manager.offload_from_state(
+                    model,
+                    _layered_takeover_state(model, loader_type),
+                    config=OffloadConfig(include_patterns=["layers.*"], transfer_mode=loader_type, pinned_memory=False),
+                )
+
+                # Host RAM holds at most the loaded model plus one block: the first layer's
+                # sources are gone before the second layer's block is allocated.
+                assert live_sources_per_allocation[:2] == [first_layer | second_layer, second_layer]
+                assert all(storage.expired() for storage in sources.values())
+
+                manager.release()
+                for name, parameter in model.named_parameters():
+                    torch.testing.assert_close(parameter, values_before[name])
+
     @pytest.mark.parametrize("failure_stage", ["plan", "migration"])
     def test_pre_setup_failure_closes_inactive_manager_without_rollback(self, failure_stage):
         model = SimpleModel()
@@ -1520,7 +1619,8 @@ class TestOffloadFromState:
                 assert loader.cpu_to_gpu_map == {}
         for name, tensor in model.named_parameters():
             torch.testing.assert_close(tensor, values_before[name])
-            assert tensor.data_ptr() == data_ptrs_before[name]
+            if loader_type == "strategy":
+                assert tensor.data_ptr() == data_ptrs_before[name]
 
 
 class TestOffloadFromProfile:

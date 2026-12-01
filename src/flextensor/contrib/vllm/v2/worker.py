@@ -6,6 +6,7 @@
 import atexit
 import importlib.metadata
 from collections.abc import Callable
+from functools import partial
 from multiprocessing import get_start_method
 from typing import Any, Protocol, runtime_checkable
 
@@ -375,7 +376,8 @@ class FlexTensorOffloadWorker(Worker):
                     )
             self._activate_runtime(raw_model, proxy)
             self.model_runner.model_memory_usage += takeover_memory.consumed_memory
-            atexit.register(flextensor.release)
+            # The worker discards its model; restoring it would rebuild every offloaded weight in host RAM.
+            atexit.register(partial(flextensor.release, preserve_model=False))
             self._flextensor_previous_offloader = previous
             self._flextensor_bootstrap_offloader = bootstrap_offloader
             self._flextensor_timing_batch = timing_batch
@@ -645,7 +647,7 @@ class FlexTensorOffloadWorker(Worker):
                     if shared_session is not None:
                         shared_session.close(preserve_models=False)
                 else:
-                    flextensor.release()
+                    flextensor.release(preserve_model=False)
             except BaseException as error:
                 primary_error = _record_shutdown_error(primary_error, error, "closing the FlexTensor runtime")
             else:

@@ -12,6 +12,12 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix two host-RAM copies of every offloaded weight: during `offload_from_state` with raw blocks, which kept every
+  source until setup finished and now frees each one as its block is packed, and during vLLM worker shutdown, which no
+  longer rebuilds the weights of the discarded model. A failed setup still restores the source weights.
+
 ## [0.6.0] — 2026-12-16
 
 This release includes breaking changes to pinning, model lifecycle, and vLLM integration and profiles.

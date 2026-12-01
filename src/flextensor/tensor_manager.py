@@ -1469,7 +1469,7 @@ class TensorManager:
             label_to_block_id,
             host_pinner=self.host_pinner,
             release_tensor_memory=release_tensor_memory,
-            retain_rollback=getattr(self, "cpu_ans_enabled", False),
+            retain_rollback=True,
         )
 
         try:
@@ -1500,9 +1500,9 @@ class TensorManager:
                     shm_block_name_map=None,
                 )
         except BaseException as primary_error:
-            if getattr(self, "cpu_ans_enabled", False):
+            if getattr(getattr(self, "tensor_layer_loader", None), "allocation_controller", None) is block_controller:
                 self.tensor_layer_loader = None
-                block_controller.abort_construction(primary_error)
+            block_controller.abort_construction(primary_error)
             raise
         block_controller.commit_construction()
 
@@ -2503,24 +2503,29 @@ class TensorManager:
         )
 
     def _rebuilds_sources_from_blocks(self) -> bool:
-        # CPU-ANS block construction records a rollback and frees each source once its block is packed.
+        # Block construction records a rollback and frees each source once its block is packed.
+        # A non-destructive first loader keeps raw sources for a compiled re-plan.
         return (
-            bool(getattr(self, "cpu_ans_enabled", False))
-            and self.loader_type in BLOCK_TRANSFER_MODES
+            self.loader_type in BLOCK_TRANSFER_MODES
             and not (self.use_shm and self.load_from_shm)
+            and (
+                bool(getattr(self, "cpu_ans_enabled", False))
+                or not getattr(self, "_first_loader_non_destructive", False)
+            )
         )
 
-    def block_rebuilt_tensors(self) -> set[int]:
-        """Return ``id()`` of adopted tensors that a failed takeover rebuilds from loader blocks.
+    def block_rebuilt_tensors(self, model: torch.nn.Module, state: TensorManagerState) -> set[int]:
+        """Return ``id()`` of ``model`` parameters that a failed takeover rebuilds from loader blocks.
 
-        Call after :meth:`restore_adopted_state`. Callers need not retain these
-        tensors' sources: construction rollback restores them before the loader
-        commits, and :meth:`shutdown` restores them afterwards.
+        Call before :meth:`restore_adopted_state`. Callers must not retain these
+        parameters' sources, or construction cannot free each one as its block is
+        packed: construction rollback restores them before the loader commits, and
+        :meth:`shutdown` restores them afterwards.
         """
-        state = self.tensor_manager_state
-        if state is None or not self._rebuilds_sources_from_blocks():
+        if not self._rebuilds_sources_from_blocks():
             return set()
-        return {id(self.tensors_map[stat.tensor_id]) for stats in state.load_strategy.values() for stat in stats}
+        names = {stat.name for stats in state.load_strategy.values() for stat in stats}
+        return {id(parameter) for name, parameter in model.named_parameters(remove_duplicate=False) if name in names}
 
     def execute_state_adoption(self, model: torch.nn.Module, plan: StateTransitionPlan) -> None:
         """Execute a plan returned by :meth:`plan_state_adoption`.

@@ -277,7 +277,7 @@ class TensorManagerProtocol(Protocol):
     def plan_state_adoption(self, model: nn.Module, state: TensorManagerState) -> StateTransitionPlan: ...
     def execute_state_adoption(self, model: nn.Module, plan: StateTransitionPlan) -> None: ...
     def restore_adopted_state(self, model: nn.Module, state: TensorManagerState) -> None: ...
-    def block_rebuilt_tensors(self) -> set[int]: ...
+    def block_rebuilt_tensors(self, model: nn.Module, state: TensorManagerState) -> set[int]: ...
     def prepare_infer_load_mode(self) -> None: ...
     def prepare_final_model(self, model: nn.Module, *, in_place: bool = False) -> nn.Module: ...
     def export_state(self) -> TensorManagerState: ...
@@ -2046,17 +2046,17 @@ class OffloadManager:
             raise
 
         # Loaders may replace or empty Parameter.data while taking ownership.
-        # Retain the bounded post-migration homes until setup commits.
+        # Retain the bounded post-migration homes until setup commits, except
+        # block-rebuilt sources, which construction frees block by block.
         migrated_parameter_data: list[tuple[nn.Parameter, torch.Tensor]] = []
         try:
+            rebuilt = self._tensor_manager.block_rebuilt_tensors(model, state)
             self._tensor_manager.execute_state_adoption(model, plan)
             self._state_takeover_active = True
             for parameter in model.parameters():
-                migrated_parameter_data.append((parameter, get_tensor_data(parameter)))
+                if id(parameter) not in rebuilt:
+                    migrated_parameter_data.append((parameter, get_tensor_data(parameter)))
             self._tensor_manager.restore_adopted_state(model, state)
-            # Block-rebuilt sources are freed block by block during construction instead.
-            rebuilt = self._tensor_manager.block_rebuilt_tensors()
-            migrated_parameter_data[:] = [item for item in migrated_parameter_data if id(item[0]) not in rebuilt]
             self._tensor_manager.prepare_infer_load_mode()
 
             self._model = model

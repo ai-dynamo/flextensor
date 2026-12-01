@@ -9,7 +9,7 @@ import sys
 from contextlib import contextmanager
 from io import StringIO
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
 import pytest
@@ -25,6 +25,9 @@ from flextensor.contrib.vllm.v2.profile_identity import resolve_profile_identity
 from flextensor.shared_offload import SharedOffloadSession
 
 from ._v2_worker_test_utils import _install_bootstrap_fakes, _worker
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_worker_import_routes_core_info_to_vllm_without_shm(request, monkeypatch) -> None:
@@ -431,17 +434,24 @@ def test_load_model_constructs_once_and_adopts_state_before_return(worker_module
         events.append("publish-proxy")
         model_runner.model = actual_proxy
 
+    releases: list[dict[str, bool]] = []
+    exit_callbacks: list[Callable[[], None]] = []
     monkeypatch.setattr(
         worker_module,
         "flextensor",
-        SimpleNamespace(release=lambda: events.append("release-flextensor")),
+        SimpleNamespace(release=lambda **kwargs: releases.append(kwargs)),
         raising=False,
     )
     monkeypatch.setattr(worker_module, "__version__", "test-version")
     monkeypatch.setattr(worker_module, "_publish_model_to_runner", publish, raising=False)
-    monkeypatch.setattr(worker_module, "atexit", SimpleNamespace(register=lambda _callback: None), raising=False)
+    monkeypatch.setattr(worker_module, "atexit", SimpleNamespace(register=exit_callbacks.append), raising=False)
 
     worker.load_model()
+
+    assert releases == []
+    [exit_callback] = exit_callbacks
+    exit_callback()
+    assert releases == [{"preserve_model": False}]
 
     assert events == [
         "get-previous-offloader",
@@ -569,7 +579,7 @@ def test_load_model_joins_offloader_before_breakable_capture_ends(
         "atexit",
         SimpleNamespace(register=lambda _callback: None, unregister=lambda _callback: None),
     )
-    monkeypatch.setattr(worker_module.flextensor, "release", lambda: None)
+    monkeypatch.setattr(worker_module.flextensor, "release", lambda **_kwargs: None)
 
     if shm_role is not None:
         _configure_local_dp_worker(worker)
@@ -1170,11 +1180,16 @@ def test_shutdown_restores_previous_singleton_before_release_and_vllm_shutdown(w
             ),
         ),
     )
-    monkeypatch.setattr(worker_module.flextensor, "release", lambda: events.append("release-flextensor"))
+    monkeypatch.setattr(
+        worker_module.flextensor,
+        "release",
+        lambda *, preserve_model: events.append(f"release-flextensor preserve_model={preserve_model}"),
+    )
 
     worker.shutdown()
 
-    assert events == ["restore-previous-offloader", "release-flextensor", "vllm-shutdown"]
+    # The worker discards its model, so shutdown must not rebuild the offloaded weights in host RAM.
+    assert events == ["restore-previous-offloader", "release-flextensor preserve_model=False", "vllm-shutdown"]
 
 
 def test_shutdown_keeps_previous_offloader_for_retry_when_release_fails(worker_module, monkeypatch):
@@ -1196,7 +1211,8 @@ def test_shutdown_keeps_previous_offloader_for_retry_when_release_fails(worker_m
     )
     release_attempts = 0
 
-    def release():
+    def release(*, preserve_model):
+        assert preserve_model is False
         nonlocal release_attempts
         release_attempts += 1
         events.append("release-flextensor")

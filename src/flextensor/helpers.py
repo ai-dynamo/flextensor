@@ -351,7 +351,7 @@ class NoOpTensorManager:
     def restore_adopted_state(self, model: Any, _state: Any) -> None:
         self.model = model
 
-    def block_rebuilt_tensors(self) -> set[int]:
+    def block_rebuilt_tensors(self, _model: Any, _state: Any) -> set[int]:
         return set()
 
     def export_state(self) -> TensorManagerState:
