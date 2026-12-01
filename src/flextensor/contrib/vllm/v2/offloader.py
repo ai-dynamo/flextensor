@@ -140,13 +140,15 @@ def _stage_parameter_storage_on_cpu(
 
     staged = torch.empty(0, dtype=parameter.dtype, device="cpu")
     try:
+        if created:
+            # One copy of the whole source storage: later stages only rebind, so they never overwrite loaded weights.
+            cpu_storage.copy_(source_storage)
         staged.set_(
             cpu_storage,
             parameter.storage_offset(),
             parameter.size(),
             parameter.stride(),
         )
-        staged.copy_(parameter.detach())
         parameter.data = staged
     except (RuntimeError, TypeError, ValueError) as exc:
         if created:
@@ -161,7 +163,6 @@ def _move_storage_alias_to_cpu(tensor: torch.Tensor, cpu_storage: torch.UntypedS
     staged = torch.empty(0, dtype=tensor.dtype, device="cpu")
     try:
         staged.set_(cpu_storage, tensor.storage_offset(), tensor.size(), tensor.stride())
-        staged.copy_(tensor.detach())
         tensor.data = staged
     except (RuntimeError, TypeError, ValueError) as exc:
         raise VllmFlexTensorV2Error(
@@ -231,6 +232,24 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         self._staged_storage_sources[storage_key] = ref(source_storage)
         self._staged_parameter_ids.add(parameter_id)
 
+    def _stage_reachable_aliases_on_cpu(
+        self,
+        aliases_by_storage: dict[StageStorageKey, list[torch.Tensor]],
+    ) -> None:
+        for storage_key, aliases in aliases_by_storage.items():
+            source_ref = self._staged_storage_sources.get(storage_key)
+            staged_ref = self._staged_storages.get(storage_key)
+            source_storage = source_ref() if source_ref is not None else None
+            cpu_storage = staged_ref() if staged_ref is not None else None
+            if source_storage is None or cpu_storage is None:
+                continue
+            for alias in aliases:
+                if alias.untyped_storage() is not source_storage:
+                    continue
+                _move_storage_alias_to_cpu(alias, cpu_storage)
+                if isinstance(alias, nn.Parameter):
+                    self._staged_parameter_ids.add(id(alias))
+
     def _stage_concrete_parameters_on_cpu(self, module: nn.Module) -> None:
         parameters = [
             parameter
@@ -240,6 +259,7 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         parameter_storage_keys = {
             _stage_storage_key(parameter) for parameter in parameters if id(parameter) not in self._staged_parameter_ids
         }
+        candidate_alias_keys = parameter_storage_keys | set(self._staged_storage_sources)
         new_storage_keys = set()
         for parameter in parameters:
             storage_key = _stage_storage_key(parameter)
@@ -258,19 +278,12 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
             raise VllmFlexTensorV2Error(
                 f"bootstrap staging exceeds current host budget: required={required_bytes} available={available_bytes}"
             )
-        aliases_by_storage = _storage_aliases_by_key(module, parameter_storage_keys)
+        aliases_by_storage = _storage_aliases_by_key(module, candidate_alias_keys)
         for parameter in parameters:
             if id(parameter) in self._staged_parameter_ids:
                 continue
-            storage_key = _stage_storage_key(parameter)
             self._stage_parameter_on_cpu(parameter)
-            cpu_storage = parameter.untyped_storage()
-            for alias in aliases_by_storage.get(storage_key, ()):
-                if alias is parameter:
-                    continue
-                _move_storage_alias_to_cpu(alias, cpu_storage)
-                if isinstance(alias, nn.Parameter):
-                    self._staged_parameter_ids.add(id(alias))
+        self._stage_reachable_aliases_on_cpu(aliases_by_storage)
 
     def _install_supported_deferred_callbacks(
         self,

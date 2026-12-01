@@ -25,6 +25,7 @@ from flextensor.state_handler import TensorManagerState
 from ._v2_test_utils import (
     _meta_online_quant_unit,
     _module_with_tensor,
+    _OnlineQuantMethod,
     _RecordingOffloadManager,
     _set_available_memory,
 )
@@ -127,6 +128,91 @@ def test_bootstrap_stages_shared_parameter_once(bootstrap_module, monkeypatch) -
     assert offloader.wrap_modules(iter([first, second])) == [first, second]
 
     assert staged == [id(shared)]
+
+
+def test_bootstrap_preserves_buffer_alias_reached_from_later_unit(bootstrap_module) -> None:
+    backing = torch.arange(4, dtype=torch.float32)
+    first = nn.Module()
+    first.weight = nn.Parameter(backing)
+    second = nn.Module()
+    second.register_buffer("weight_view", backing.view(2, 2), persistent=False)
+    offloader = bootstrap_module.VllmBootstrapOffloader()
+
+    offloader.wrap_modules(iter([first, second]))
+
+    assert first.weight.untyped_storage()._cdata == second.weight_view.untyped_storage()._cdata
+    first.weight.data.add_(1)
+    torch.testing.assert_close(second.weight_view, (torch.arange(4, dtype=torch.float32) + 1).view(2, 2))
+
+
+def test_bootstrap_later_pass_keeps_loaded_weight_shared_with_view(bootstrap_module) -> None:
+    backing = torch.arange(4, dtype=torch.float32)
+    first = nn.Module()
+    first.weight = nn.Parameter(backing)
+    offloader = bootstrap_module.VllmBootstrapOffloader()
+    offloader.wrap_modules(iter([first]))
+    first.weight.data.fill_(7)
+    second = nn.Module()
+    second.register_buffer("weight_view", backing.view(2, 2), persistent=False)
+
+    offloader.wrap_modules(iter([second]))
+
+    torch.testing.assert_close(first.weight, torch.full((4,), 7.0))
+    assert second.weight_view.untyped_storage()._cdata == first.weight.untyped_storage()._cdata
+    torch.testing.assert_close(second.weight_view, torch.full((2, 2), 7.0))
+
+
+def test_bootstrap_later_pass_keeps_loaded_weight_shared_with_parameter_view(bootstrap_module) -> None:
+    backing = torch.arange(4, dtype=torch.float32)
+    first = nn.Module()
+    first.weight = nn.Parameter(backing)
+    offloader = bootstrap_module.VllmBootstrapOffloader()
+    offloader.wrap_modules(iter([first]))
+    first.weight.data.fill_(7)
+    second = nn.Module()
+    second.weight = nn.Parameter(backing.view(2, 2))
+
+    offloader.wrap_modules(iter([second]))
+
+    torch.testing.assert_close(first.weight, torch.full((4,), 7.0))
+    torch.testing.assert_close(second.weight, torch.full((2, 2), 7.0))
+
+
+def test_online_quantization_placement_keeps_loaded_weight_of_earlier_unit(bootstrap_module) -> None:
+    backing = torch.arange(4, dtype=torch.float32)
+    quantized = nn.Module()
+    with torch.device("meta"):
+        quantized.projection = _module_with_tensor("weight", shape=(2,))
+    quantized.projection.quant_method = _OnlineQuantMethod()
+    quantized.register_buffer("weight_view", backing.view(2, 2), persistent=False)
+    first = nn.Module()
+    first.weight = nn.Parameter(backing)
+    offloader = bootstrap_module.VllmBootstrapOffloader()
+    offloader.wrap_modules(iter([quantized, first]))
+    first.weight.data.fill_(7)
+
+    quantized.projection.quant_method.process_weights_after_loading(quantized.projection)
+
+    torch.testing.assert_close(first.weight, torch.full((4,), 7.0))
+    torch.testing.assert_close(quantized.weight_view, torch.full((2, 2), 7.0))
+
+
+def test_bootstrap_failed_later_pass_keeps_loaded_weight(bootstrap_module, monkeypatch) -> None:
+    backing = torch.arange(4, dtype=torch.float32)
+    first = nn.Module()
+    first.weight = nn.Parameter(backing)
+    offloader = bootstrap_module.VllmBootstrapOffloader()
+    offloader.wrap_modules(iter([first]))
+    first.weight.data.fill_(7)
+    second = _module_with_tensor("weight")
+    second.register_buffer("weight_view", backing.view(2, 2), persistent=False)
+    _set_available_memory(monkeypatch, bootstrap_module, gpu=1024, host=0)
+
+    with pytest.raises(bootstrap_module.VllmFlexTensorV2Error, match="host budget"):
+        offloader.wrap_modules(iter([second]))
+
+    torch.testing.assert_close(first.weight, torch.full((4,), 7.0))
+    torch.testing.assert_close(second.weight_view, torch.arange(4, dtype=torch.float32).view(2, 2))
 
 
 def test_bootstrap_preserves_distinct_parameter_views_of_shared_storage(bootstrap_module) -> None:
