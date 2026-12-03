@@ -25,8 +25,8 @@ class DecodeModel:
 
     A block up to the knee costs one chunk's decode latency. ``offset_ms`` may exceed
     ``floor_ms``: decode can step up past the knee instead of rising smoothly from
-    the floor. ``ms_per_byte`` is zero when decode past the knee is
-    hidden behind the payload upload and only the step remains.
+    the floor. ``ms_per_byte`` is zero when decode past the knee stays
+    flat and only the step remains.
     """
 
     floor_ms: float
@@ -56,7 +56,7 @@ def fit_decode_model(measurements: Mapping[int, float], *, covers_largest_block:
     three smallest sizes, which set the floor. The line is fitted
     to the four largest sizes past the knee. A zero duration means decode too small to
     measure. A line that does not rise but stays within 25% is a flat step, priced at
-    its slowest size: decode past the knee can overlap the payload upload.
+    its slowest size.
     Decode that never rises above the floor has no knee; with ``covers_largest_block``,
     the sizes reach the largest planned block, so the floor prices every block.
     """

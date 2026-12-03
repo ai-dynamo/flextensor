@@ -2022,7 +2022,6 @@ class TensorManager:
         if not getattr(self, "cpu_ans_planning", False) or not memory_stats or self.load_from_shm:
             return strategy
         from flextensor.compression.planning import SKIP_PLANNING_HINT, CalibrationCleanupError, measure_planning_inputs
-        from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
         from flextensor.strategy.cpu_ans import AnsPlannedStrategy
 
         if self._ans_planning_inputs is None:
@@ -2032,7 +2031,6 @@ class TensorManager:
                 self._ans_planning_inputs = measure_planning_inputs(
                     tensors,
                     layers,
-                    MemoryTransferInterpolator(memory_stats),
                     self.device_gpu,
                     self.ans_buffer_bytes,
                     host_pinner=self.host_pinner,

@@ -110,6 +110,9 @@ the corrected transfer estimates.
 - **Breaking:** Fix TP/PP vLLM workers overwriting each other's profiles: each topology and worker shard now has its own
   profile path, and reuse requires parallel metadata. Regenerate profiles with SHM disabled and profile writes enabled
   before reuse or SHM startup.
+- Fix CPU-ANS planning choosing different blocks on identical GPUs when ranks calibrate at once. Decode calibration
+  now times only the decode, so upload contention no longer skews it; the `CPU-ANS decode calibration size=...` log
+  line drops `ans_ms=`.
 - Exclude previous CUDA-graph warmups from selected inference profiling windows, so vLLM prefill profiles use
   the requested batches' timings and decode profiles include breakable CUDA graph replays.
 - Fix vLLM state planning to leave the same 1 GiB of GPU memory free as state takeover, which could reject a planned

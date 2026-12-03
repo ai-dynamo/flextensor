@@ -328,7 +328,6 @@ def _compute_strategy_result(  # noqa: C901 - validates one strategy result.
 def _ans_planning_strategy(
     strategy: Strategy,
     layer_stats: list[LayerStatistics],
-    memory_stats: dict[int, float],
     tensors: Mapping[int, torch.Tensor],
     config: OffloadConfig,
     device_gpu: torch.device,
@@ -344,7 +343,6 @@ def _ans_planning_strategy(
         inputs = measure_planning_inputs(
             {tensor_id: tensors[tensor_id] for tensor_id in layers},
             layers,
-            MemoryTransferInterpolator(memory_stats),
             device_gpu,
             config.ans_buffer_bytes,
             host_pinner=host_pinner,
@@ -458,9 +456,7 @@ def build_conservative_state(  # noqa: C901 - validates and materializes one str
                 "supply it or set cpu_ans_planning=False"
             )
         # Before the snapshot: the codec, kernels and calibration keep GPU memory the budget must not count.
-        strategy = _ans_planning_strategy(
-            strategy, layer_stats, memory_stats, ans_tensors, config, device_gpu, log, host_pinner
-        )
+        strategy = _ans_planning_strategy(strategy, layer_stats, ans_tensors, config, device_gpu, log, host_pinner)
     snapshot = CUDAMemorySnapshot.capture(device_gpu)
     target_device = device_gpu
     current_gpu_storage = {

@@ -14,19 +14,16 @@ import torch
 from flextensor.compression import planning
 from flextensor.compression.nvcomp_ans import AnsLibrary
 from flextensor.host_pinning import HostPinner, HostPinRegistry
-from flextensor.memory_transfer_interpolator import MemoryTransferInterpolator
 
 if TYPE_CHECKING:
     from flextensor.compression.cost_model import DecodeModel
 
 _MIB = 1 << 20
 _GIB = 1 << 30
-# 187 GiB/s host-to-device copies, as GB300 calibration implies.
-_TRANSFER = MemoryTransferInterpolator({(_MIB << shift): (_MIB << shift) / (187 * _GIB) * 1000 for shift in range(14)})
 
 
 def _gb300_decode_ms(size: int) -> float:
-    """A step past 32 MiB that hides behind the upload until 1 GiB, then 0.002 ms per MiB."""
+    """A step past 32 MiB that stays flat until 1 GiB, then 0.002 ms per MiB."""
     if size <= 32 * _MIB:
         return 0.1
     return 0.13 + max(0, size - _GIB) / _MIB * 0.002
@@ -34,18 +31,17 @@ def _gb300_decode_ms(size: int) -> float:
 
 @pytest.fixture
 def gpu(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """Synthetic retrievals: the compressed upload on ``_TRANSFER`` plus ``gpu.decode_ms``."""
+    """Synthetic decode timings: ``gpu.decode_ms`` of each sample size."""
     gpu = SimpleNamespace(sizes=[], decode_ms=_gb300_decode_ms)
 
-    def retrieval(source: torch.Tensor, *_args: object, **_kwargs: object) -> tuple[float, int]:
+    def decode(source: torch.Tensor, *_args: object, **_kwargs: object) -> tuple[float, int]:
         gpu.sizes.append(source.numel())
-        payload = int(source.numel() * 0.9)
-        return _TRANSFER.bytes_to_duration(payload) + gpu.decode_ms(source.numel()), payload
+        return gpu.decode_ms(source.numel()), int(source.numel() * 0.9)
 
     monkeypatch.setattr(
         planning, "weight_sample", lambda _weights, size: torch.empty(size, dtype=torch.uint8, device="meta")
     )
-    monkeypatch.setattr(planning, "_retrieval", retrieval)
+    monkeypatch.setattr(planning, "_decode", decode)
     monkeypatch.setattr(planning, "_fits", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(planning, "_encode_staging_bytes", lambda *_args: 128 * _MIB)
     monkeypatch.setattr(planning, "_trim_pinned_cache", Mock())
@@ -56,7 +52,7 @@ def _calibrate(max_bytes: int) -> DecodeModel:
     stream = Mock(spec=torch.cuda.Stream)
     stream.device = torch.device("cuda:0")
     return planning.calibrate_decode(
-        [], _TRANSFER, Mock(spec=AnsLibrary), stream, 512 * _MIB, max_bytes, host_pinner=HostPinner(HostPinRegistry())
+        [], Mock(spec=AnsLibrary), stream, 512 * _MIB, max_bytes, host_pinner=HostPinner(HostPinRegistry())
     )
 
 
@@ -74,7 +70,8 @@ def test_extension_stops_at_the_largest_planned_block(gpu: SimpleNamespace) -> N
 
     assert max(gpu.sizes) == _GIB
     # Still flat at the cap: the step prices every larger block.
-    assert model.duration(_GIB) == model.duration(8 * _GIB) == pytest.approx(0.13, rel=0.01)
+    assert model.duration(_GIB) == pytest.approx(0.13, rel=0.01)
+    assert model.duration(8 * _GIB) == pytest.approx(model.duration(_GIB))
 
 
 def test_extension_stops_without_memory_for_the_next_size(
@@ -89,10 +86,10 @@ def test_extension_stops_without_memory_for_the_next_size(
 
 
 @pytest.mark.parametrize("fits", [True, False], ids=["reaches-largest-block", "out-of-memory"])
-def test_decode_hidden_behind_the_upload_prices_the_floor_only_up_to_the_largest_block(
+def test_decode_at_the_floor_prices_the_floor_only_up_to_the_largest_block(
     gpu: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, fits: bool
 ) -> None:
-    gpu.decode_ms = lambda size: 0.1 if size <= 32 * _MIB else 0.0
+    gpu.decode_ms = lambda _size: 0.1
     monkeypatch.setattr(planning, "_fits", lambda size, *_args, **_kwargs: fits or size <= 512 * _MIB)
 
     if fits:
@@ -132,19 +129,17 @@ def test_calibration_list_reaching_the_largest_block_is_not_extended(gpu: Simple
 
 
 @pytest.mark.parametrize("use_shm", [False, True])
-def test_each_retrieval_uses_the_supplied_pinner(
+def test_each_decode_uses_the_supplied_pinner(
     gpu: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, use_shm: bool
 ) -> None:
     pinner = HostPinner(HostPinRegistry())
-    retrieval = Mock(wraps=planning._retrieval)
-    monkeypatch.setattr(planning, "_retrieval", retrieval)
+    decode = Mock(wraps=planning._decode)
+    monkeypatch.setattr(planning, "_decode", decode)
     stream = Mock(spec=torch.cuda.Stream)
     stream.device = torch.device("cuda:0")
-    planning.calibrate_decode(
-        [], _TRANSFER, Mock(spec=AnsLibrary), stream, 512 * _MIB, _GIB, host_pinner=pinner, use_shm=use_shm
-    )
-    assert len(gpu.sizes) == retrieval.call_count == 20
-    assert all(call.kwargs == {"host_pinner": pinner, "use_shm": use_shm} for call in retrieval.call_args_list)
+    planning.calibrate_decode([], Mock(spec=AnsLibrary), stream, 512 * _MIB, _GIB, host_pinner=pinner, use_shm=use_shm)
+    assert len(gpu.sizes) == decode.call_count == 20
+    assert all(call.kwargs == {"host_pinner": pinner, "use_shm": use_shm} for call in decode.call_args_list)
 
 
 def test_initial_calibration_admission_precedes_weight_sample(

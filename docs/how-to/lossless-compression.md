@@ -181,12 +181,13 @@ Planning measures two inputs on the GPU before the strategy runs, once per model
 replans reuse them:
 
 1. **Decode calibration.** Blocks of the model's largest weights, from 1 MiB up to
-   the largest layer, are compressed and retrieved eagerly (no CUDA graph capture).
-   Decode time is the retrieval time minus the raw transfer curve's time for the compressed
-   payload. Sizes up to 256 MiB keep the fastest of two passes; larger sizes, which
+   the largest layer, are compressed and decoded eagerly (no CUDA graph capture).
+   Each staging batch of the payload is uploaded untimed, then only its decode is
+   timed, so host memory placement and PCIe contention between ranks do not affect it.
+   Sizes up to 256 MiB keep the fastest of two passes; larger sizes, which
    double up to the largest layer as GPU and host memory allow, are measured once.
    The fit is a floor up to a knee (one chunk's decode latency), then a line or a
-   flat step where decode past the knee hides behind the upload. For private
+   flat step. For private
    offloading, calibration and execution use the same final host-allocation policy
    as raw blocks, including huge-page eligibility; see [Pinned-memory footprint](#pinned-memory-footprint).
 2. **Ratio sampling.** 1024 chunks of 1 MiB, the codec's chunk size, are spread over

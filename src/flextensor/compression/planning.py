@@ -117,7 +117,7 @@ class CalibrationCleanupError(RuntimeError):
         self.resources.close()
 
 
-def _retrieval(
+def _decode(
     source: torch.Tensor,
     library: AnsLibrary,
     stream: torch.cuda.Stream,
@@ -126,7 +126,11 @@ def _retrieval(
     host_pinner: HostPinner,
     use_shm: bool = False,
 ) -> tuple[float, int] | None:
-    """Eager ANS retrieval ms of ``source`` and its payload bytes; ``None`` if it does not compress."""
+    """Eager ANS decode ms of ``source`` and its payload bytes; ``None`` if it does not compress.
+
+    Only the decode kernels are timed, batch by batch, after each batch's untimed upload: host
+    memory placement and PCIe contention from other ranks then cannot reach the measurement.
+    """
     resources = _CalibrationResources(host_pinner, stream, source)
     pin_payload = (
         _pinned_copy
@@ -141,11 +145,18 @@ def _retrieval(
             resources.payloads.append(block.payload)
         with torch.cuda.device(stream.device):
             resources.output = torch.empty(source.numel(), dtype=torch.uint8, device=stream.device)
-        resources.decoder = Decoder(
+        decoder = resources.decoder = Decoder(
             library, stream, {"calibration": (block, resources.output)}, capacity, _no_admission
         )
-        measured = measure(partial(resources.decoder.enqueue, "calibration"), stream)
-        resources.decoder.check()
+        measured = sum(
+            measure(
+                partial(decoder.decode, "calibration", batch),
+                stream,
+                prepare=partial(decoder.upload, "calibration", batch),
+            )
+            for batch in range(decoder.batch_count("calibration"))
+        )
+        decoder.check()
         return measured, block.payload.numel()
     except BaseException as error:
         # Constructors and encoding retain partial asynchronous owners on the original error.
@@ -200,7 +211,6 @@ def _calibration_source(
 
 def calibrate_decode(
     weights: Sequence[torch.Tensor],
-    transfer: MemoryTransferInterpolator,
     library: AnsLibrary,
     stream: torch.cuda.Stream,
     capacity: int,
@@ -211,33 +221,26 @@ def calibrate_decode(
     host_pinner: HostPinner,
     use_shm: bool = False,
 ) -> DecodeModel:
-    """Fit decode time of blocks of ``weights``: eager ANS retrieval minus the curve's payload upload.
+    """Fit decode time of blocks of ``weights``, timing the decode kernels on uploaded payloads.
 
     Each of ``sizes`` keeps its fastest of ``passes`` measurements: a small block measured
     after heavier GPU work sometimes takes about 1 ms longer in every replay. Past them the
     size doubles up to ``max_bytes``, the largest planned block, as GPU and host memory
     allow, measured once: blocks that large dwarf that noise. Measuring the planned sizes
-    keeps transfer-curve noise at 256 MiB from being extrapolated to multi-GiB blocks.
+    keeps the fit from extrapolating 256 MiB decode times to multi-GiB blocks.
     """
     sizes = sorted(sizes)
     staging_bytes = _encode_staging_bytes(library, stream, capacity)
     source = _calibration_source(weights, sizes[-1], capacity, stream.device, staging_bytes, use_shm=use_shm)
-    retrievals: dict[int, tuple[float, int]] = {}
+    decodes: dict[int, tuple[float, int]] = {}
     for attempt in range(passes):
         for size in sizes:
             LOGGER.info(
                 "CPU-ANS decode calibration device=%s pass=%d/%d size=%d", stream.device, attempt + 1, passes, size
             )
-            result = _retrieval(source[:size], library, stream, capacity, host_pinner=host_pinner, use_shm=use_shm)
-            if result is not None and result[0] < retrievals.get(size, (math.inf, 0))[0]:
-                retrievals[size] = result
-
-    def decode_ms() -> dict[int, float]:
-        # The profiled curve can exceed an eager upload of small payloads; decode is then unmeasurable.
-        return {
-            size: max(0.0, retrieval_ms - transfer.bytes_to_duration(payload))
-            for size, (retrieval_ms, payload) in retrievals.items()
-        }
+            result = _decode(source[:size], library, stream, capacity, host_pinner=host_pinner, use_shm=use_shm)
+            if result is not None and result[0] < decodes.get(size, (math.inf, 0))[0]:
+                decodes[size] = result
 
     size, extended = sizes[-1], False
     # Measured up to the largest planned block, not stopped for lack of memory.
@@ -249,22 +252,16 @@ def calibrate_decode(
         del source
         source, extended = weight_sample(weights, size), True
         LOGGER.info("CPU-ANS decode calibration device=%s extended_size=%d", stream.device, size)
-        result = _retrieval(source, library, stream, capacity, host_pinner=host_pinner, use_shm=use_shm)
+        result = _decode(source, library, stream, capacity, host_pinner=host_pinner, use_shm=use_shm)
         if result is not None:
-            retrievals[size] = result
+            decodes[size] = result
         covers_largest_block = size == max_bytes
     del source
     if extended:
         _trim_pinned_cache()  # Encoder staging still uses PyTorch's pinned cache; SHM calibration does too.
-    measurements = decode_ms()
-    for size, (retrieval_ms, payload) in sorted(retrievals.items()):
-        LOGGER.info(
-            "CPU-ANS decode calibration size=%d payload=%d ans_ms=%.4f decode_ms=%.4f",
-            size,
-            payload,
-            retrieval_ms,
-            measurements[size],
-        )
+    for size, (decode_ms, payload) in sorted(decodes.items()):
+        LOGGER.info("CPU-ANS decode calibration size=%d payload=%d decode_ms=%.4f", size, payload, decode_ms)
+    measurements = {size: decode_ms for size, (decode_ms, _payload) in decodes.items()}
     return fit_decode_model(measurements, covers_largest_block=covers_largest_block)
 
 
@@ -277,7 +274,6 @@ class PlanningInputs:
 def measure_planning_inputs(
     tensors: Mapping[Key, torch.Tensor],
     layers: Mapping[Key, Hashable],
-    transfer: MemoryTransferInterpolator,
     device: torch.device,
     capacity: int,
     *,
@@ -299,7 +295,6 @@ def measure_planning_inputs(
         group_bytes[layers[key]] = group_bytes.get(layers[key], 0) + tensor.numel() * tensor.element_size()
     decode = calibrate_decode(
         largest,
-        transfer,
         library,
         stream,
         capacity,
@@ -338,7 +333,6 @@ def plan_packed_blocks(
     inputs = measure_planning_inputs(
         blocks,
         {label: label for label in blocks},
-        transfer,
         device,
         capacity,
         host_pinner=host_pinner,

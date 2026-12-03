@@ -458,6 +458,19 @@ class Decoder:
             staging.copy_(source, non_blocking=True)
             binding.enqueue()
 
+    def batch_count(self, label: str) -> int:
+        return len(self.groups[label])
+
+    def upload(self, label: str, batch: int) -> None:
+        """Copy one batch's payload into the shared staging buffer; :meth:`decode` must follow before the next."""
+        source, staging, _binding = self.groups[label][batch]
+        staging.copy_(source, non_blocking=True)
+
+    def decode(self, label: str, batch: int) -> None:
+        """Decode the batch last uploaded by :meth:`upload` from staging into its output."""
+        _source, _staging, binding = self.groups[label][batch]
+        binding.enqueue()
+
     def check(self) -> None:
         synchronize_transfer_stream(self.stream)
         if self.failed.item():

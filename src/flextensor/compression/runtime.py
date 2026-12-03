@@ -134,8 +134,10 @@ def is_winner(raw_bytes: int, encoded_bytes: int, raw_ms: float, ans_ms: float) 
     return 0 < encoded_bytes < raw_bytes and math.isfinite(raw_ms) and math.isfinite(ans_ms) and 0 < ans_ms < raw_ms
 
 
-def measure(operation: Callable[[], None], stream: torch.cuda.Stream) -> float:
-    """Time the complete eager retrieval.
+def measure(
+    operation: Callable[[], None], stream: torch.cuda.Stream, *, prepare: Callable[[], None] | None = None
+) -> float:
+    """Median eager time of ``operation`` on ``stream``; ``prepare`` is enqueued untimed before each run.
 
     Calibration never captures a CUDA graph: while a capture is underway, CUDA work
     on other threads, such as another manager's device synchronization, fails.
@@ -143,11 +145,15 @@ def measure(operation: Callable[[], None], stream: torch.cuda.Stream) -> float:
     try:
         with torch.cuda.device(stream.device), torch.cuda.stream(stream):
             for _ in range(3):
+                if prepare is not None:
+                    prepare()
                 operation()
             synchronize_transfer_stream(stream)
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             samples = []
             for _ in range(7):
+                if prepare is not None:
+                    prepare()
                 start.record(stream)
                 operation()
                 end.record(stream)
