@@ -2,16 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 
-# Keep review comments high-signal: correctness, reliability, performance, and missing tests matter more than style.
-# Not replying to other bots prevents bot-to-bot threads. Limit: 250 characters.
+# The chill profile and the review guide set the review bar; this only prevents bot-to-bot threads and repeated
+# findings. Limit: 250 characters.
 tone_instructions: |
-  Be direct and technical. Report only material issues with evidence.
-  Prioritize correctness, reliability, performance, and missing tests.
-  Do not reply to other automated reviewers, but do not repeat findings they already posted.
+  Leave other bots' threads to them, and skip findings they already posted.
 
-# Reply only when mentioned, so CodeRabbit does not join every thread.
+# Answer replies without a mention, so fixes and declines in its threads get a response.
 chat:
-  auto_reply: false
+  auto_reply: true
 
 reviews:
   # Chill keeps comments to material issues; assertive adds nitpicks that conflict with the review rules.
@@ -22,7 +20,6 @@ reviews:
   high_level_summary_in_walkthrough: true
   high_level_summary_instructions: |
     Summarize reviewer-relevant behavior changes and risk areas.
-    Do not write release notes unless the PR/MR explicitly asks for them.
 
   # Nudge generated titles toward the repo's conventional-commit style when title generation is requested.
   auto_title_instructions: |
@@ -48,9 +45,10 @@ reviews:
       - name: "PR/MR description format"
         mode: warning
         instructions: |
-          Fail if the description is empty, uses Markdown headings, or reports test runs or pass counts: validation
-          goes in a PR/MR comment, per docs/agents/submitting-changes.md. Allow one line on why a fix has no
-          regression test and one line on measured performance or "not measured".
+          Fail if the description is empty, is over 200 words, uses Markdown headings, sends readers to a PR/MR
+          comment (such as "see the validation comment"), or reports test runs, pass counts, or performance
+          measurements: validation goes in a PR/MR comment, per docs/agents/submitting-changes.md. A description
+          that names these rules without breaking them passes. Allow one line on why a fix has no regression test.
       - name: "Public content"
         mode: warning
         instructions: |
@@ -63,43 +61,36 @@ reviews:
       - name: "Breaking change disclosure"
         mode: warning
         instructions: |
-          A breaking change is any of: a removed or renamed public name (in a package or subpackage `__all__`, or
-          documented under `docs/api/`); a bumped saved-format
-          version (`SCHEMA_VERSION`, `_SCHEMA_VERSION`, `_VERSION` in `shm/tensor_store.py`,
-          `SHM_PROTOCOL_VERSION`); a removed `FT_*` environment variable or `OffloadConfig` field; a raised
-          `requires-python`, `torch`, or `vllm` lower bound in `pyproject.toml`. If the diff contains one, fail unless
-          the title has `!` before the colon, the description has a `BREAKING CHANGE:` paragraph followed only by an
-          optional `Related to <ticket ID>` line, and
-          `CHANGELOG.md` has an entry under `## [Unreleased]`. Removing public API without a prior deprecation release
-          also fails, per docs/agents/deprecation.md. Pass when the diff contains no breaking change.
+          A breaking change is any of:
+          - a removed or renamed public name: one in a package or subpackage `__all__`, or documented under `docs/api/`;
+          - an incompatible signature change to such a name, such as a new required argument;
+          - a bumped saved-format version: `SCHEMA_VERSION`, `_SCHEMA_VERSION`, `_VERSION` in `shm/tensor_store.py`,
+            or `SHM_PROTOCOL_VERSION`;
+          - a removed `FT_*` environment variable or `OffloadConfig` field;
+          - a raised `requires-python`, `torch`, or `vllm` lower bound in `pyproject.toml`.
+          Pass when the diff contains none. Otherwise fail if any of these is missing:
+          - `!` before the colon in the title;
+          - a `BREAKING CHANGE:` paragraph in the description, followed only by an optional `Related to <ticket ID>`
+            line;
+          - an entry under `## [Unreleased]` in `CHANGELOG.md`.
       - name: "Changelog entry"
         mode: warning
         instructions: |
           Applies when the title type is `feat` or `fix` and the diff changes files under `src/flextensor/`. Fail if
           `CHANGELOG.md` is unchanged and the description says neither that the change is not user-visible nor that
-          it fixes an unreleased change. Pass otherwise. This is a reminder; follow docs/agents/changelog.md for what
-          needs an entry.
+          it fixes an unreleased change. Pass otherwise.
       - name: "Docs-to-code alignment"
         mode: warning
         instructions: |
-          Fail if the diff adds, removes, or renames an `OffloadConfig` field, an `FT_*` environment variable, or a
-          public signature, or changes documented user-visible behavior, and the files under `docs/` or `examples/`
-          that describe it are not updated in the same PR/MR. Pass when no documented surface changes or all affected
-          docs are updated.
+          Applies when the diff adds, removes, or renames an `OffloadConfig` field or an `FT_*` environment variable,
+          or changes the default or accepted values of either. Fail unless the same PR/MR updates
+          `docs/explanation/configuration.md`, and for an added or changed field, its docstring. Pass otherwise.
       - name: "Regression test for fixes"
         mode: warning
         instructions: |
           Applies when the title type is `fix`. Fail if the diff adds or changes no test that would fail without
           the fix, and the description does not say why no such test exists. Pass for
           other types.
-      - name: "Performance evidence"
-        mode: warning
-        instructions: |
-          Applies when the diff changes runtime behavior, not only comments, types, or tests, in
-          `src/flextensor/core/transfer.py` or `src/flextensor/{loaders,piecewise_prefetch_policy,
-          memory_block_planner,gpu_budget,allocation_block}.py`. Fail if the description
-          gives neither the measured effect on throughput or latency and peak GPU memory, nor
-          the words "not measured" with a reason. Pass otherwise.
 
   # Keep CodeRabbit advisory: it should comment on risks, not block merge or own status checks. Post status
   # messages so a skipped review is not mistaken for zero findings.
@@ -107,11 +98,14 @@ reviews:
   review_status: true
   commit_status: false
 
-  # Follow the Dynamo-style low-noise auto-review behavior: review ready PRs/MRs, but avoid draft and commit spam.
+  # Review ready PRs/MRs, skip drafts, and review again on each push so fixes and new commits get checked.
+  # Incremental reviews pause after 10 reviewed commits, so MRs with several review rounds stay covered;
+  # `@coderabbitai resume` restarts them.
   auto_review:
     enabled: true
     drafts: false
-    auto_incremental_review: false
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 10
     ignore_title_keywords:
       - "[WIP]"
 
@@ -179,8 +173,8 @@ reviews:
     - path: "src/flextensor/**/*.py"
       instructions: |
         Review for correctness of the tensor offload lifecycle, memory ownership, and public API compatibility.
-        Check that changes preserve the NOT_INITIALIZED -> DISCOVERY -> PROFILING -> INFERENCE state flow.
-        Flag hidden GPU synchronization, unnecessary CPU/GPU transfer churn, and missing error handling.
+        Flag hidden GPU synchronization and unnecessary CPU/GPU transfer churn. Flag a requested mode that falls
+        back silently instead of raising or naming the setting to change.
         For public API changes, apply the docs, changelog, and deprecation rules in AGENTS.md and
         docs/agents/deprecation.md.
     - path: "src/flextensor/strategy/**/*.py"
@@ -218,8 +212,6 @@ reviews:
         Check that tests cover the changed success and failure paths.
         Flag tests that could still pass when the production behavior is broken, assert brittle implementation
         details instead of behavior, or skip relevant resource cleanup and failure-mode assertions.
-        For integration tests, prefer feedback on coverage gaps, command accuracy, GPU assumptions, and cleanup
-        behavior over style-only comments.
     - path: "tests/integration/**"
       instructions: |
         Review integration harness changes for GPU assumptions, runner markers, .dockerimages, requirements.txt,

@@ -26,12 +26,12 @@ Conventional Commits with a subsystem scope, as in `git log`: `vllm`, `shm`, `of
 ## Description
 
 The description can become the squash commit body, so write it for someone reading `git log` later. Keep it under about
-250 words; if it needs more, split the PR/MR or move the detail into docs. Use no headings.
+200 words; if it needs more, split the PR/MR or move the detail into docs. Use no headings.
 
 - Start with one or two sentences on why the change is needed, then at most five bullets on what changes for users or
   callers. Do not list files, commits, or review history, and do not restate the diff.
-- For a fix without a regression test, add one line on why. For changes to transfer, prefetch, or memory planning, add
-  one line with the measured effect on throughput or latency and peak GPU memory, or "not measured" and why.
+- Do not refer to PR/MR comments, such as "see the validation comment": `git log` readers cannot see them.
+- For a fix without a regression test, add one line on why.
 - Add a `Merge danger:` paragraph: what can break, the blast radius, and whether a revert restores state such as saved
   profiles or SHM segments. Omit it for docs-only or test-only PRs/MRs.
 - For a `feat` or `fix` with no `CHANGELOG.md` entry, add one line on why: not user-visible, or fixes an unreleased
