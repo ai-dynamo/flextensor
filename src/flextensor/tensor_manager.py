@@ -54,9 +54,11 @@ from flextensor.loaders import (
     WarmupDirectTensorLoader,
 )
 from flextensor.memory_transfer_benchmark import (
+    TransferBenchmarkSync,
     benchmark_memory_transfers,
     extract_memory_transfers_from_layer_stats,
     format_memory_transfer_table,
+    resolve_transfer_sync,
 )
 
 # Compatibility exports; noqa keeps unused-import fixes from removing them.
@@ -297,6 +299,7 @@ class TensorManager:
         ans_memory_accounting: bool = False,
         cpu_ans_planning: bool = True,
         cpu_ans_verify_plan: bool = False,
+        transfer_benchmark_sync: TransferBenchmarkSync | Callable[[], None] = "auto",
         _direct_mode: bool = True,
         _use_trace_tensor: bool = False,
         _rearrange_transfers: bool = False,
@@ -377,6 +380,14 @@ class TensorManager:
                 without ``cpu_ans_enabled``. A testing switch that may be removed.
             cpu_ans_verify_plan: Also measure every planned block's exact ratio and log how the
                 plan's decisions and retrieval times differ. Requires ``cpu_ans_planning``.
+            transfer_benchmark_sync: Barrier for the transfer benchmark: ``"auto"`` (default)
+                does not synchronize here (only vLLM passes a group), ``"all_ranks"`` uses the
+                default ``torch.distributed`` group when it has more than one rank,
+                ``"off"`` measures each process on its own, and a callable is called before
+                each benchmarked size and after the last, for example a barrier on a subgroup
+                or across processes that share no ``torch.distributed`` group. Not called when
+                the strategy plans from layer statistics instead of the benchmark. See
+                :attr:`~flextensor.config.OffloadConfig.transfer_benchmark_sync`.
             _direct_mode: Internal — runtime family. ``True`` (default) uses the
                 model-patching runtime across warmup/profile/inference; ``False``
                 uses the indirect ``TorchFunctionMode`` runtime (requires
@@ -434,6 +445,7 @@ class TensorManager:
         self._ans_memory_accounting_warned = False
         self.cpu_ans_planning = cpu_ans_enabled and cpu_ans_planning
         self.cpu_ans_verify_plan = cpu_ans_verify_plan
+        self.transfer_benchmark_sync = transfer_benchmark_sync
         self._ans_planning_cleanup: Any = None
         self._reset_ans_planning()
         self._ans_replan_available = False
@@ -1810,7 +1822,12 @@ class TensorManager:
             (KnapsackStrategy, GreedyStrategy, NthLayerStrategy, UniqueBlockResidentStrategy, AllLayersStrategy),
         ):
             return extract_memory_transfers_from_layer_stats(self.stats)
-        return benchmark_memory_transfers(self.stats, self.device_gpu, host_pinner=self.host_pinner)
+        return benchmark_memory_transfers(
+            self.stats,
+            self.device_gpu,
+            host_pinner=self.host_pinner,
+            sync=resolve_transfer_sync(self.transfer_benchmark_sync, self.device_gpu),
+        )
 
     def get_memory_transfer_stats(self) -> dict[int, float] | None:
         """Get the memory transfer statistics computed during profiling.

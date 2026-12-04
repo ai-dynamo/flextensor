@@ -623,7 +623,53 @@ Gap traps are traps whose modules contain no offloadable weights. When a model h
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `transfer_budget_scale` | float | `1.0` | Multiplier on the time budget for weight transfers |
+| `transfer_benchmark_sync` | `"auto" \| "all_ranks" \| "off"` | `"auto"` | Whether ranks run the startup transfer benchmark at the same time |
 | `load_strategy` | Strategy | `None` | Override automatic strategy selection |
+
+#### Transfer Benchmark on Multi-GPU Hosts
+
+At startup, each process times host-to-device copies to build the transfer curve the strategy
+plans with. GPUs behind one PCIe switch share its uplink, so two of them copying at once each
+get about half the bandwidth. Tensor-parallel ranks load the same layer at the same time while
+serving, so they share the link then too.
+
+With `transfer_benchmark_sync="auto"` (the default), FlexTensor synchronizes only where it
+knows that is safe. vLLM's tensor-parallel ranks barrier on the tensor-parallel group before each benchmarked size and after the last. Those ranks load
+the same layer at the same time while serving, while pipeline stages and data-parallel
+replicas do not. They then share the link while measuring as well, instead of overlapping
+only when they happen to start within a second of each other. Outside vLLM, `"auto"` does
+not synchronize: there the benchmark runs inside the forward hook after the last profiling
+forward, and ranks whose forwards depend on each other or run independently would wait on
+each other forever.
+
+`transfer_benchmark_sync="all_ranks"` (or `FT_TRANSFER_BENCHMARK_SYNC=all_ranks`) barriers on the
+default process group instead, for jobs whose ranks run their forwards in lockstep, such as
+DDP, FSDP or tensor-parallel inference with `torchrun`. Every rank of the group must reach
+the benchmark at the same point, so do not use it when only some ranks offload, when some
+ranks restore a saved profile and others don't, when ranks are configured with different
+load strategies, for pipeline-parallel stages (a stage waits at the barrier before sending
+activations the next stage needs to finish its own forward), or for data-parallel ranks
+that serve independent request streams and so finish profiling at different times. Under
+vLLM, every tensor-parallel rank runs the benchmark when it builds its offload state, also
+when it accepts a saved profile, so every rank reaches the barrier.
+
+Either barrier runs on the group's CPU (gloo) backend when it has one, so it takes no GPU
+memory. A NCCL-only group, such as `torch.distributed.init_process_group()` creates by default
+on a GPU, uses a NCCL barrier, which creates a NCCL communicator on its first call if the
+group has none yet. Each rank still keeps and plans with its own curve, so GPUs with different
+links to host memory keep different curves. On a CPU group, a rank whose barrier times out
+raises an error naming `FT_TRANSFER_BENCHMARK_SYNC=off`. A NCCL barrier timeout cannot be
+caught, so on a NCCL-only group each rank logs that hint as a warning before the first
+barrier.
+
+`TensorManager(transfer_benchmark_sync=...)` also accepts a callable, which is called before
+each benchmarked size and after the last. Use it to synchronize ranks that no built-in mode
+covers: a subgroup such as one data-parallel replica's tensor-parallel ranks, or processes on
+GPUs behind one PCIe switch that share no `torch.distributed` group, through a barrier of your
+own. The benchmark calls it, and FlexTensor skips the benchmark when a saved profile is
+restored or when the strategy plans from the layer statistics' transfer times instead:
+`KnapsackStrategy`, `GreedyStrategy`, `NthLayerStrategy`, `UniqueBlockResidentStrategy`
+(including `UniqueBlockPrefetchStrategy`) and `AllLayersStrategy`.
 
 #### Understanding Strategies
 

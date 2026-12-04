@@ -161,6 +161,19 @@ class TestMaxGpuMemResolution:
         _, kwargs = mock_tm.call_args
         assert kwargs["max_gpu_mem_fraction"] is None
 
+    def test_transfer_benchmark_sync_forwarded(self):
+        om = OffloadManager("test_transfer_benchmark_sync")
+        om.set_config(OffloadConfig(transfer_benchmark_sync="off"))
+
+        with (
+            patch("flextensor.offload_manager.resolve_load_strategy"),
+            patch("flextensor.tensor_manager.TensorManager") as mock_tm,
+        ):
+            om._initialize_tensor_manager()
+
+        _, kwargs = mock_tm.call_args
+        assert kwargs["transfer_benchmark_sync"] == "off"
+
     def test_fraction_uses_correct_gpu_device(self):
         """gpu_device index is forwarded to TensorManager."""
         config = OffloadConfig(gpu_device=1, max_gpu_mem_fraction=0.5)

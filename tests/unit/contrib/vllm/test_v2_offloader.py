@@ -596,6 +596,22 @@ def test_runtime_state_rejects_access_before_takeover(bootstrap_module) -> None:
         _ = bootstrap_module.VllmBootstrapOffloader().runtime_state
 
 
+def test_transfer_benchmark_synchronizes_on_the_tensor_parallel_cpu_group(bootstrap_module, monkeypatch) -> None:
+    tp_group = object()
+    parallel_state = sys.modules["vllm.distributed.parallel_state"]
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(cpu_group=tp_group), raising=False)
+    calls = []
+    barrier = Mock()
+    monkeypatch.setattr(
+        bootstrap_module, "resolve_transfer_sync", lambda *args, **kwargs: calls.append((args, kwargs)) or barrier
+    )
+    device = torch.device("cuda:0")
+
+    assert bootstrap_module._transfer_sync(OffloadConfig(), device) is barrier
+    assert calls == [(("auto", device), {"group": tp_group, "group_name": "the tensor-parallel group"})]
+
+
 @pytest.mark.parametrize("profile_mode", ["accepted", "incompatible", "absent"])
 def test_build_state_benchmarks_transfers_for_every_profile_mode(
     bootstrap_module,
@@ -635,14 +651,20 @@ def test_build_state_benchmarks_transfers_for_every_profile_mode(
         "build_conservative_state",
         lambda *args, **kwargs: build_calls.append((args, kwargs)) or expected_state,
     )
-
-    assert (
-        offloader.build_state(nn.Module(), OffloadConfig(pinned_memory=False), device, profile=profile)
-        is expected_state
+    barrier = Mock()
+    sync_calls = []
+    monkeypatch.setattr(
+        bootstrap_module,
+        "_transfer_sync",
+        lambda config, actual_device: sync_calls.append((config, actual_device)) or barrier,
     )
+    config = OffloadConfig(pinned_memory=False, transfer_benchmark_sync="off")
+
+    assert offloader.build_state(nn.Module(), config, device, profile=profile) is expected_state
 
     expected_layer_stats = merged.layer_stats if profile_mode == "accepted" else scan.layer_stats
-    assert benchmark_calls == [(expected_layer_stats, device, {"host_pinner": None})]
+    assert benchmark_calls == [(expected_layer_stats, device, {"host_pinner": None, "sync": barrier})]
+    assert [(c.transfer_benchmark_sync, d) for c, d in sync_calls] == [("off", device)]
     assert build_calls[0][1].get("memory_stats") is benchmark_result
 
 

@@ -22,6 +22,7 @@ import yaml
 from pydantic import BaseModel, Field, WithJsonSchema, field_validator, model_validator
 
 from flextensor.host_pinning import PinnedMemoryMode
+from flextensor.memory_transfer_benchmark import TransferBenchmarkSync
 from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.shared_gpu_pool_spec import SharedGpuPoolSpec
 from flextensor.strategy import AdaptiveStrategy, Strategy, UniqueBlockResidentStrategy
@@ -212,6 +213,31 @@ class OffloadConfig(BaseModel):
     (e.g., 0.95 = 5% margin). Most relevant in latency mode
     (``max_gpu_mem_fraction=None``); in memory mode the strategy may override
     this value to meet the GPU memory target.
+    """
+
+    transfer_benchmark_sync: TransferBenchmarkSync = Field(default="auto")
+    """Whether processes run the host-to-device transfer benchmark at the same time.
+
+    - ``"auto"`` (default) — FlexTensor synchronizes only where it knows that is safe: under
+      vLLM with more than one tensor-parallel rank, barrier on the tensor-parallel group
+      before each benchmarked size and after the last. Those ranks load the same layer at
+      the same time while serving, so GPUs behind one PCIe switch then also share the link
+      while measuring, instead of overlapping only by chance. Outside vLLM, the same as
+      ``"off"``.
+    - ``"all_ranks"`` — barrier on the default ``torch.distributed`` group when it has more than
+      one rank, for jobs whose ranks run their forwards in lockstep, such as DDP, FSDP or
+      tensor-parallel inference.
+    - ``"off"`` — each process measures on its own, whenever it reaches the benchmark.
+
+    Each rank keeps its own curve. A barrier runs on the group's CPU (gloo) backend; a
+    NCCL-only group uses a NCCL barrier, which creates a NCCL communicator on its first call
+    if the group has none yet. Every rank of the group must reach the benchmark, or the
+    others wait until the process group times out, so do not synchronize when only some
+    ranks offload, only some restore a saved profile, ranks use different load strategies,
+    ranks are pipeline-parallel stages, or data-parallel ranks serve independent request
+    streams.
+
+    Can also be set via the ``FT_TRANSFER_BENCHMARK_SYNC`` env var.
     """
 
     transfer_mode: str = Field(default="allocation_block_transfer")

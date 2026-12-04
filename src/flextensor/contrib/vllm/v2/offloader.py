@@ -3,6 +3,7 @@
 
 """Implement CPU staging and FlexTensor runtime takeover through the vLLM offloader API."""
 
+from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from operator import attrgetter
 from typing import Any, TypeAlias, cast
@@ -20,7 +21,7 @@ from flextensor.config import OffloadConfig
 from flextensor.contrib.vllm.v2 import model_scan, state_builder
 from flextensor.contrib.vllm.v2.errors import VllmFlexTensorV2Error
 from flextensor.host_pinning import make_host_pinner
-from flextensor.memory_transfer_benchmark import benchmark_memory_transfers
+from flextensor.memory_transfer_benchmark import benchmark_memory_transfers, resolve_transfer_sync
 from flextensor.model_state_capture import LiveStorageKey, inspect_tensor_storage
 from flextensor.offload_manager import OffloadManager
 from flextensor.state_handler import TensorManagerState
@@ -54,6 +55,21 @@ _STORAGE_ID = attrgetter("_cdata")
 
 # (source device, storage identity, storage bytes)
 StageStorageKey: TypeAlias = tuple[torch.device, int, int]
+
+
+def _transfer_sync(config: OffloadConfig, device: torch.device) -> Callable[[], None] | None:
+    """Synchronize the transfer benchmark on vLLM's tensor-parallel CPU group under ``"auto"``.
+
+    Those ranks load the same layer at the same time while serving. The default group would
+    also span pipeline stages and data-parallel replicas, and is NCCL-only in vLLM.
+    """
+    from vllm.distributed.parallel_state import get_tp_group, model_parallel_is_initialized
+
+    if not model_parallel_is_initialized():
+        return resolve_transfer_sync(config.transfer_benchmark_sync, device)
+    return resolve_transfer_sync(
+        config.transfer_benchmark_sync, device, group=get_tp_group().cpu_group, group_name="the tensor-parallel group"
+    )
 
 
 def _group_aliases(named_tensors: Any) -> tuple[tuple[torch.Tensor, tuple[str, ...]], ...]:
@@ -407,7 +423,12 @@ class VllmBootstrapOffloader(_VllmBaseOffloader):
         host_pinner = (
             make_host_pinner(True, config.pinned_memory_mode, device=resolved_device) if config.pinned_memory else None
         )
-        memory_stats = benchmark_memory_transfers(scan_result.layer_stats, resolved_device, host_pinner=host_pinner)
+        memory_stats = benchmark_memory_transfers(
+            scan_result.layer_stats,
+            resolved_device,
+            host_pinner=host_pinner,
+            sync=_transfer_sync(config, resolved_device),
+        )
         tensors = None
         if config.cpu_ans_enabled and config.cpu_ans_planning:
             # Scan tensor ids are the identities of the model's parameters and buffers.

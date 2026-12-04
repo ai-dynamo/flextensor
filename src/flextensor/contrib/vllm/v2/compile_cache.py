@@ -51,6 +51,7 @@ COMPILE_CACHE_EXEMPT_FIELDS: Mapping[str, str] = {
     "skip_discovery": _PROFILING,
     "profiling_iters": _PROFILING,
     "profile_mode": _PROFILING,
+    "transfer_benchmark_sync": _PROFILING,
     "transfer_budget_scale": _RUNTIME,
     "transfer_mode": _RUNTIME,
     "cpu_ans_enabled": _RUNTIME,

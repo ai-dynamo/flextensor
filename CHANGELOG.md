@@ -12,6 +12,12 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ## [Unreleased]
 
+### Changed
+
+- Run the vLLM worker's startup transfer benchmark in step across tensor-parallel ranks, so GPUs behind one PCIe
+  switch plan with the bandwidth they share while serving. Set the new `transfer_benchmark_sync`
+  (`FT_TRANSFER_BENCHMARK_SYNC`) to `"off"` for per-rank timing, or to `"all_ranks"` for lockstep jobs outside vLLM.
+
 ### Fixed
 
 - Fix two host-RAM copies of every offloaded weight: during `offload_from_state` with raw blocks, which kept every
@@ -53,7 +59,6 @@ the corrected transfer estimates.
   `ProfileMismatchError`.
 - Add a [GLM-5.2 example](examples/vllm-glm5/README.md) that serves `zai-org/GLM-5.2-FP8` with vLLM on four 96 GB
   PCIe GPUs and compares FlexTensor with CPU-ANS to vLLM's native offloader.
-
 ### Changed
 
 - **Breaking:** `pinned_memory_mode` now defaults to `"host_register"` (in-place pinning). Set it to `"torch"` or use

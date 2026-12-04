@@ -7,13 +7,81 @@ either through live GPU benchmarking or extraction from layer statistics.
 """
 
 import gc
+import logging
 import statistics
+from collections.abc import Callable
+from typing import Literal
 
 import torch
+import torch.distributed as dist
 
 from ._logging import diagnostics_enabled, get_diagnostics_logger
 from .collectors import LayerStatistics, extract_memory_transfers_from_layer_stats  # noqa: F401
 from .host_pinning import HostPinner, NoOpHostPinner
+
+logger = logging.getLogger(__name__)
+
+TransferBenchmarkSync = Literal["auto", "all_ranks", "off"]
+
+
+def _has_cpu_backend(group: dist.ProcessGroup | None) -> bool:
+    try:
+        (group or dist.group.WORLD)._get_backend(torch.device("cpu"))  # type: ignore[union-attr]  # noqa: SLF001 - no public probe
+    except RuntimeError:
+        return False
+    return True
+
+
+def resolve_transfer_sync(
+    mode: TransferBenchmarkSync | Callable[[], None],
+    device_gpu: torch.device,
+    group: dist.ProcessGroup | None = None,
+    group_name: str = "the group",
+) -> Callable[[], None] | None:
+    """Return the barrier the transfer benchmark calls before each size and after the last.
+
+    Args:
+        mode: ``"auto"`` barriers on ``group`` and does nothing without one; ``"all_ranks"``
+            barriers on the default group instead of ``group``; ``"off"`` never
+            synchronizes. Either barrier needs ``torch.distributed`` initialized and more
+            than one rank in the group. A callable is returned as is.
+        device_gpu: GPU of this rank, for a NCCL-only group.
+        group: Ranks that ``"auto"`` synchronizes, such as vLLM's tensor-parallel group. A
+            group with a CPU (gloo) backend synchronizes on the CPU; a NCCL-only group falls
+            back to a NCCL barrier, whose first call creates a NCCL communicator that keeps
+            GPU memory.
+        group_name: How messages name ``group``.
+
+    Returns:
+        The barrier, or ``None`` when there is nothing to synchronize with. On a CPU group,
+        a barrier that times out raises ``RuntimeError`` naming ``FT_TRANSFER_BENCHMARK_SYNC``.
+    """
+    if callable(mode):
+        return mode
+    if mode == "all_ranks":
+        group, group_name = None, "the default process group"
+    elif mode == "off" or group is None:
+        return None
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size(group) < 2:
+        return None
+    waits = (
+        f"Transfer benchmark waits for all {dist.get_world_size(group)} ranks of {group_name}; "
+        "set FT_TRANSFER_BENCHMARK_SYNC=off if not every rank runs it"
+    )
+    if _has_cpu_backend(group):
+        logger.info(waits)
+        token = torch.zeros(1)
+
+        def cpu_barrier() -> None:
+            try:
+                dist.all_reduce(token, group=group)
+            except RuntimeError as error:
+                raise RuntimeError(f"{waits}. The barrier failed: {error}") from error
+
+        return cpu_barrier
+    logger.warning("%s; a rank that never runs it hangs the others until the NCCL timeout", waits)
+    device_index = device_gpu.index if device_gpu.index is not None else torch.cuda.current_device()
+    return lambda: dist.barrier(group=group, device_ids=[device_index])
 
 
 def _format_human_size(size_bytes: int) -> str:
@@ -65,6 +133,7 @@ def benchmark_memory_transfers(
     pin_memory: bool = True,
     min_size_bytes: int = 4 * 1024,
     host_pinner: HostPinner | None = None,
+    sync: Callable[[], None] | None = None,
 ) -> dict[int, float]:
     """
     Benchmark memory transfer speeds for different tensor sizes.
@@ -89,6 +158,12 @@ def benchmark_memory_transfers(
             least 1.5x apart.
         host_pinner: Pinner that allocates the offload blocks. When ``pin_memory`` is set, the source is one of
             its blocks, which can copy faster than PyTorch's pinned memory. Ignored for a no-op pinner.
+        sync: Barrier called before each size and after the last, so processes that
+            transfer at the same time while serving, such as tensor-parallel ranks on
+            GPUs behind one PCIe switch, also share the link while measuring. Each
+            process keeps its own curve. Every process that calls it must pass the same
+            ``max_depth``, ``max_size_bytes`` and ``min_size_bytes``; the call count does
+            not depend on the layers. ``None`` (default) measures each process on its own.
 
     Returns:
         Dictionary mapping tensor size (bytes) to transfer time (ms).
@@ -106,8 +181,53 @@ def benchmark_memory_transfers(
     # Align max_size_bytes to element boundary
     max_size_bytes_aligned = (max_size_bytes // element_size) * element_size
 
-    # Determine tensor sizes to benchmark (in bytes, aligned to element size)
     base_size = min(max_layer_size_bytes, max_size_bytes_aligned)
+    tensor_sizes_bytes = _benchmark_sizes(base_size, element_size, max_depth, min_size_bytes)
+    # Ranks with different largest layers, such as pipeline stages, measure
+    # different numbers of sizes, so each pads to the count of the largest
+    # possible layer and every rank calls ``sync`` equally often.
+    sync_calls = len(_benchmark_sizes(max_size_bytes_aligned, element_size, max_depth, min_size_bytes)) + 2
+
+    # Every size is a slice of one source and one destination, like offloaded
+    # weights and their resident blocks. Fresh buffers per size, allocated after
+    # the larger ones were freed, doubled the small-copy times on GB200.
+    memory_transfers: dict[int, float] = {}
+    if not tensor_sizes_bytes:
+        _pad_sync(sync, sync_calls)
+        return memory_transfers
+    source = _source_buffer(tensor_sizes_bytes[0], tensor_dtype, pin_memory, host_pinner)
+    destination: torch.Tensor | None = None
+    try:
+        destination = torch.empty_like(source, device=device_gpu)
+        for tensor_size_bytes in tensor_sizes_bytes:
+            num_elements = tensor_size_bytes // element_size
+            if sync is not None:
+                sync()
+            memory_transfers[num_elements * element_size] = _time_copy(
+                destination[:num_elements], source[:num_elements]
+            )
+        _pad_sync(sync, sync_calls - len(tensor_sizes_bytes))
+        if diagnostics_enabled():
+            largest = tensor_sizes_bytes[0]
+            get_diagnostics_logger().info(
+                "Host-to-device bandwidth on %s: %.1f GB/s at %s, %s",
+                device_gpu,
+                largest / memory_transfers[largest] / 1e6,
+                _format_human_size(largest),
+                "synchronized" if sync is not None else "unsynchronized",
+            )
+    finally:
+        if host_pinner is not None:
+            host_pinner.release(source)
+        del source, destination
+        gc.collect()
+        torch._C._host_emptyCache()  # type: ignore[attr-defined, unused-ignore]  # noqa: SLF001  # private API, name varies by torch version
+
+    return memory_transfers
+
+
+def _benchmark_sizes(base_size: int, element_size: int, max_depth: int | None, min_size_bytes: int) -> list[int]:
+    """Sizes to benchmark in bytes, largest first, halved from ``base_size`` and aligned to ``element_size``."""
     base_size_aligned = (base_size // element_size) * element_size
     tensor_sizes_bytes = []
     depth = 0
@@ -124,30 +244,13 @@ def benchmark_memory_transfers(
             tensor_sizes_bytes.append(floor)
         elif len(tensor_sizes_bytes) > 1:
             tensor_sizes_bytes[-1] = floor
+    return tensor_sizes_bytes
 
-    # Every size is a slice of one source and one destination, like offloaded
-    # weights and their resident blocks. Fresh buffers per size, allocated after
-    # the larger ones were freed, doubled the small-copy times on GB200.
-    memory_transfers: dict[int, float] = {}
-    if not tensor_sizes_bytes:
-        return memory_transfers
-    source = _source_buffer(tensor_sizes_bytes[0], tensor_dtype, pin_memory, host_pinner)
-    destination: torch.Tensor | None = None
-    try:
-        destination = torch.empty_like(source, device=device_gpu)
-        for tensor_size_bytes in tensor_sizes_bytes:
-            num_elements = tensor_size_bytes // element_size
-            memory_transfers[num_elements * element_size] = _time_copy(
-                destination[:num_elements], source[:num_elements]
-            )
-    finally:
-        if host_pinner is not None:
-            host_pinner.release(source)
-        del source, destination
-        gc.collect()
-        torch._C._host_emptyCache()  # type: ignore[attr-defined, unused-ignore]  # noqa: SLF001  # private API, name varies by torch version
 
-    return memory_transfers
+def _pad_sync(sync: Callable[[], None] | None, calls: int) -> None:
+    if sync is not None:
+        for _ in range(calls):
+            sync()
 
 
 def _source_buffer(nbytes: int, dtype: torch.dtype, pin_memory: bool, host_pinner: HostPinner | None) -> torch.Tensor:

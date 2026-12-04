@@ -7,10 +7,18 @@ import logging
 import sys
 import types
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from flextensor.config import OffloadConfig
+
+
+def _uninitialized_parallel_state() -> dict[str, types.ModuleType]:
+    parallel_state = types.ModuleType("vllm.distributed.parallel_state")
+    parallel_state.model_parallel_is_initialized = lambda: False
+    parallel_state.get_tp_group = Mock(side_effect=AssertionError("tensor parallel group is not initialized"))
+    return {"vllm.distributed": types.ModuleType("vllm.distributed"), "vllm.distributed.parallel_state": parallel_state}
 
 
 @pytest.fixture()
@@ -36,6 +44,7 @@ def bootstrap_module(monkeypatch):
     modules = {
         "vllm": types.ModuleType("vllm"),
         "vllm.logger": vllm_logger,
+        **_uninitialized_parallel_state(),
         "vllm.model_executor": types.ModuleType("vllm.model_executor"),
         "vllm.model_executor.offloader": types.ModuleType("vllm.model_executor.offloader"),
         "vllm.model_executor.offloader.base": base,
@@ -212,6 +221,7 @@ def worker_module(monkeypatch):  # noqa: C901
         "vllm.v1.worker.gpu_worker": gpu_worker,
         "vllm.utils": vllm_utils,
         "vllm.utils.mem_utils": mem_utils,
+        **_uninitialized_parallel_state(),
         "vllm.model_executor": types.ModuleType("vllm.model_executor"),
         "vllm.model_executor.offloader": types.ModuleType("vllm.model_executor.offloader"),
         "vllm.model_executor.offloader.base": offloader_base,
