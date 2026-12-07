@@ -3,10 +3,13 @@
 
 """``RawBlockController`` source-weight release and GPU teardown for compiled re-plan."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
 from flextensor.collectors import TensorStatistics
+from flextensor.construction_rollback import ConstructionRollback
 from flextensor.host_pinning import make_host_pinner
 from flextensor.loaders import RawBlockController
 
@@ -132,3 +135,44 @@ def test_export_block_descriptors_is_empty_without_encoded_payloads() -> None:
 
     assert controller.export_block_descriptors() == {}
     controller.shutdown()
+
+
+class _SetupError(RuntimeError):
+    pass
+
+
+@pytest.mark.parametrize("failure", ["constructor", "handoff"])
+def test_failed_setup_frees_each_label_before_restoring_the_next(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Recovery holds at most the label being restored next to its restored copy, never every raw block."""
+    tensors = {tid: torch.arange(64, dtype=torch.uint8) + tid for tid in (1, 2, 3)}
+    expected = {tid: tensor.clone() for tid, tensor in tensors.items()}
+    strategy = {f"layer{tid}": [_tensor_stats(tensor_id=tid, size_bytes=64)] for tid in tensors}
+    sizes = dict.fromkeys(strategy, 64)
+    controller = RawBlockController.__new__(RawBlockController)
+    live_at_restore: list[int] = []
+    restore_tensor = ConstructionRollback._restore_tensor_from_view
+
+    def record_restore(_cls: type, snapshot: object, view: torch.Tensor) -> None:
+        live_at_restore.append(len(controller.block_map_cpu))
+        restore_tensor(snapshot, view)
+
+    monkeypatch.setattr(ConstructionRollback, "_restore_tensor_from_view", classmethod(record_restore))
+    for _cycle in range(2):
+        live_at_restore.clear()
+        arguments = (sizes, {0: 64}, torch.device("cpu"), tensors, strategy, dict.fromkeys(strategy, 0))
+        options = {"host_pinner": make_host_pinner(False, "torch"), "retain_rollback": True}
+        if failure == "constructor":
+            with (
+                patch.object(RawBlockController, "prepare_tensor_id_to_view_mapping", side_effect=_SetupError()),
+                pytest.raises(_SetupError),
+            ):
+                controller.__init__(*arguments, **options)
+        else:
+            controller.__init__(*arguments, **options)
+            assert all(tensor.numel() == 0 for tensor in tensors.values())
+            controller.abort_construction(_SetupError())
+
+        assert live_at_restore == [3, 2, 1]
+        assert controller.block_map_cpu == {}
+        for tid, tensor in tensors.items():
+            assert torch.equal(tensor, expected[tid])

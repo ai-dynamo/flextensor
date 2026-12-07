@@ -93,13 +93,18 @@ class ConstructionRollback(Generic[_Block]):
             )
         self._tensor_rollbacks.append(_ConstructionBlockRollback(block=block, tensor_snapshots=tuple(snapshots)))
 
-    def restore(self, *, attempts: int) -> list[_Block]:
-        """Retry restoration and return blocks still needed by pending tensors."""
+    def restore(self, *, attempts: int, release: Callable[[_Block], None] | None = None) -> list[_Block]:
+        """Retry restoration and return blocks still needed by pending tensors.
+
+        ``release`` frees a block as soon as all of its tensors are restored, so recovery holds one block's data twice
+        at most instead of every block's. It is never called for a pending block; if it raises, the error is logged
+        and the block stays with its owner.
+        """
         for _attempt in range(attempts):
             if not self._tensor_rollbacks:
                 break
             try:
-                self._tensor_rollbacks = self._restore_released_tensors(self._tensor_rollbacks)
+                self._tensor_rollbacks = self._restore_released_tensors(self._tensor_rollbacks, release)
             except BaseException:
                 # A custom tensor implementation may fail before the helper can
                 # identify one block. Protect every still-pending block.
@@ -183,6 +188,7 @@ class ConstructionRollback(Generic[_Block]):
     def _restore_released_tensors(
         self,
         rollbacks: list[_ConstructionBlockRollback[_Block]],
+        release: Callable[[_Block], None] | None = None,
     ) -> list[_ConstructionBlockRollback[_Block]]:
         """Restore released source storage, retaining blocks whose data is still needed."""
         pending: list[_ConstructionBlockRollback[_Block]] = []
@@ -207,4 +213,16 @@ class ConstructionRollback(Generic[_Block]):
                     LOGGER.warning("Failed to restore source tensor during construction rollback", exc_info=True)
             if block_failed:
                 pending.append(rollback)
+            elif release is not None:
+                # The source views keep the block's storage alive; drop them before freeing it.
+                source_views = None
+                self._release_restored_block(rollback.block, release)
         return pending
+
+    def _release_restored_block(self, block: _Block, release: Callable[[_Block], None]) -> None:
+        """Free a block whose tensors are all restored; on failure the block stays with its owner."""
+        self._replacement_sources.pop(block, None)
+        try:
+            release(block)
+        except BaseException:
+            LOGGER.warning("Failed to free a restored block during construction rollback", exc_info=True)

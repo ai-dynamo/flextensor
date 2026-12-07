@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import patch
@@ -13,7 +14,7 @@ from flextensor.allocation_block import AllocationBlock, AllocationManager
 from flextensor.collectors import TensorStatistics
 from flextensor.construction_rollback import ConstructionRollback
 from flextensor.host_pinning import NoOpHostPinner
-from flextensor.loaders import AllocationBlockController
+from flextensor.loaders import AllocationBlockController, RawBlockController
 from flextensor.shared_gpu_blocks import SharedGpuBlocks
 from flextensor.state_handler import LoaderInputData
 from flextensor.strategy import UniqueBlockPrefetchStrategy, UniqueBlockResidentStrategy
@@ -644,7 +645,7 @@ def test_constructor_attaches_handles_when_tensor_restoration_cannot_finish(monk
     monkeypatch.setattr(
         ConstructionRollback,
         "_restore_released_tensors",
-        lambda _self, _records: (_ for _ in ()).throw(RuntimeError("restore failed")),
+        lambda _self, *_args: (_ for _ in ()).throw(RuntimeError("restore failed")),
     )
 
     with pytest.raises(_ConstructionError, match="second block allocation failed") as raised:
@@ -664,6 +665,177 @@ def test_constructor_attaches_handles_when_tensor_restoration_cannot_finish(monk
     assert cleanup_controller is controller
     assert cleanup_controller._owned_blocks
     assert _all_fake_blocks()[0].release_calls == 0
+
+
+def _three_layer_sources() -> tuple[
+    dict[int, torch.Tensor], dict[int, torch.Tensor], dict[str, list[TensorStatistics]]
+]:
+    tensors = {tid: torch.arange(64, dtype=torch.float32) + 100 * tid for tid in (1, 2, 3)}
+    expected = {tid: tensor.clone() for tid, tensor in tensors.items()}
+    strategy = {
+        f"layer{tid}": [_tensor_stats(tid, tensor.numel() * tensor.element_size())] for tid, tensor in tensors.items()
+    }
+    return tensors, expected, strategy
+
+
+def _one_group_per_layer(
+    tensors: dict[int, torch.Tensor], strategy: dict[str, list[TensorStatistics]]
+) -> dict[str, object]:
+    return {
+        "allocation_ordered": {index: [label] for index, label in enumerate(strategy)},
+        "device_gpu": torch.device("cpu"),
+        "tensors_map": tensors,
+        "strategy_map": strategy,
+        "label_to_block_id": {label: index for index, label in enumerate(strategy)},
+        "host_pinner": NoOpHostPinner(),
+    }
+
+
+class _PayloadLedger:
+    """CPU-ANS stand-in holding one compressed payload per label until ``release_restored``."""
+
+    def __init__(self, labels: list[str]) -> None:
+        self.payloads = {label: torch.empty(16, dtype=torch.uint8) for label in labels}
+
+    def synchronize(self) -> None:
+        pass
+
+    def release_restored(self, label: str) -> None:
+        self.payloads.pop(label, None)
+
+    def close(self) -> None:
+        self.payloads.clear()
+
+
+@pytest.mark.parametrize("failure", ["constructor", "handoff", "compressed handoff"])
+def test_failed_setup_frees_each_block_before_restoring_the_next(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Recovery holds at most the block being restored next to its restored copy, never every block."""
+    tensors, expected, strategy = _three_layer_sources()
+    labels = list(strategy)
+    host_blocks: list[AllocationBlock] = []
+    live_at_restore: list[tuple[int, list[str]]] = []
+    ledger = _PayloadLedger(labels)
+    make_block = AllocationManager.block
+    restore_tensor = ConstructionRollback._restore_tensor_from_view
+
+    def record_block(manager: AllocationManager, *args: object, **kwargs: object) -> AllocationBlock:
+        block = make_block(manager, *args, **kwargs)
+        host_blocks.append(block)
+        return block
+
+    def record_restore(_cls: type, snapshot: object, view: torch.Tensor) -> None:
+        live = sum(block.block is not None for block in host_blocks)
+        live_at_restore.append((live, sorted(ledger.payloads)))
+        restore_tensor(snapshot, view)
+
+    monkeypatch.setattr(AllocationManager, "block", record_block)
+    monkeypatch.setattr(ConstructionRollback, "_restore_tensor_from_view", classmethod(record_restore))
+    kwargs = _one_group_per_layer(tensors, strategy)
+    for _cycle in range(2):
+        host_blocks.clear()
+        live_at_restore.clear()
+        ledger = _PayloadLedger(labels)
+        if failure == "constructor":
+            with (
+                patch.object(
+                    AllocationBlock, "project_views", side_effect=_ConstructionError("view projection failed")
+                ),
+                pytest.raises(_ConstructionError, match="view projection failed"),
+            ):
+                AllocationBlockController(**kwargs)
+        else:
+            controller = AllocationBlockController(**kwargs)
+            assert all(tensor.numel() == 0 for tensor in tensors.values())
+            if failure == "compressed handoff":
+                controller.ans_transfer = ledger
+            controller.abort_construction(_ConstructionError("handoff failed"))
+            assert controller._owned_blocks == []
+
+        assert [live for live, _payloads in live_at_restore] == [3, 2, 1]
+        if failure == "compressed handoff":
+            assert [payloads for _live, payloads in live_at_restore] == [labels, labels[1:], labels[2:]]
+        assert all(block.block is None for block in host_blocks)
+        for tid, tensor in tensors.items():
+            assert torch.equal(tensor, expected[tid])
+
+    monkeypatch.undo()
+    retry = AllocationBlockController(**kwargs)
+    try:
+        retry.commit_construction()
+        for label in labels:
+            retry.schedule_transfer(label, non_blocking=False)
+        for tid, view in retry.tensor_id_to_view_map.items():
+            assert torch.equal(view, expected[tid])
+    finally:
+        retry.shutdown()
+
+
+@pytest.mark.parametrize("path", ["allocation constructor", "allocation handoff", "raw constructor"])
+def test_setup_error_is_logged_before_recovery_starts(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    """If recovery is killed for lack of memory, this record is the only trace of the error."""
+    tensors, _expected, strategy = _three_layer_sources()
+    error = _ConstructionError("setup failed")
+    logged_before_recovery: list[bool] = []
+    restore = ConstructionRollback.restore
+
+    def record_restore(self: ConstructionRollback, **kwargs: object) -> list[object]:
+        logged_before_recovery.append(
+            any(
+                entry.levelno == logging.ERROR and entry.exc_info is not None and entry.exc_info[1] is error
+                for entry in caplog.records
+            )
+        )
+        return restore(self, **kwargs)
+
+    monkeypatch.setattr(ConstructionRollback, "restore", record_restore)
+    caplog.set_level(logging.ERROR, logger="flextensor.loaders")
+    if path == "allocation constructor":
+        with patch.object(AllocationBlock, "project_views", side_effect=error), pytest.raises(_ConstructionError):
+            AllocationBlockController(**_one_group_per_layer(tensors, strategy))
+    elif path == "allocation handoff":
+        AllocationBlockController(**_one_group_per_layer(tensors, strategy)).abort_construction(error)
+    else:
+        sizes = {label: stats[0].size_bytes for label, stats in strategy.items()}
+        with (
+            patch.object(RawBlockController, "prepare_tensor_id_to_view_mapping", side_effect=error),
+            pytest.raises(_ConstructionError),
+        ):
+            RawBlockController(
+                sizes,
+                {0: max(sizes.values())},
+                torch.device("cpu"),
+                tensors,
+                strategy,
+                dict.fromkeys(strategy, 0),
+                host_pinner=NoOpHostPinner(),
+                retain_rollback=True,
+            )
+
+    assert logged_before_recovery == [True]
+
+
+def test_rollback_keeps_restoring_after_a_block_fails_to_free() -> None:
+    tensors = {1: torch.arange(4.0), 2: torch.arange(4.0) + 10}
+    expected = {tid: tensor.clone() for tid, tensor in tensors.items()}
+    rollback = ConstructionRollback[str]()
+    for label, tid in (("first", 1), ("second", 2)):
+        rollback.record(label, [_tensor_stats(tid, 16)], tensors)
+        packed = tensors[tid].clone()
+        rollback.replace_source(label, lambda packed=packed: [packed])
+        set_tensor_data(tensors[tid], torch.empty(0))
+    freed: list[str] = []
+
+    def release(label: str) -> None:
+        freed.append(label)
+        if label == "first":
+            raise RuntimeError("free failed")
+
+    assert rollback.restore(attempts=2, release=release) == []
+    assert freed == ["first", "second"]
+    for tid, tensor in tensors.items():
+        assert torch.equal(tensor, expected[tid])
 
 
 class _WrapperConstructionError(RuntimeError):

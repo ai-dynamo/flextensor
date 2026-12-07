@@ -351,6 +351,9 @@ FlexTensor copies offloaded weights into pinned (page-locked) CPU memory, which 
 
 Since `"torch"` pinning copies data, the original and pinned weights coexist briefly — peak host memory is roughly model size plus one layer's worth of weights. On a host without a usable `cudart`, PyTorch also rounds the pinned copies up to the next power of two ([pytorch#150517](https://github.com/pytorch/pytorch/issues/150517)).
 
+!!! note "Killed right after a setup error"
+    When an error stops setup after FlexTensor has packed weights into [host blocks](../glossary.md#host-block), FlexTensor restores the source weights before it re-raises the error. It first logs `Block loader setup failed; restoring source tensors before re-raising` with the error's traceback, so you can still find the cause if the process is killed during the restore. The restore frees each host block and CPU-ANS payload as soon as its weights are back, so without SHM it needs no more host RAM than setup did. With `shm_enabled=True`, FlexTensor frees shared blocks and payloads only after the restore ends, so the restore can need up to twice the offloaded weights.
+
 ### Step 1: Check host memory pressure
 
 ```bash

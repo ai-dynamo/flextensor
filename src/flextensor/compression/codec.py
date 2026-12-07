@@ -521,6 +521,11 @@ class Decoder:
             result[start : start + ENCODE_BATCH_BYTES].copy_(output[start : start + ENCODE_BATCH_BYTES])
         return result
 
+    def discard(self, label: str) -> None:
+        """Drop one target and the slices of its payload; the stream must be idle."""
+        self.groups.pop(label, None)
+        self.targets.pop(label, None)
+
     def close(self) -> None:
         synchronize_transfer_stream(self.stream)
         self.groups.clear()

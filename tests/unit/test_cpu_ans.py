@@ -25,7 +25,14 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from flextensor.collectors import LayerStatistics, TensorStatistics
 from flextensor.compression import nvcomp_ans, runtime
 from flextensor.compression.binding import AnsDecodeBinding, AnsEncodeBinding, ByteRange, validate_ranges
-from flextensor.compression.codec import CHUNK_BYTES, AnsMetadata, EncodedBlock, decode_batches, validate_capacity
+from flextensor.compression.codec import (
+    CHUNK_BYTES,
+    AnsMetadata,
+    Decoder,
+    EncodedBlock,
+    decode_batches,
+    validate_capacity,
+)
 from flextensor.compression.nvcomp_ans import Alignment, AnsLibrary, AnsRequirements, NvcompError
 from flextensor.compression.runtime import AnsMemoryError, CpuAnsTransfer, TensorLayout, is_winner
 from flextensor.config import OffloadConfig, load_config_from_env
@@ -530,6 +537,40 @@ def test_retired_raw_backing_has_no_controller_or_registry_owner(monkeypatch: py
     gc.collect()
     assert storage.expired() and not registry.is_registered(ptr) and "a" not in controller.block_map_cpu
     controller.commit_construction()
+    ans.blocks.clear()
+    controller.shutdown()
+
+
+def test_release_restored_frees_a_private_payload_and_keeps_shared_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    controller, _ = _raw_controller()
+    registry = HostPinRegistry()
+    controller.host_pinner = HostPinner(registry)
+    monkeypatch.setattr(
+        "flextensor.host_pinning._probe_cudart", lambda: SimpleNamespace(cudaHostUnregister=lambda _: 0)
+    )
+    ans = CpuAnsTransfer(controller, 2 << 20, None)
+    payload = torch.arange(64, dtype=torch.uint8)
+    storage = StorageWeakRef(payload.untyped_storage())
+    registry._entries[payload.data_ptr()] = (payload.numel(), payload)
+    ans._private_payloads["a"] = payload
+    ans.blocks["a"] = SimpleNamespace(payload=payload)
+    shared = SimpleNamespace(payload=torch.zeros(8, dtype=torch.uint8))
+    ans.blocks["shared"] = shared
+    ans._retired.update({"a", "shared"})
+    decoder = Decoder.__new__(Decoder)
+    decoder.targets = {"a": (ans.blocks["a"], torch.empty(64, dtype=torch.uint8))}
+    decoder.groups = {"a": [(payload[:32], None, None), (payload[32:], None, None)]}
+    ans.decoder = decoder
+    del payload
+
+    ans.release_restored("a")
+    ans.release_restored("shared")  # Without private backing (shared memory) it stays until close().
+    gc.collect()
+
+    assert storage.expired() and not registry._entries
+    assert ans.blocks == {"shared": shared} and ans._retired == {"shared"}
+    assert decoder.targets == {} and decoder.groups == {}
+    ans.decoder = None
     ans.blocks.clear()
     controller.shutdown()
 

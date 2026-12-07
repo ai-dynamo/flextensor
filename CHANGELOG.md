@@ -23,6 +23,9 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 - Fix two host-RAM copies of every offloaded weight: during `offload_from_state` with raw blocks, which kept every
   source until setup finished and now frees each one as its block is packed, and during vLLM worker shutdown, which no
   longer rebuilds the weights of the discarded model. A failed setup still restores the source weights.
+- Fix a failed setup that held the offloaded weights twice in host RAM while restoring them, so a container memory
+  limit could kill the process and hide the error: each host block and CPU-ANS payload is now freed once its weights
+  are restored, except with `shm_enabled=True`. The error is now logged with its traceback before the restore starts.
 
 ## [0.6.0] — 2026-12-16
 

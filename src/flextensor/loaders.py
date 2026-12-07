@@ -1036,6 +1036,15 @@ def _discard_loader_sources(tensors: Mapping[int, torch.Tensor], loader_views: M
             set_tensor_data(tensor, torch.empty(0, dtype=current_data.dtype, device=current_data.device))
 
 
+def _log_construction_failure(primary_error: BaseException) -> None:
+    """Log the setup error before construction recovery allocates memory to restore the sources.
+
+    If the process dies during recovery, for example when a container memory limit is reached, this record is the
+    only trace of the error.
+    """
+    LOGGER.error("Block loader setup failed; restoring source tensors before re-raising", exc_info=primary_error)
+
+
 @instrumentable
 class RawBlockController:
     def __init__(
@@ -1245,6 +1254,7 @@ class RawBlockController:
             self._construction_rollback.commit()
 
     def abort_construction(self, primary_error: BaseException) -> None:
+        _log_construction_failure(primary_error)
         try:
             self.shutdown()
         except BaseException as cleanup_error:
@@ -1258,7 +1268,9 @@ class RawBlockController:
         if ans is not None:
             ans.synchronize()
         if rollback is not None:
-            pending = rollback.restore(attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS)
+            pending = rollback.restore(
+                attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS, release=partial(self._release_restored_label, ans)
+            )
             if pending:
                 raise RuntimeError(f"Raw-block construction recovery remains incomplete for {pending}")
         if ans is not None:
@@ -1276,6 +1288,17 @@ class RawBlockController:
         self.gpu_block_view_map.clear()
         self.label_to_tensor_views_map.clear()
         self.tensor_id_to_view_map.clear()
+
+    def _release_restored_label(self, ans: "CpuAnsTransfer | None", label: str) -> None:
+        """Free one label's compressed payload and raw block as soon as recovery has restored its tensors."""
+        if ans is not None:
+            ans.release_restored(label)
+        block = self.block_map_cpu.get(label)
+        if block is not None:
+            self.host_pinner.release_registered(block)
+            self.host_pinner.release(block)
+            # Only a released block leaves the map; shutdown retries a failed release.
+            del self.block_map_cpu[label]
 
     @property
     def holds_sole_source(self) -> bool:
@@ -1438,16 +1461,10 @@ class AllocationBlockController:
                     self._bind_shared_gpu_slots(allocation_ordered, shared_gpu_blocks)
                 self._project_gpu_views(label_to_block_id)
         except BaseException as primary_error:
+            _log_construction_failure(primary_error)
             if shared_gpu_blocks is not None:
                 shared_gpu_blocks._unregister_layout(self._shared_layout_key)  # noqa: SLF001
-            protected_blocks = self._construction_rollback.restore(attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS)
-            protected_block_ids = {id(block) for block in protected_blocks}
-            releasable_blocks = [block for block in self._owned_blocks if id(block) not in protected_block_ids]
-            failed_releases = self._release_blocks(
-                releasable_blocks,
-                attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS,
-            )
-            self._owned_blocks = [*protected_blocks, *failed_releases]
+            self._recover_owned_blocks()
             self._clear_allocation_maps()
             self.shm_block_name_map.clear()
             if self._owned_blocks:
@@ -1491,6 +1508,42 @@ class AllocationBlockController:
                     "Block loaders cannot preserve distinct tensor views sharing storage with overlapping byte regions "
                     f"(tensor ids {sorted(shared_ids[tensor_id])}); use the strategy loader"
                 )
+
+    def _recover_owned_blocks(self) -> None:
+        """Restore sources, free every block that is no longer needed, and keep the rest owned for a retry."""
+        protected_blocks, failed_releases = self._restore_construction_sources()
+        if self.ans_transfer is not None:
+            # A pending compressed restore still needs every decoder/output owner.
+            if protected_blocks:
+                raise RuntimeError("CPU-ANS construction recovery is incomplete; retry before releasing buffers")
+            self.ans_transfer.close()
+        retained_block_ids = {id(block) for block in (*protected_blocks, *failed_releases)}
+        failed_releases += self._release_blocks(
+            [block for block in self._owned_blocks if id(block) not in retained_block_ids],
+            attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS,
+        )
+        self._owned_blocks = [*protected_blocks, *failed_releases]
+
+    def _restore_construction_sources(self) -> tuple[list[AllocationBlock], list[AllocationBlock]]:
+        """Restore released sources, freeing each host block and its CPU-ANS payload as soon as it is restored.
+
+        Returns:
+            Blocks that pending restores still need, and restored blocks whose release failed. Both stay owned.
+        """
+        labels = {id(block): label for label, block in self.block_map_cpu.items()}
+        failed_releases: list[AllocationBlock] = []
+
+        def release(block: AllocationBlock) -> None:
+            if self._release_blocks([block], attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS):
+                failed_releases.append(block)
+            else:
+                self._owned_blocks = [owned for owned in self._owned_blocks if owned is not block]
+            label = labels.get(id(block))
+            if self.ans_transfer is not None and label is not None:
+                self.ans_transfer.release_restored(label)
+
+        protected_blocks = self._construction_rollback.restore(attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS, release=release)
+        return protected_blocks, failed_releases
 
     @staticmethod
     def _release_blocks(
@@ -1749,6 +1802,8 @@ class AllocationBlockController:
 
     def abort_construction(self, primary_error: BaseException | None = None) -> None:
         """Restore source tensors and release resources after handoff failure."""
+        if primary_error is not None:
+            _log_construction_failure(primary_error)
         try:
             self.shutdown()
         except BaseException as cleanup_error:
@@ -1762,18 +1817,7 @@ class AllocationBlockController:
         if self.shared_gpu_blocks is not None:
             self.shared_gpu_blocks._unregister_layout(self._shared_layout_key)  # noqa: SLF001
         self._shared_model_binding = None
-        protected_blocks = self._construction_rollback.restore(attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS)
-        if self.ans_transfer is not None:
-            # A pending compressed restore still needs every decoder/output owner.
-            if protected_blocks:
-                raise RuntimeError("CPU-ANS construction recovery is incomplete; retry before releasing buffers")
-            self.ans_transfer.close()
-        protected_block_ids = {id(block) for block in protected_blocks}
-        failed_releases = self._release_blocks(
-            [block for block in self._owned_blocks if id(block) not in protected_block_ids],
-            attempts=_CONSTRUCTION_CLEANUP_ATTEMPTS,
-        )
-        self._owned_blocks = [*protected_blocks, *failed_releases]
+        self._recover_owned_blocks()
         # Released blocks have no views; retries must use the ownership ledger, not stale lookup maps.
         self._clear_allocation_maps()
         if self._owned_blocks:

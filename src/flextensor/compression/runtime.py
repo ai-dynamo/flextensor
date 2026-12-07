@@ -289,6 +289,20 @@ class CpuAnsTransfer:
             self._payload_pinner.release_registered(payload)
             del self._private_payloads[label]
 
+    def release_restored(self, label: str) -> None:
+        """Free a block's private payload once construction recovery has restored its tensors.
+
+        Call only after :meth:`synchronize`. Shared-memory payloads stay until :meth:`close`.
+        """
+        if label not in self._private_payloads:
+            return
+        # A failed unregister raises here and leaves the payload owned for close() to retry.
+        self._release_payload(label)
+        if self.decoder is not None:
+            self.decoder.discard(label)
+        self.blocks.pop(label, None)
+        self._retired.discard(label)
+
     def _candidate(self, label: str) -> EncodedBlock | None:
         if self.library is None or self.stream is None:
             raise RuntimeError("ANS codec is not initialized")
