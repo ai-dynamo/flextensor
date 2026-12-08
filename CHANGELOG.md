@@ -12,21 +12,6 @@ Before 1.0, minor releases may include breaking changes; such entries are marked
 
 ## [Unreleased]
 
-### Changed
-
-- Run the vLLM worker's startup transfer benchmark in step across tensor-parallel ranks, so GPUs behind one PCIe
-  switch plan with the bandwidth they share while serving. Set the new `transfer_benchmark_sync`
-  (`FT_TRANSFER_BENCHMARK_SYNC`) to `"off"` for per-rank timing, or to `"all_ranks"` for lockstep jobs outside vLLM.
-
-### Fixed
-
-- Fix two host-RAM copies of every offloaded weight: during `offload_from_state` with raw blocks, which kept every
-  source until setup finished and now frees each one as its block is packed, and during vLLM worker shutdown, which no
-  longer rebuilds the weights of the discarded model. A failed setup still restores the source weights.
-- Fix a failed setup that held the offloaded weights twice in host RAM while restoring them, so a container memory
-  limit could kill the process and hide the error: each host block and CPU-ANS payload is now freed once its weights
-  are restored, except with `shm_enabled=True`. The error is now logged with its traceback before the restore starts.
-
 ## [0.6.0] — 2026-12-16
 
 This release includes breaking changes to pinning, model lifecycle, and vLLM integration and profiles.
@@ -97,6 +82,9 @@ the corrected transfer estimates.
 - Reduce host time per block transfer when beartype is enabled (the default).
 - Warn that inference runs slower when a GPU memory budget makes weight transfers outlast compute, and link a guide.
   Replaces the `Original scale (...) is insufficient to meet GPU memory target` `UserWarning`.
+- Run the vLLM worker's startup transfer benchmark in step across tensor-parallel ranks, so GPUs behind one PCIe
+  switch plan with the bandwidth they share while serving. Set the new `transfer_benchmark_sync`
+  (`FT_TRANSFER_BENCHMARK_SYNC`) to `"off"` for per-rank timing, or to `"all_ranks"` for lockstep jobs outside vLLM.
 
 ### Deprecated
 
@@ -120,6 +108,11 @@ the corrected transfer estimates.
 - **Breaking:** Fix TP/PP vLLM workers overwriting each other's profiles: each topology and worker shard now has its own
   profile path, and reuse requires parallel metadata. Regenerate profiles with SHM disabled and profile writes enabled
   before reuse or SHM startup.
+- Reduce peak host RAM during state takeover and vLLM shutdown. Release source weights as their blocks are packed
+  and skip rebuilding discarded model weights at shutdown.
+- Log setup failures before restoring weights. During recovery, free each private host block and CPU-ANS payload
+  as soon as its weights are restored. With `shm_enabled=True`, shared storage is freed after recovery.
+- Preserve loaded vLLM weights when a later unit stages a buffer or view that shares their storage.
 - Fix CPU-ANS planning choosing different blocks on identical GPUs when ranks calibrate at once. Decode calibration
   now times only the decode, so upload contention no longer skews it; the `CPU-ANS decode calibration size=...` log
   line drops `ans_ms=`.
