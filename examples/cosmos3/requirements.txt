@@ -5,7 +5,7 @@ flextensor>0.5.0
 diffusers==0.41.0
 nvidia-modelopt==0.44.0
 cosmos-guardrail==0.3.1
-imageio
-imageio-ffmpeg
+imageio==2.38.2
+imageio-ffmpeg==0.8.2
 # nltk 3.10 refuses the symlinks in the Hugging Face cache that the text guardrail reads
 nltk<3.10

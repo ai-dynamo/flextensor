@@ -86,6 +86,8 @@ the corrected transfer estimates.
   Select the GPU with `device=` on `make_host_pinner`, `HostPinner` or `FlexibleSharedMemory`; inspect placement with
   `HostPinner.host_memory_by_node()`. Explicit CPU/memory bindings win; warn above 1% remote pinned memory.
   Existing profiles still load; regenerate them to measure the new placement.
+- Pin Pillow for VQAScore, Accelerate for Diffusers CPU-ANS, and ImageIO and imageio-ffmpeg for Cosmos3 so license
+  scanners can identify the package releases.
 - Drop "v2" from vLLM worker logs and errors, since it is the only worker: for example,
   `FlexTensor vLLM integration v2 state takeover complete` is now `FlexTensor vLLM state takeover complete`. Update
   scripts that match the old text.

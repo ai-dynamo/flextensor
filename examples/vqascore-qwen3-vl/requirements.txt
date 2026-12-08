@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 # Install PyTorch and torchvision with CUDA, and FlexTensor with CPU-ANS (see README.md), first.
 transformers>=4.57
-pillow
+pillow==13.0.0
