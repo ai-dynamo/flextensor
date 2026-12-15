@@ -242,6 +242,46 @@ class TestNonMonotonicMeasurements:
         assert interpolator.bytes_to_duration(512) < interpolator.bytes_to_duration(1024)
         assert interpolator.duration_to_bytes(0.01) < interpolator.duration_to_bytes(0.02) < 2048
 
+    def test_bytes_to_duration_is_monotonic_in_range(self):
+        interpolator = MemoryTransferInterpolator({
+            1024: 0.05,
+            2048: 0.03,
+            4096: 0.06,
+            self.MB: 1.0,
+            16 * self.MB: 10.0,
+        })
+        sizes = [512, 1024, 1536, 2048, 3072, 4096, 65536, self.MB, 4 * self.MB, 16 * self.MB, 64 * self.MB]
+        durations = [interpolator.bytes_to_duration(s) for s in sizes]
+        assert all(a <= b for a, b in itertools.pairwise(durations)), durations
+        # The dip at 2048 is lifted to the 1024 measurement, not predicted faster.
+        assert interpolator.bytes_to_duration(2048) == pytest.approx(0.05)
+
+    @pytest.mark.parametrize(
+        "transfers",
+        [
+            {64 * MB: 5.0, 100 * MB: 8.0, 120 * MB: 7.9},
+            {1024: 0.05, 2048: 0.04, MB: 1.0},
+            {1024: 0.05, 2048: 0.03, 4096: 0.06, MB: 1.0, 16 * MB: 10.0},
+        ],
+    )
+    def test_round_trip_outside_plateaus(self, transfers):
+        interpolator = MemoryTransferInterpolator(transfers)
+        smallest, largest = min(transfers), max(transfers)
+        # Off the plateaus of the adjusted curve the two directions are inverses,
+        # including the extrapolated edges.
+        for size in [smallest / 8, smallest / 2, largest * 5 / 3, largest * 4]:
+            recovered = interpolator.duration_to_bytes(interpolator.bytes_to_duration(size))
+            assert recovered == pytest.approx(size, rel=1e-9)
+
+    def test_inverse_on_plateau_returns_largest_size(self):
+        # 100 MB and 120 MB share the adjusted duration 8.0 ms.
+        interpolator = MemoryTransferInterpolator({64 * self.MB: 5.0, 100 * self.MB: 8.0, 120 * self.MB: 7.9})
+
+        assert interpolator.bytes_to_duration(110 * self.MB) == pytest.approx(8.0)
+        assert interpolator.duration_to_bytes(8.0) == pytest.approx(120 * self.MB)
+        size_200mb = interpolator.duration_to_bytes(interpolator.bytes_to_duration(200 * self.MB))
+        assert size_200mb == pytest.approx(200 * self.MB)
+
 
 class TestGetBandwidthMbps:
     """Test cases for get_bandwidth_mbps method."""
