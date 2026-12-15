@@ -7,6 +7,13 @@ from typing import cast
 import numpy as np
 
 
+def _edge_slope(slope: float) -> float:
+    """Log-log slope to extrapolate with; a non-positive measured slope (a larger
+    transfer measured as fast as or faster than a smaller one) falls back to
+    constant bandwidth at the edge point."""
+    return float(slope) if slope > 0 else 1.0
+
+
 class MemoryTransferInterpolator:
     """
     Bidirectional interpolator for memory transfer size <-> duration mapping.
@@ -53,6 +60,11 @@ class MemoryTransferInterpolator:
         # (memory transfers typically have near-linear relationship in log space)
         self.log_bytes = np.log(self.bytes_array)
         self.log_duration = np.log(self.duration_array)
+        # duration_to_bytes inverts the curve, which needs durations that never
+        # decrease with size (np.interp silently returns nonsense otherwise).
+        # Measured durations can dip from noise, e.g. per-tensor profiles from
+        # extract_memory_transfers_from_layer_stats, so invert their running max.
+        self._log_duration_envelope = np.maximum.accumulate(self.log_duration)
 
     def bytes_to_duration(self, size_bytes: int | float) -> float:
         """
@@ -83,11 +95,11 @@ class MemoryTransferInterpolator:
         if log_size < self.log_bytes[0]:
             # Extrapolate below: use slope from first two points
             slope = (self.log_duration[1] - self.log_duration[0]) / (self.log_bytes[1] - self.log_bytes[0])
-            log_duration = self.log_duration[0] + slope * (log_size - self.log_bytes[0])
+            log_duration = self.log_duration[0] + _edge_slope(slope) * (log_size - self.log_bytes[0])
         elif log_size > self.log_bytes[-1]:
             # Extrapolate above: use slope from last two points
             slope = (self.log_duration[-1] - self.log_duration[-2]) / (self.log_bytes[-1] - self.log_bytes[-2])
-            log_duration = self.log_duration[-1] + slope * (log_size - self.log_bytes[-1])
+            log_duration = self.log_duration[-1] + _edge_slope(slope) * (log_size - self.log_bytes[-1])
         else:
             # Interpolate within range
             log_duration = np.interp(log_size, self.log_bytes, self.log_duration)
@@ -120,25 +132,20 @@ class MemoryTransferInterpolator:
 
         # Use np.interp which does flat extrapolation by default
         # For better extrapolation, we manually extend the linear trend
-        if log_dur < self.log_duration[0]:
+        log_duration = self._log_duration_envelope
+        if log_dur < log_duration[0]:
             # Extrapolate below: use slope from first two points
-            dur_diff = self.log_duration[1] - self.log_duration[0]
-            if dur_diff != 0:
-                slope = (self.log_bytes[1] - self.log_bytes[0]) / dur_diff
-                log_bytes = self.log_bytes[0] + slope * (log_dur - self.log_duration[0])
-            else:
-                log_bytes = self.log_bytes[0]  # Flat extrapolation if no slope
-        elif log_dur > self.log_duration[-1]:
+            dur_diff = log_duration[1] - log_duration[0]
+            slope = (self.log_bytes[1] - self.log_bytes[0]) / dur_diff if dur_diff > 0 else 1.0
+            log_bytes = self.log_bytes[0] + slope * (log_dur - log_duration[0])
+        elif log_dur > log_duration[-1]:
             # Extrapolate above: use slope from last two points
-            dur_diff = self.log_duration[-1] - self.log_duration[-2]
-            if dur_diff != 0:
-                slope = (self.log_bytes[-1] - self.log_bytes[-2]) / dur_diff
-                log_bytes = self.log_bytes[-1] + slope * (log_dur - self.log_duration[-1])
-            else:
-                log_bytes = self.log_bytes[-1]  # Flat extrapolation if no slope
+            dur_diff = log_duration[-1] - log_duration[-2]
+            slope = (self.log_bytes[-1] - self.log_bytes[-2]) / dur_diff if dur_diff > 0 else 1.0
+            log_bytes = self.log_bytes[-1] + slope * (log_dur - log_duration[-1])
         else:
             # Interpolate within range
-            log_bytes = np.interp(log_dur, self.log_duration, self.log_bytes)
+            log_bytes = np.interp(log_dur, log_duration, self.log_bytes)
 
         return float(np.exp(log_bytes))
 

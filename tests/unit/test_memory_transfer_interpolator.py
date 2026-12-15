@@ -3,6 +3,8 @@
 
 """Unit tests for memory_transfer_interpolator module."""
 
+import itertools
+
 import pytest
 
 from flextensor.memory_transfer_interpolator import (
@@ -204,6 +206,41 @@ class TestBidirectionalConsistency:
         # Should be within 1% tolerance
         relative_error = abs(recovered_duration - original_duration) / original_duration
         assert relative_error < 0.01
+
+
+class TestNonMonotonicMeasurements:
+    """Measured durations can dip from noise; predictions must stay ordered."""
+
+    MB = 1024 * 1024
+
+    def test_duration_to_bytes_is_monotonic_with_noisy_small_transfers(self):
+        interpolator = MemoryTransferInterpolator({
+            1024: 0.05,
+            2048: 0.03,
+            4096: 0.06,
+            self.MB: 1.0,
+            16 * self.MB: 10.0,
+        })
+        durations = [0.01, 0.03, 0.035, 0.04, 0.05, 0.055, 0.06, 0.1, 0.5, 1.0, 5.0, 10.0, 20.0]
+        sizes = [interpolator.duration_to_bytes(d) for d in durations]
+        assert all(a <= b for a, b in itertools.pairwise(sizes)), sizes
+
+    def test_extrapolation_above_with_inverted_last_pair(self):
+        # The largest transfer was measured slightly faster than the one below it.
+        interpolator = MemoryTransferInterpolator({64 * self.MB: 5.0, 100 * self.MB: 8.0, 120 * self.MB: 7.9})
+
+        assert interpolator.duration_to_bytes(10.0) > 120 * self.MB
+        assert interpolator.duration_to_bytes(20.0) > interpolator.duration_to_bytes(10.0)
+
+        at_200mb = interpolator.bytes_to_duration(200 * self.MB)
+        at_500mb = interpolator.bytes_to_duration(500 * self.MB)
+        assert 7.9 < at_200mb < at_500mb
+
+    def test_extrapolation_below_with_inverted_first_pair(self):
+        interpolator = MemoryTransferInterpolator({1024: 0.05, 2048: 0.04, self.MB: 1.0})
+
+        assert interpolator.bytes_to_duration(512) < interpolator.bytes_to_duration(1024)
+        assert interpolator.duration_to_bytes(0.01) < interpolator.duration_to_bytes(0.02) < 2048
 
 
 class TestGetBandwidthMbps:
