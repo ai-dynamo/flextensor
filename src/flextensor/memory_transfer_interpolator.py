@@ -66,11 +66,6 @@ class MemoryTransferInterpolator:
         # would let bytes_to_duration predict a larger transfer finishing faster
         # and break the inversion (np.interp needs a non-decreasing xp).
         self._log_duration_envelope = np.maximum.accumulate(self.log_duration)
-        # Inverse lookup: a plateau (equal adjusted durations over several sizes)
-        # maps to its largest size, i.e. the most bytes that fit in that window.
-        last_of_run = np.append(np.diff(self._log_duration_envelope) > 0, True)
-        self._inverse_log_duration = self._log_duration_envelope[last_of_run]
-        self._inverse_log_bytes = self.log_bytes[last_of_run]
 
     def _edge_slopes(self) -> tuple[float, float]:
         """Log-log slopes of the adjusted curve used to extrapolate below and above
@@ -156,8 +151,17 @@ class MemoryTransferInterpolator:
             # Extrapolate above the largest measured size
             log_bytes = self.log_bytes[-1] + (log_dur - log_duration[-1]) / slope_above
         else:
-            # Interpolate within range (strictly increasing xp; plateaus -> largest size)
-            log_bytes = np.interp(log_dur, self._inverse_log_duration, self._inverse_log_bytes)
+            # Interpolate within range: the largest size whose adjusted duration
+            # fits. k is the last knot at or below log_dur, so it is the last size
+            # of its plateau; between plateau levels the forward segment k -> k + 1
+            # is strictly increasing and is inverted directly, and an exact plateau
+            # duration maps to the plateau's largest size.
+            k = int(np.searchsorted(log_duration, log_dur, side="right")) - 1
+            if k == len(log_duration) - 1:
+                log_bytes = self.log_bytes[-1]
+            else:
+                t = (log_dur - log_duration[k]) / (log_duration[k + 1] - log_duration[k])
+                log_bytes = self.log_bytes[k] + t * (self.log_bytes[k + 1] - self.log_bytes[k])
 
         return float(np.exp(log_bytes))
 

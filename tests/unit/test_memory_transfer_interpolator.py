@@ -273,6 +273,38 @@ class TestNonMonotonicMeasurements:
             recovered = interpolator.duration_to_bytes(interpolator.bytes_to_duration(size))
             assert recovered == pytest.approx(size, rel=1e-9)
 
+    @pytest.mark.parametrize(
+        "transfers",
+        [
+            {64 * MB: 5.0, 100 * MB: 8.0, 120 * MB: 7.9},
+            {1024: 0.05, 2048: 0.04, MB: 1.0},
+            {1024: 0.05, 2048: 0.03, 4096: 0.06, MB: 1.0, 16 * MB: 10.0},
+            {MB: 1.0, 2 * MB: 2.0, 3 * MB: 1.5, 4 * MB: 1.8, 8 * MB: 4.0},
+        ],
+    )
+    def test_round_trip_in_range_between_plateaus(self, transfers):
+        interpolator = MemoryTransferInterpolator(transfers)
+        sizes = sorted(transfers)
+        # Every size where the adjusted curve rises, including the stretch just
+        # before a plateau starts, inverts to itself.
+        for lo, hi in itertools.pairwise(sizes):
+            if interpolator.bytes_to_duration(hi) <= interpolator.bytes_to_duration(lo):
+                continue
+            for frac in (0.25, 0.5, 0.75):
+                size = lo + frac * (hi - lo)
+                recovered = interpolator.duration_to_bytes(interpolator.bytes_to_duration(size))
+                assert recovered == pytest.approx(size, rel=1e-9)
+
+    def test_inverse_before_plateau_does_not_overestimate(self):
+        # 7.0 ms falls between 64 MB (5.0 ms) and the plateau that starts at 100 MB
+        # (8.0 ms); the most that fits is on the 64 -> 100 MB segment, not past it.
+        interpolator = MemoryTransferInterpolator({64 * self.MB: 5.0, 100 * self.MB: 8.0, 120 * self.MB: 7.9})
+
+        size = interpolator.duration_to_bytes(7.0)
+        assert 64 * self.MB < size < 100 * self.MB
+        assert size == pytest.approx(88.09 * self.MB, rel=1e-3)
+        assert interpolator.bytes_to_duration(size) == pytest.approx(7.0)
+
     def test_inverse_on_plateau_returns_largest_size(self):
         # 100 MB and 120 MB share the adjusted duration 8.0 ms.
         interpolator = MemoryTransferInterpolator({64 * self.MB: 5.0, 100 * self.MB: 8.0, 120 * self.MB: 7.9})
