@@ -3,6 +3,8 @@
 
 """Unit tests for memory_transfer_interpolator module."""
 
+import itertools
+
 import pytest
 
 from flextensor.memory_transfer_interpolator import (
@@ -204,6 +206,113 @@ class TestBidirectionalConsistency:
         # Should be within 1% tolerance
         relative_error = abs(recovered_duration - original_duration) / original_duration
         assert relative_error < 0.01
+
+
+class TestNonMonotonicMeasurements:
+    """Measured durations can dip from noise; predictions must stay ordered."""
+
+    MB = 1024 * 1024
+
+    def test_duration_to_bytes_is_monotonic_with_noisy_small_transfers(self):
+        interpolator = MemoryTransferInterpolator({
+            1024: 0.05,
+            2048: 0.03,
+            4096: 0.06,
+            self.MB: 1.0,
+            16 * self.MB: 10.0,
+        })
+        durations = [0.01, 0.03, 0.035, 0.04, 0.05, 0.055, 0.06, 0.1, 0.5, 1.0, 5.0, 10.0, 20.0]
+        sizes = [interpolator.duration_to_bytes(d) for d in durations]
+        assert all(a <= b for a, b in itertools.pairwise(sizes)), sizes
+
+    def test_extrapolation_above_with_inverted_last_pair(self):
+        # The largest transfer was measured slightly faster than the one below it.
+        interpolator = MemoryTransferInterpolator({64 * self.MB: 5.0, 100 * self.MB: 8.0, 120 * self.MB: 7.9})
+
+        assert interpolator.duration_to_bytes(10.0) > 120 * self.MB
+        assert interpolator.duration_to_bytes(20.0) > interpolator.duration_to_bytes(10.0)
+
+        at_200mb = interpolator.bytes_to_duration(200 * self.MB)
+        at_500mb = interpolator.bytes_to_duration(500 * self.MB)
+        assert 7.9 < at_200mb < at_500mb
+
+    def test_extrapolation_below_with_inverted_first_pair(self):
+        interpolator = MemoryTransferInterpolator({1024: 0.05, 2048: 0.04, self.MB: 1.0})
+
+        assert interpolator.bytes_to_duration(512) < interpolator.bytes_to_duration(1024)
+        assert interpolator.duration_to_bytes(0.01) < interpolator.duration_to_bytes(0.02) < 2048
+
+    def test_bytes_to_duration_is_monotonic_in_range(self):
+        interpolator = MemoryTransferInterpolator({
+            1024: 0.05,
+            2048: 0.03,
+            4096: 0.06,
+            self.MB: 1.0,
+            16 * self.MB: 10.0,
+        })
+        sizes = [512, 1024, 1536, 2048, 3072, 4096, 65536, self.MB, 4 * self.MB, 16 * self.MB, 64 * self.MB]
+        durations = [interpolator.bytes_to_duration(s) for s in sizes]
+        assert all(a <= b for a, b in itertools.pairwise(durations)), durations
+        # The dip at 2048 is lifted to the 1024 measurement, not predicted faster.
+        assert interpolator.bytes_to_duration(2048) == pytest.approx(0.05)
+
+    @pytest.mark.parametrize(
+        "transfers",
+        [
+            {64 * MB: 5.0, 100 * MB: 8.0, 120 * MB: 7.9},
+            {1024: 0.05, 2048: 0.04, MB: 1.0},
+            {1024: 0.05, 2048: 0.03, 4096: 0.06, MB: 1.0, 16 * MB: 10.0},
+        ],
+    )
+    def test_round_trip_outside_plateaus(self, transfers):
+        interpolator = MemoryTransferInterpolator(transfers)
+        smallest, largest = min(transfers), max(transfers)
+        # Off the plateaus of the adjusted curve the two directions are inverses,
+        # including the extrapolated edges.
+        for size in [smallest / 8, smallest / 2, largest * 5 / 3, largest * 4]:
+            recovered = interpolator.duration_to_bytes(interpolator.bytes_to_duration(size))
+            assert recovered == pytest.approx(size, rel=1e-9)
+
+    @pytest.mark.parametrize(
+        "transfers",
+        [
+            {64 * MB: 5.0, 100 * MB: 8.0, 120 * MB: 7.9},
+            {1024: 0.05, 2048: 0.04, MB: 1.0},
+            {1024: 0.05, 2048: 0.03, 4096: 0.06, MB: 1.0, 16 * MB: 10.0},
+            {MB: 1.0, 2 * MB: 2.0, 3 * MB: 1.5, 4 * MB: 1.8, 8 * MB: 4.0},
+        ],
+    )
+    def test_round_trip_in_range_between_plateaus(self, transfers):
+        interpolator = MemoryTransferInterpolator(transfers)
+        sizes = sorted(transfers)
+        # Every size where the adjusted curve rises, including the stretch just
+        # before a plateau starts, inverts to itself.
+        for lo, hi in itertools.pairwise(sizes):
+            if interpolator.bytes_to_duration(hi) <= interpolator.bytes_to_duration(lo):
+                continue
+            for frac in (0.25, 0.5, 0.75):
+                size = lo + frac * (hi - lo)
+                recovered = interpolator.duration_to_bytes(interpolator.bytes_to_duration(size))
+                assert recovered == pytest.approx(size, rel=1e-9)
+
+    def test_inverse_before_plateau_does_not_overestimate(self):
+        # 7.0 ms falls between 64 MB (5.0 ms) and the plateau that starts at 100 MB
+        # (8.0 ms); the most that fits is on the 64 -> 100 MB segment, not past it.
+        interpolator = MemoryTransferInterpolator({64 * self.MB: 5.0, 100 * self.MB: 8.0, 120 * self.MB: 7.9})
+
+        size = interpolator.duration_to_bytes(7.0)
+        assert 64 * self.MB < size < 100 * self.MB
+        assert size == pytest.approx(88.09 * self.MB, rel=1e-3)
+        assert interpolator.bytes_to_duration(size) == pytest.approx(7.0)
+
+    def test_inverse_on_plateau_returns_largest_size(self):
+        # 100 MB and 120 MB share the adjusted duration 8.0 ms.
+        interpolator = MemoryTransferInterpolator({64 * self.MB: 5.0, 100 * self.MB: 8.0, 120 * self.MB: 7.9})
+
+        assert interpolator.bytes_to_duration(110 * self.MB) == pytest.approx(8.0)
+        assert interpolator.duration_to_bytes(8.0) == pytest.approx(120 * self.MB)
+        size_200mb = interpolator.duration_to_bytes(interpolator.bytes_to_duration(200 * self.MB))
+        assert size_200mb == pytest.approx(200 * self.MB)
 
 
 class TestGetBandwidthMbps:
