@@ -1,0 +1,2182 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Tensor offloading and management library for PyTorch">
+      
+      
+      
+        <link rel="canonical" href="https://ai-dynamo.github.io/flextensor/latest/how-to/lossless-compression/">
+      
+      
+        <link rel="prev" href="../torch-compile/">
+      
+      
+        <link rel="next" href="../shared-gpu-blocks/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Lossless CPU-ANS - FlexTensor Documentation</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/_mkdocstrings.css">
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="black" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#use-lossless-cpu-ans-offloading" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="FlexTensor Documentation" class="md-header__button md-logo" aria-label="FlexTensor Documentation" data-md-component="logo">
+      
+  <img src="../../assets/logo.png" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            FlexTensor Documentation
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Lossless CPU-ANS
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/ai-dynamo/flextensor" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    flextensor
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+    
+      
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../.." class="md-tabs__link">
+          
+  
+  
+    
+  
+  Get Started
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../explanation/configuration/" class="md-tabs__link">
+          
+  
+  
+    
+  
+  Understand
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../troubleshooting/" class="md-tabs__link">
+          
+  
+  
+    
+  
+  Guides
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../api/" class="md-tabs__link">
+          
+  
+  
+    
+  
+  Reference
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="https://github.com/ai-dynamo/flextensor" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Dashboard
+
+      </a>
+    </li>
+  
+
+      
+    </ul>
+  </div>
+</nav>
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="FlexTensor Documentation" class="md-nav__button md-logo" aria-label="FlexTensor Documentation" data-md-component="logo">
+      
+  <img src="../../assets/logo.png" alt="logo">
+
+    </a>
+    FlexTensor Documentation
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/ai-dynamo/flextensor" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    flextensor
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_1" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../.." class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Get Started
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_1" id="__nav_1_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_1_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_1">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Get Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../quick-start/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick Start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Understand
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Understand
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../explanation/configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../explanation/pattern-matching/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Pattern Matching
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../explanation/phases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Internal Phases
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../explanation/tensor-discovery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tensor Discovery
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guides
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Guides
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Troubleshooting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configure-for-common-scenarios/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configure for Common Scenarios
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../exclude-patterns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Exclude Patterns
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../torch-compile/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    torch.compile
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lossless CPU-ANS
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lossless CPU-ANS
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#requirements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Requirements
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#enable-cpu-ans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Enable CPU-ANS
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#understand-selection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Understand selection
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Understand selection">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#plan-with-the-ans-cost" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Plan with the ANS cost
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#when-cpu-ans-helps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When CPU-ANS helps
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#choose-codec-budget-enforcement" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Choose codec budget enforcement
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tune-staging-without-changing-chunk-size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tune staging without changing chunk size
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#memory-ownership-and-restoration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Memory ownership and restoration
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Memory ownership and restoration">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#pinned-memory-footprint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pinned-memory footprint
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#restore-or-discard-weights" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Restore or discard weights
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#profiles-shared-memory-compilation-and-ranks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Profiles, shared memory, compilation, and ranks
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Profiles, shared memory, compilation, and ranks">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#validation-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Validation limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../shared-gpu-blocks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Shared GPU Buffers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_4" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../api/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_4" id="__nav_4_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../glossary/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Glossary
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/simplified/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Simplified API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/offload-manager/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OffloadManager
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/strategies/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Strategies
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/advanced/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Advanced
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="https://github.com/ai-dynamo/flextensor" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#requirements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Requirements
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#enable-cpu-ans" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Enable CPU-ANS
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#understand-selection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Understand selection
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Understand selection">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#plan-with-the-ans-cost" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Plan with the ANS cost
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#when-cpu-ans-helps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When CPU-ANS helps
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#choose-codec-budget-enforcement" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Choose codec budget enforcement
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tune-staging-without-changing-chunk-size" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tune staging without changing chunk size
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#memory-ownership-and-restoration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Memory ownership and restoration
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Memory ownership and restoration">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#pinned-memory-footprint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pinned-memory footprint
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#restore-or-discard-weights" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Restore or discard weights
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#profiles-shared-memory-compilation-and-ranks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Profiles, shared memory, compilation, and ranks
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Profiles, shared memory, compilation, and ranks">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#validation-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Validation limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<!--
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+-->
+<h1 id="use-lossless-cpu-ans-offloading">Use lossless <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> offloading<a class="headerlink" href="#use-lossless-cpu-ans-offloading" title="Permanent link">&para;</a></h1>
+<p><abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> stores selected offloaded weight blocks as compressed CPU bytes, transfers
+those bytes to GPU, and reconstructs the original block before computation.
+<abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> means <strong>Asymmetric Numeral Systems</strong>, the lossless codec provided by nvCOMP.
+This path does <strong>not</strong> quantize, cast, or change model weights.</p>
+<p>It is an opt-in extension to the existing <code>OffloadManager</code> block loaders, not a
+separate worker. By default (<code>cpu_ans_planning=True</code>), the configured strategy plans
+on the predicted <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> retrieval cost, so which weights stay on GPU, their block
+assignments, and the transfer schedule can differ from raw-only offloading; see
+<a href="#plan-with-the-ans-cost">Plan with the <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> cost</a>. With <code>cpu_ans_planning=False</code>,
+the ordinary raw strategy decides placement and <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> replaces only the retrieval
+of an already-selected raw block.</p>
+<p><strong>Experimental:</strong> <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> is an opt-in feature. Validation covers a limited set of
+hardware and software configurations; multi-GPU and full vLLM serving are not fully
+qualified. Validate correctness, memory usage, and end-to-end performance for your
+workload before production use. See <a href="#validation-limits">Validation limits</a>.</p>
+<p>Runnable example: <a href="https://github.com/ai-dynamo/flextensor/blob/main/examples/ans-reward/README.md">Score inputs with a BF16 70B reward model on one A100 80GB using vLLM and <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr></a>.</p>
+<h2 id="requirements">Requirements<a class="headerlink" href="#requirements" title="Permanent link">&para;</a></h2>
+<ul>
+<li>A compatible Linux CUDA 12 or CUDA 13 environment, and an immutable inference model.</li>
+<li>Exactly one of <code>nvidia-libnvcomp-cu12==6.0.0.12</code> or
+  <code>nvidia-libnvcomp-cu13==6.0.0.12</code>. The optional <code>compression-cu12</code> and <code>compression</code>
+  extras supply the CUDA 12 and CUDA 13 variants, respectively.
+  Initialization checks the exact wheel version, native ABI (the library's binary
+  interface), and that the native CUDA major matches the wheel. It does not search
+  for another system nvCOMP or silently fall back to another variant.</li>
+<li>Triton compatible with your CUDA-enabled PyTorch build, provided by that PyTorch
+  installation or container. The extras do not install Triton separately. Do not
+  install or upgrade it independently: a second provider can overwrite the same
+  <code>triton</code> module and break <code>torch.compile</code>. For custom PyTorch builds, provide a
+  compatible Triton build.</li>
+<li><code>pinned_memory=True</code>, <code>pinned_memory_mode="host_register"</code>, usable CUDA host
+  registration, and either <code>allocation_block_transfer</code> or <code>raw_block_transfer</code>.
+  <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> rejects other pinning modes and does not fall back to PyTorch pinning.
+  This requirement also applies to SHM creators and followers. Existing restrictions
+  on block loaders, shared tensors, compilation, and supported worker topologies still apply.</li>
+</ul>
+<p>Install the extra in a new environment with an appropriate CUDA-enabled PyTorch
+build, rather than changing an existing serving environment without checking its
+dependencies:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c1"># Choose one, not both:</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s1">'flextensor[compression-cu12]'</span><span class="w">  </span><span class="c1"># CUDA 12</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="c1"># OR</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s1">'flextensor[compression]'</span><span class="w">       </span><span class="c1"># CUDA 13</span>
+</span></code></pre></div>
+<p>For a source checkout, use <code>'.[compression-cu12]'</code> or <code>'.[compression]'</code> instead.
+The loader detects the installed nvCOMP variant, rather than inferring it from
+PyTorch's CUDA version. <strong>Do not install both wheels in one environment:</strong> they
+share <code>nvidia/libnvcomp/</code> paths and can overwrite each other. Initialization rejects
+that ambiguity; use a clean environment with one variant when switching stacks.
+The extras do not pin PyTorch or vLLM, switch PyTorch's CUDA build, or guarantee
+compatibility with an arbitrary driver or mixed CUDA stack. Raw offloading remains
+the default and does not import or load the optional codec.</p>
+<h2 id="enable-cpu-ans">Enable <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr><a class="headerlink" href="#enable-cpu-ans" title="Permanent link">&para;</a></h2>
+<p>Enable <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> and retain the default host registration in your existing offloading
+configuration; optionally adjust the staging limit:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">flextensor</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">ft</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">config</span> <span class="o">=</span> <span class="n">ft</span><span class="o">.</span><span class="n">OffloadConfig</span><span class="p">(</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    <span class="n">include_patterns</span><span class="o">=</span><span class="p">[</span><span class="s2">"layers.*"</span><span class="p">],</span>  <span class="c1"># Match the modules in your model.</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>    <span class="n">transfer_mode</span><span class="o">=</span><span class="s2">"allocation_block_transfer"</span><span class="p">,</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="n">pinned_memory</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="n">pinned_memory_mode</span><span class="o">=</span><span class="s2">"host_register"</span><span class="p">,</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    <span class="n">cpu_ans_enabled</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>    <span class="n">ans_buffer_bytes</span><span class="o">=</span><span class="mi">512</span> <span class="o">&lt;&lt;</span> <span class="mi">20</span><span class="p">,</span>     <span class="c1"># 512 MiB maximum compressed GPU staging.</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    <span class="n">ans_memory_accounting</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>   <span class="c1"># Default: no runtime check; the budget already reserves the codec.</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="p">)</span>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="n">model</span> <span class="o">=</span> <span class="n">ft</span><span class="o">.</span><span class="n">offload</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">config</span><span class="o">=</span><span class="n">config</span><span class="p">)</span>
+</span></code></pre></div>
+<p>Continue driving discovery and profiling as usual. Calibration runs when building
+the inference loader, before it is published or captured in a CUDA graph. No
+calibration or resource query is performed on each inference call.</p>
+<p>For integrations that load <code>FT_*</code> configuration, including the existing vLLM worker:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">FT_ENABLED</span><span class="o">=</span><span class="m">1</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="nb">export</span><span class="w"> </span><span class="nv">FT_CPU_ANS_ENABLED</span><span class="o">=</span><span class="nb">true</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="nb">export</span><span class="w"> </span><span class="nv">FT_PINNED_MEMORY_MODE</span><span class="o">=</span>host_register
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="nb">export</span><span class="w"> </span><span class="nv">FT_ANS_BUFFER_BYTES</span><span class="o">=</span><span class="m">536870912</span>
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="nb">export</span><span class="w"> </span><span class="nv">FT_ANS_MEMORY_ACCOUNTING</span><span class="o">=</span>off<span class="w">  </span><span class="c1"># Default; use on for the remaining-budget check.</span>
+</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="nb">export</span><span class="w"> </span><span class="nv">FT_CPU_ANS_PLANNING</span><span class="o">=</span><span class="m">1</span><span class="w">         </span><span class="c1"># Default; 0 times every block (testing only, may be removed).</span>
+</span></code></pre></div>
+<p>Environment variables are read by <code>load_config_from_env()</code> / <code>load_config()</code>;
+constructing <code>OffloadConfig()</code> directly does not read them. These settings are
+fixed for a loader's lifetime. Release and rebuild to change them; do not change
+resources behind a live graph.</p>
+<p><abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> requires the default <code>pinned_memory_mode="host_register"</code> (or
+<code>FT_PINNED_MEMORY_MODE=host_register</code>). An explicit <code>"torch"</code> override raises a
+configuration error when <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> is enabled. If the CUDA runtime cannot provide
+host registration, initialization fails rather than using PyTorch-pinned payloads.
+Raw-only offloading can still fall back to PyTorch pinning with a warning.</p>
+<h2 id="understand-selection">Understand selection<a class="headerlink" href="#understand-selection" title="Permanent link">&para;</a></h2>
+<p>For <strong>each exact offloaded block</strong>, <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> must pass all of these gates (with
+planning, the plan replaces the timing gate in step 3):</p>
+<ol>
+<li>Encoding and decoding reproduce every original packed byte, including padding.</li>
+<li>The compressed payload is <strong>strictly smaller</strong>, including native headers and
+   retained alignment padding.</li>
+<li>The complete compressed transfer <strong>plus all decode batches and native-result
+   checks</strong> is strictly faster than the exact raw transfer. Calibration warms both
+   paths and compares the median of seven CUDA-event samples of eager execution;
+   it does not time graph replay separately. Calibration does not capture CUDA
+   graphs, so separate managers on other threads can run setup or inference at
+   the same time, as with raw offloading.</li>
+<li>Additional host and GPU resources pass admission checks, including free memory
+   and pending resident allocations. With <code>ans_memory_accounting=True</code>, codec
+   allocations must also fit the configured budget left after residents and output
+   slots. Admission never changes the offload plan to make compression fit.</li>
+</ol>
+<p>Ties, invalid timings, non-smaller payloads, and resource-rejected candidates stay
+raw. Codec errors or mismatched decoded bytes are errors, not performance fallback
+signals. A plan may contain both raw and compressed blocks, or no compressed blocks.</p>
+<p>Enable INFO logging for <code>flextensor.compression</code> to see block progress, actual
+compressed bytes, batch counts, eager timings, and selection reasons.
+<code>CPU-ANS ready</code> reports the final compressed-block count, <code>raw_bytes</code>,
+<code>compressed_bytes</code>, and <code>codec_gpu_bytes</code>. All sizes are bytes. <code>raw_bytes</code> is the
+original packed size, including padding, of only the final compressed blocks;
+<code>compressed_bytes</code> is their retained payload size, including codec headers and
+alignment padding. Neither is the whole-model total. Both selected byte counts
+are zero when no blocks remain compressed.</p>
+<p>If a non-follower loader evaluates a nonempty plan but retains no compressed
+blocks, it also emits one WARNING: <code>CPU-ANS selected no compressed blocks</code>. The
+warning reports the local device, <code>compressed_blocks=0/N</code>, and one final rejection
+reason per block:</p>
+<ul>
+<li><code>not-smaller</code>: the encoded payload is not strictly smaller than the raw block.</li>
+<li><code>not-faster</code>: valid compressed retrieval timing is slower than or tied with raw.</li>
+<li><code>invalid-timing</code>: either retrieval timing is non-finite, zero, or negative.</li>
+<li><code>memory</code>: resource admission rejects the candidate, including a calibration
+  winner dropped by the final combined-memory check.</li>
+<li><code>plan</code>: the <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> plan keeps the block raw.</li>
+</ul>
+<p>Raw offloading continues unchanged. The counts sum to <code>N</code>; blocks with invalid
+timings are not counted as measured slowdowns. Empty plans and SHM followers that
+reuse the creator's selection do not emit this calibration warning. Deferred
+loaders report only after their output slots exist and preparation succeeds.</p>
+<p>Calibration can add significant startup time for a large model. If all-raw
+selection persists for your workload, set <code>cpu_ans_enabled=False</code> or
+<code>FT_CPU_ANS_ENABLED=false</code> to skip calibration on <strong>future loader builds</strong>. Release
+and rebuild the loader to apply the change; it does not recover startup time
+already spent. Increasing <code>ans_buffer_bytes</code> is not a universal remedy: it can
+reduce decode batches but increases staging-memory pressure.</p>
+<h3 id="plan-with-the-ans-cost">Plan with the <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> cost<a class="headerlink" href="#plan-with-the-ans-cost" title="Permanent link">&para;</a></h3>
+<p>By default (<code>cpu_ans_planning=True</code>), startup calibrates decode speed once on the
+model's weights and samples each weight's compression ratio. The strategy plans
+each <abbr title="A context manager that wraps a module's forward pass to manage weight loading, timing, and release for that module.">trap</abbr> on the cheaper of a raw copy and an <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> upload plus decode, so it can
+offload more where compression pays off, and each offloaded block is set to <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> or
+raw from that plan instead of the timing comparison in step 3 above. Correctness
+checks are unchanged: every compressed block is still verified byte-exact, and a
+block that fails admission stays raw. If planning cannot run and cleanup succeeds,
+for example after a fit or admission failure, every block is timed instead.</p>
+<p>Planning measures two inputs on the GPU before the strategy runs, once per model;
+replans reuse them:</p>
+<ol>
+<li><strong>Decode calibration.</strong> Blocks of the model's largest weights, from 1 MiB up to
+   the largest layer, are compressed and decoded eagerly (no CUDA graph capture).
+   Each staging batch of the payload is uploaded untimed, then only its decode is
+   timed, so host memory placement and PCIe contention between ranks do not affect it.
+   Sizes up to 256 MiB keep the fastest of two passes; larger sizes, which
+   double up to the largest layer as GPU and host memory allow, are measured once.
+   The fit is a floor up to a knee (one chunk's decode latency), then a line or a
+   flat step. For private
+   offloading, calibration and execution use the same final host-allocation policy
+   as raw blocks, including huge-page eligibility; see <a href="#pinned-memory-footprint">Pinned-memory footprint</a>.</li>
+<li><strong>Ratio sampling.</strong> 1024 chunks of 1 MiB, the codec's chunk size, are spread over
+   each layer's bytes and compressed; only their compressed lengths are kept. Each
+   weight gets the ratio of its own chunks, so any subset of a layer can be priced.
+   Use <code>cpu_ans_verify_plan</code> to compare the sampled ratios with exact ones.</li>
+</ol>
+<p>The strategy then runs on a per-layer effective transfer curve,
+<code>min(raw(s), raw(ratio * s) + decode(s))</code>, at that layer's ratio. Each offloaded
+block is priced at its own ratio and uses <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> only if that is strictly cheaper
+than a raw copy. Blocks restored from a saved profile carry no plan; they are
+planned from their packed bytes in the same way. An in-memory state built with
+planning keeps its plan, even an empty one after failed calibration, and is not
+planned again.</p>
+<p>Enable INFO logging to follow the steps: <code>CPU-ANS decode calibration size=...</code>
+lists every measured size, <code>CPU-ANS planning inputs</code> reports the fitted decode
+model and the time each input took, <code>CPU-ANS plan</code> shows how many blocks and GiB
+use <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr>, and each block logs <code>decision=ans reason=plan</code> or <code>decision=raw
+reason=plan</code>. <code>CPU-ANS planning unavailable, timing every block instead</code> means
+planning fell back to timing every block. Failed transfer synchronization or payload
+cleanup aborts setup instead of falling back with resources still in use; <code>release()</code>
+retries manager-owned cleanup. A vLLM worker retries its pre-runtime planning cleanup
+in <code>shutdown()</code> and blocks loading another model until that cleanup succeeds. If the
+retry fails, the worker keeps the calibration buffers alive but still attempts vLLM's
+independent teardown, then re-raises the planning cleanup error. Any later shutdown
+failure is attached to that error. A persistent CUDA device fault may require a process
+restart; attempting teardown does not guarantee device recovery.</p>
+<p><code>cpu_ans_planning=False</code> (<code>FT_CPU_ANS_PLANNING=0</code>) plans raw transfers and times
+every selected block. It is a testing switch for comparison and may be removed in a
+future release. <code>cpu_ans_verify_plan=True</code> (<code>FT_CPU_ANS_VERIFY_PLAN=1</code>)
+also compresses every planned block exactly, including blocks planned from a saved
+profile, and logs <code>CPU-ANS plan check</code> with the
+largest ratio error, how many decisions differ, and the total retrieval-time
+difference; use it for diagnosis only, since it adds startup time.</p>
+<h2 id="when-cpu-ans-helps">When <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> helps<a class="headerlink" href="#when-cpu-ans-helps" title="Permanent link">&para;</a></h2>
+<p><abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> can reduce inference latency when computation waits for offloaded weights:
+weight retrieval is on the critical path, rather than fully hidden by earlier
+computation. Small-batch language model decoding can be such a workload. Compare
+retrieval time with the computation available to hide each transfer, not only total
+transfer and compute times per forward. In the
+<a href="https://github.com/ai-dynamo/flextensor/tree/main/examples/vqascore-qwen3-vl">VQAScore example</a>,
+each score is one forward pass that waits for streamed weights on a PCIe Gen4 link.</p>
+<p>Calibration measures isolated block retrieval, not a model forward. All blocks
+can pass the gate without improving end-to-end latency. When computation already
+hides weight transfers, as can happen in compute-heavy video diffusion, the main
+benefit may be lower steady-state pinned host memory. GPU decoding also uses
+execution resources and can contend with model computation. The
+<a href="https://github.com/ai-dynamo/flextensor/tree/main/examples/diffusers/cpu-ans">Qwen-Image example</a>
+compares both modes for image diffusion, where the image size and the PCIe link
+decide which case applies.</p>
+<p>If any blocks remain compressed, their payload-size ratio is
+<code>compressed_bytes / raw_bytes</code> from the ready log; a ratio of 0.84 means about 16%
+fewer payload bytes, not 84% savings. This is not a whole-model or process-memory
+ratio. See <a href="#pinned-memory-footprint">Pinned-memory footprint</a> for page rounding,
+allocator caches, and external aliases.</p>
+<p>Account for the costs: one GPU staging allocation per loader, shared across decode
+batches and sized to the largest required batch, up to <code>ans_buffer_bytes</code>, plus
+workspace and descriptors; calibration when building each non-follower <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr>
+loader, including profile reloads; and a potentially higher host-memory peak during
+calibration. With a GPU budget, the codec's worst-case GPU memory is reserved from it.
+Shared-memory (SHM) followers reuse the creator's selection rather than calibrating
+again.</p>
+<p>Measure repeated, representative end-to-end inference in your deployment. The
+<a href="https://github.com/ai-dynamo/flextensor/tree/main/examples/esm2-variant-scan">ESM-2 variant-scan example</a>
+shows both cases on one model: <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> shortens passes that wait for streamed weights
+and lengthens passes whose computation already hides the stream.</p>
+<h2 id="choose-codec-budget-enforcement">Choose codec budget enforcement<a class="headerlink" href="#choose-codec-budget-enforcement" title="Permanent link">&para;</a></h2>
+<p>When a GPU budget applies (<code>max_gpu_mem_fraction</code> or a vLLM-derived budget), the
+strategy budget first reserves the codec's worst-case GPU footprint, bounded as if
+every layer were one compressed block. This holds for <code>ft.offload()</code> and the vLLM
+worker alike, in both modes below. The weight and output-slot plan is smaller by
+that reserve, so the codec fits the budget the plan leaves. The reserve covers
+temporary encoding allocations as well as decoding staging, workspace,
+descriptors, and a safety allowance.</p>
+<p><code>ans_memory_accounting=False</code> is the default: codec allocations are not checked
+against the remaining budget at runtime, and FlexTensor warns once per <abbr title="In FlexTensor context, a PyTorch tensor (usually a model parameter or buffer) that can be offloaded between GPU and CPU memory.">tensor</abbr>
+manager that the check is off. Without a fraction or an originating GPU budget,
+there is nothing to check and no warning is emitted.</p>
+<p>Set <code>ans_memory_accounting=True</code> or <code>FT_ANS_MEMORY_ACCOUNTING=on</code> to check each
+codec allocation against the budget the plan left. With the reserve this normally
+passes; if it ever does not, the candidate stays raw instead of exceeding the budget.
+The setting is temporary and will be removed in a future release.</p>
+<p>Physical-memory checks, pending-resident reservations, host admission, byte-exact
+verification, and actual codec-memory reporting remain enabled in both modes.</p>
+<p>The policy applies when constructing ordinary, vLLM, and restored-profile loaders.
+Release and rebuild to change it on an active <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> manager; <code>set_config</code> rejects
+live changes. Saved raw placements and profile formats are unchanged. When <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr>
+is disabled, this setting has no effect.</p>
+<h2 id="tune-staging-without-changing-chunk-size">Tune staging without changing chunk size<a class="headerlink" href="#tune-staging-without-changing-chunk-size" title="Permanent link">&para;</a></h2>
+<p><code>ans_buffer_bytes</code> limits <strong>one shared compressed GPU staging allocation per
+loader</strong>, not the logical block size. The default is 512 MiB; allocation is sized
+only to the largest required batch, up to that limit. No staging is retained when
+all candidates stay raw.</p>
+<ul>
+<li>The value must be an integer <strong>strictly greater than 1 MiB</strong> and must fit one
+  aligned worst-case native compressed chunk. <code>1 MiB + 1</code> is not sufficient just
+  because it passes the public lower bound; setup rejects insufficient capacity.</li>
+<li>Native uncompressed chunks remain <strong>1 MiB</strong>, with an exact short final chunk and
+  at most <strong>32 subchunks</strong>. FP8 E4M3 is a byte-symbol hint, <strong>not FP8 quantization</strong>.
+  Matching hints are supplied to native resource queries and launches. The pinned
+  nvCOMP 6 defaults use two encode states per lane and an exact histogram; decode
+  infers the state count and retains per-chunk validation. These are fixed internal
+  options, not additional user settings.</li>
+<li>Decode packs as many consecutive encoded chunks as fit, then submits <strong>one
+  batched nvCOMP call per staging batch</strong>. Blocks larger than staging use multiple
+  batches into the same existing raw-sized GPU output slot.</li>
+<li>Encoding processes at most 64 MiB of raw input per batch, further limited by the
+  staging capacity and native worst-case output size. This startup bound does not
+  impose a 64 MiB decode limit.</li>
+<li>Native workspace, descriptors, status checks, and raw-sized GPU output slots are
+  <strong>additional</strong> memory, not part of the compressed staging limit.</li>
+</ul>
+<p>For example, <code>ans_buffer_bytes=2 &lt;&lt; 20</code> is useful for testing multi-batch operation.
+A smaller limit can reduce staging memory but increase decode launches and change
+which candidates pass the latency gate. It does not increase the available GPU
+budget. With planning, decode calibration runs at this staging limit, so changing it
+can also change placement.</p>
+<h2 id="memory-ownership-and-restoration">Memory ownership and restoration<a class="headerlink" href="#memory-ownership-and-restoration" title="Permanent link">&para;</a></h2>
+<p>Every active offloaded block has one canonical CPU payload:</p>
+<table>
+<thead>
+<tr>
+<th>Selected path</th>
+<th>Persistent backing</th>
+<th>Retrieval</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Raw</td>
+<td>Pinned raw CPU block</td>
+<td>Raw CPU-to-GPU copy</td>
+</tr>
+<tr>
+<td><abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr></td>
+<td>Pinned compressed CPU block; no raw backup</td>
+<td>Compressed copy and GPU decode</td>
+</tr>
+</tbody>
+</table>
+<p>For an <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> winner, FlexTensor retires its raw block, CPU views, manual pin
+registration, and internal source snapshots before inference. Compressed payloads
+are not an extra cache beside raw weights. Application-held external <abbr title="In FlexTensor context, a PyTorch tensor (usually a model parameter or buffer) that can be offloaded between GPU and CPU memory.">tensor</abbr> aliases
+or allocator caches can still affect process memory; live backing ownership is not
+the same as reported resident-set size (RSS).</p>
+<h3 id="pinned-memory-footprint">Pinned-memory footprint<a class="headerlink" href="#pinned-memory-footprint" title="Permanent link">&para;</a></h3>
+<p>Pinned memory is host RAM locked for asynchronous GPU transfers. PyTorch's caching
+pinned allocator can round allocations up to a power of two and retain freed blocks.
+For example, a 4 MiB raw block compressed to just over 2 MiB can still occupy a
+4 MiB pinned allocation, before counting cached raw and scratch blocks.</p>
+<p>Private <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> payloads use the same allocator as raw host blocks in both planning
+and execution. Once encoding determines the compressed length, FlexTensor allocates
+exactly that many bytes and copies the encoded bytes, including padding, into the
+final buffer. On Linux, every nonempty private payload gets its own page-aligned,
+zero-initialized anonymous mapping, just like raw host blocks. Registration first
+touches the pages with best-effort placement on the
+<a href="../../glossary/#gpu-local-numa-node"><abbr title="The host NUMA node nearest a GPU, as its PCI device reports it; never a NUMA node backed by GPU memory.">GPU-local NUMA node</abbr></a>, the host NUMA node nearest
+the GPU.</p>
+<p>On hosts where copies from them run faster, allocations of at least one huge page
+also use <a href="../../glossary/#huge-pages">huge pages</a>; other allocations use the same
+page-aligned mapping on small pages.</p>
+<p><abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> requires <code>"host_register"</code> for both retained raw blocks and compressed payloads.
+Payloads are not rounded to a PyTorch pinned-allocation bucket or to the raw block's
+size. On Linux, a private payload's registered page footprint is its compressed
+length rounded up to a system page. Large winners' pinned-memory savings approach
+their byte compression ratio. Shared payloads and SHM calibration retain their
+existing policies; this private allocation change does not add huge-page backing
+to SHM.
+Rejected, replaced, and closed private payloads are unregistered after transfers
+finish; failed synchronization or cleanup retains ownership for retry.</p>
+<p>After creator calibration and raw retirement, FlexTensor releases <strong>inactive</strong>
+PyTorch pinned-cache blocks once, before inference. This is a process-wide cache
+trim, not a change to allocator configuration: live allocations are untouched, but
+other users of that cache may need to reallocate their next pinned buffers.
+Registration and cache trimming never run in the inference path. Calibration uses
+the actual registered payload for its eager speed gate.</p>
+<p>Host-registration failures abort setup; there is no PyTorch-payload fallback.
+Temporary codec scratch may still use PyTorch's pinned allocator. If the PyTorch
+build lacks the host-cache release API, FlexTensor warns that retired cache blocks
+may remain locked.
+External live aliases, retained raw blocks, and unrelated application allocations
+can also prevent the whole process's pinned-memory reduction from matching the
+compression ratio. RSS includes pageable memory too; PyTorch's host allocator
+statistics do <strong>not</strong> include manually registered private or shared mappings.</p>
+<p>Encoding still runs in bounded GPU batches through one reused pinned staging buffer
+into a temporary CPU mapping. Finalizing a private payload adds one CPU copy and,
+for the active block only, a second compressed buffer. Near that copy, a block with
+raw size R and compressed size C contributes roughly R + 2C host bytes, plus scratch
+and page alignment; this is not a whole-process memory estimate. The temporary mapping
+is dropped before retrieval timing. Once the candidate is verified, accepted and
+admitted, its raw copy is freed <strong>before the next block encodes</strong>. Rejected candidates
+keep their raw backing. Verification compares on GPU without a decoded host copy.</p>
+<p>Planning checks room for the sample, both compressed buffers and bounded codec scratch.
+Runtime admits temporary pages as they are written and the final allocation before
+copying. Admission accounts for page rounding and PyTorch's pinned-scratch rounding
+against available system/container memory. The host-allocation estimate includes a
+conservative extra-page allowance for potentially unaligned PyTorch allocations,
+including calibration samples and, where anonymous mappings are unavailable, fallback
+buffers. This allowance does not enlarge the final buffer or its registered range.
+Shared publication additionally checks <code>/dev/shm</code>. There is no extra inference-time copy or
+new GPU buffer for a fixed plan. Fresh calibration can change <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> selection or placement,
+so the existing decoder and resident GPU memory requirements can change with the plan.
+For each finite cgroup limit, including ancestor limits, admission subtracts inactive
+file cache from usage: <code>inactive_file</code> on cgroup v2 or <code>total_inactive_file</code> on v1,
+bounded by reported usage. This estimates reclaimable checkpoint page cache; it does
+not count all cache or shared memory as free. Missing or invalid statistics retain
+the conservative limit-minus-usage check. The tightest adjusted cgroup limit and
+system-available memory both constrain admission. Reclamation is an estimate, not an
+allocation guarantee or protection against out-of-memory failures. These checks are
+not a hard allocator quota or a promise that startup peak memory equals raw-only startup.</p>
+<h3 id="restore-or-discard-weights">Restore or discard weights<a class="headerlink" href="#restore-or-discard-weights" title="Permanent link">&para;</a></h3>
+<p><code>release()</code> reconstructs <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> blocks through the GPU decoder while its resources
+are still valid and restores supported model dtype, shape, stride, and values to
+CPU tensors. Codec host allocations explicitly target CPU, including restoration,
+even under <code>torch.set_default_device("cuda")</code>. GPU-resident weights that were not
+offloaded are not moved by this restoration. Restoration decodes every compressed
+block into new CPU tensors before it frees the payloads, so host memory must hold
+the decoded weights and all payloads together until <code>release()</code> finishes, and
+decoding adds time to <code>release()</code>. If you don't need the model afterward, for
+example at the end of a one-shot script, skip restoration:
+<code>release(preserve_model=False)</code> discards the model without decoding, including
+before deferred pool allocation or after failed model binding. Pending construction
+recovery is cancelled only after loader-backed <abbr title="In FlexTensor context, a PyTorch tensor (usually a model parameter or buffer) that can be offloaded between GPU and CPU memory.">tensor</abbr> views are detached. A failed
+restoration or synchronization retains owners for retry; do not force-free them.
+Actual native decode-status/length failures also trigger a GPU assertion during
+eager execution or graph replay. A poisoned or lost CUDA device may require
+restarting the process and reloading a checkpoint: <strong>there is no persistent raw
+recovery copy</strong>.</p>
+<p>Weights and internal payloads must remain immutable. This is not a decoder for
+untrusted external compressed data and does not add training or live weight-update
+support.</p>
+<h2 id="profiles-shared-memory-compilation-and-ranks">Profiles, shared memory, compilation, and ranks<a class="headerlink" href="#profiles-shared-memory-compilation-and-ranks" title="Permanent link">&para;</a></h2>
+<p><strong>Disk profiles:</strong> Existing schema-v3 profiles still describe the offload plan
+(planned with the <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> cost when planning is on) and do not contain weights. Saving a <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> run writes that compatible plan without live
+compressed descriptors. Reloading with fresh checkpoint weights recalibrates when
+<abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> is enabled; the same disk profile also works with <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> disabled.
+Private (non-SHM) loaders also export descriptor-free schema-v3 live state, so
+state creation, profile reload, and state export do not hash compressed payloads.</p>
+<p><strong>Shared memory (SHM):</strong> Use <code>SharedOffloadSession</code> with
+<code>allocation_block_transfer</code>, as in the
+<a href="../../explanation/configuration/#shared-memory-cross-process-weight-sharing">shared-memory guide</a>.
+The creator chooses and publishes one raw or compressed shared payload per block.
+Followers attach those same bytes and allocate only their own device-local codec
+resources. They do not retain a private compressed cache or a raw backup.</p>
+<p>Live SHM state containing compressed blocks uses <strong>state schema v5</strong> and the
+<strong>SHM coordination protocol v5</strong>. Compressed descriptors use representation version
+2 and identify nvCOMP <code>6.0.0.12</code>. Unsupported representations are rejected with
+instructions to rebuild. Descriptors validate codec identity, original size,
+encoded ranges, staging capacity, and payload checksum. A follower
+must enable <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> with <code>pinned_memory_mode="host_register"</code>, use the creator's
+staging capacity, and admit its device-local resources. Raw-only consumers must
+not interpret compressed SHM as raw. All sharing workers in one namespace must
+use the same FlexTensor version; do not mix binaries within a live generation.
+Creator timings are not evidence of a speedup on a
+follower with different hardware or load. Shared sessions still disallow replanning
+of published blocks.</p>
+<p><strong>Shared GPU pools:</strong> <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> works with a process-local
+<a href="../shared-gpu-blocks/"><code>SharedGpuBlocks</code> pool</a> in streaming, full-model resident and
+prefetch modes, with immediate or deferred allocation. For deferred pools, prepare
+every model and call <code>pool.allocate()</code> before inference or graph capture.
+Calibration and restoration hold exclusive pool ownership, just as inference does.
+SHM and a process-local GPU pool cannot be combined.</p>
+<p>A direct call to the original model or an individual module, outside the proxy or
+<code>claim_memory()</code>, can leave an implicit pool reservation if it fails or stops before
+the last <abbr title="A context manager that wraps a module's forward pass to manage weight loading, timing, and release for that module.">trap</abbr>. Once that call has ended, <code>release()</code> on the same host thread drains
+pending transfers and clears only that loader's abandoned reservation before
+restoring weights. Repeated partial calls do not require repeated releases. This
+is cleanup recovery, not automatic end-of-call cleanup: release the owning manager
+before preparing or running another model. For partial requests, use
+<a href="../shared-gpu-blocks/#hold-shared-storage-across-a-request"><code>claim_memory()</code></a>.</p>
+<p>Restoration rejects an open explicit claim or a reservation held by another model
+or host thread; it does not revoke them, overwrite shared slots, or free retained
+backing. Finish those operations and exit their claims before retrying <code>release()</code>.
+Do not release a model while its forward is still running or its graphs are in use.</p>
+<p>If <code>pool.allocate()</code> fails during calibration or model binding, do not run inference
+or retry allocation on that model set. Release <strong>every attached manager</strong> first:
+normal <code>release()</code> restores supported <abbr title="Original weight values available for a one-shot strategy replan: retained CPU copies on the raw path, or reconstructible canonical backing on the CPU-ANS path.">source weights</abbr> from retained raw or compressed
+backing, including when raw retirement was only partially completed. Allocation
+failure itself does not restore the model. Use <code>release(preserve_model=False)</code> only
+if you intend to discard that model without decoding. If release fails, resolve the
+cause and retry it; do not force-free decoder or pool buffers.</p>
+<p>Releasing the last manager frees the pool storage and resets its failure state.
+You can then prepare models again using the <strong>same pool or a new one</strong>. Capacity or
+out-of-memory errors <strong>before binding starts</strong> do not mark the pool failed; allocation
+can be retried after resolving the capacity or memory issue.</p>
+<p><strong>Compiled execution and graphs:</strong> Continue using the existing
+<a href="../torch-compile/">per-unit compilation and replan lifecycle</a>. Prebound decode
+batches run on the existing transfer stream, with its existing slot-reuse and
+forward/piece-boundary joins. <abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr>-enabled replans reconstruct true <abbr title="Original weight values available for a one-shot strategy replan: retained CPU copies on the raw path, or reconstructible canonical backing on the CPU-ANS path.">source weights</abbr>
+from canonical backing at the existing safe transition, rather than retaining a
+raw snapshot alongside compressed blocks. Recapture graphs after a successful
+rebuild, as for raw offloading.</p>
+<p><strong>Tensor parallelism (TP):</strong> No new worker or distributed planner is introduced.
+Non-SHM ranks calibrate their own already-selected blocks and can make different
+local choices. Rank-scoped SHM keeps different shards separate. Existing topology
+restrictions still apply.</p>
+<h3 id="validation-limits">Validation limits<a class="headerlink" href="#validation-limits" title="Permanent link">&para;</a></h3>
+<p>nvCOMP 6 validation is limited to the following single-GPU configurations. Compute
+capability (SM) identifies the GPU architecture, not every GPU in that family.</p>
+<table>
+<thead>
+<tr>
+<th>GPU</th>
+<th>PyTorch / Triton</th>
+<th>nvCOMP wheel / native CUDA build</th>
+<th>Validation scope</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>RTX PRO 6000 Blackwell (SM 12.0)</td>
+<td>2.13.0+cu130 / 3.7.1</td>
+<td><code>nvidia-libnvcomp-cu13==6.0.0.12</code> / 13.4</td>
+<td>133 <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> GPU tests: codec, ownership, restoration, profiles, SHM, compiled replan, graphs, host registration, and immediate/deferred shared pools.</td>
+</tr>
+<tr>
+<td>RTX PRO 6000 Blackwell (SM 12.0)</td>
+<td>2.13.0+cu130 / 3.7.1</td>
+<td><code>nvidia-libnvcomp-cu12==6.0.0.12</code> / 12.9</td>
+<td>The same 133 <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr> GPU tests, with the CUDA 12 nvCOMP library alongside the CUDA 13 PyTorch build.</td>
+</tr>
+</tbody>
+</table>
+<p>Core lifecycle checks cover mixed raw/<abbr title="Asymmetric Numeral Systems, the lossless compression codec used by the optional CPU-ANS path.">ANS</abbr> backing, byte-exact restoration, short
+chunk tails, and repeated graph replay. They also cover same-model release and
+re-offload with actual compressed blocks, retry after interrupted restoration,
+CUDA-default-device allocations, page-rounded payload accounting, in-place registration
+of private payloads, and rejection of PyTorch-mode <abbr title="Compressed-only CPU backing retrieved by transferring compressed bytes to GPU and decoding the original block; not quantization or a separate planner.">CPU-ANS</abbr>. Shared-pool checks
+include deferred discard, output-slot readiness, restoration after partial raw
+retirement, and cleanup after failed or repeated partial direct forwards without
+revoking live claims.</p>
+<p>Both runs used NVIDIA driver 595.99.02 and PyTorch's CUDA 13.0 build. They do not
+qualify CUDA-12 PyTorch stacks, other GPU architectures, or older drivers.
+Synthetic lifecycle tests use deterministic timing decisions; separate tests use
+real retrieval timings. Neither is a broad performance qualification.</p>
+<p><strong>Real TP=2, non-default multi-GPU devices, and full vLLM serving/graph combinations
+remain pending qualification on suitable runners.</strong> The single-GPU checks do not
+establish their correctness or performance. Validate your model, frontend versions,
+execution mode, memory ceilings, and workload before production use.</p>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Auto-appended to every page by pymdownx.snippets for tooltip definitions. -->
+<!-- Keep entries sorted alphabetically. See docs/glossary.md for full descriptions. -->
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+        
+<div class="md-social">
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://github.com/ai-dynamo/flextensor" target="_blank" rel="noopener" title="github.com" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.top", "navigation.expand", "navigation.sections", "navigation.indexes", "content.code.copy", "content.code.annotate", "search.highlight", "search.suggest"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "latest", "provider": "mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
